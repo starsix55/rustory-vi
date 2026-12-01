@@ -1227,6 +1227,7 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
         let Some(entries) = views.by_resource.remove(&resource) else {
             return;
         };
+        FORGET_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         for i in entries {
             let view = views.list[i as usize].clone();
             let generation = views.current[i as usize];
@@ -1339,6 +1340,13 @@ pub(crate) fn record(handle: u64, view: View) {
 pub(crate) fn span(this: This) -> Option<(u64, bool, usize)> {
     let h = heap(this);
     matches!(h.desc.kind, VIEWS_KIND | SAMPLERS).then(|| (h.start, h.samplers(), h.desc.count as usize))
+}
+
+static FORGET_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Monotonic generation bumped whenever [`forget`] retires entries from the view table.
+pub(crate) fn forget_epoch() -> u64 {
+    FORGET_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The title released `resource`: the views naming it go stale.

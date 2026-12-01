@@ -405,6 +405,8 @@ super::switches! {
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1: tracks texture writes and uploads dirty row bands; check: compares event and probe overlap (#128, exp 2026-12-15)";
+    TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Coalesces empty pumps and defers one periodic refresh to a submit (#23, expires 14 days after merge)";
     TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
         "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,

@@ -16,13 +16,72 @@ pub(super) fn enabled() -> bool {
         && baremetal_core::switch_on!(baremetal_core::switches::TIMER_IDLE)
 }
 
+pub(super) fn coalesce_pump() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::TIMER_COALESCE_PUMP)
+}
+
+// Only the submission holding SUBMIT_ORDER can arm this hint. The timer can read it
+// while owning TITLE, including at the end of another thread's TITLE guard.
+static SUBMIT_IMMINENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Default)]
+pub(super) struct SubmitHandoff(bool);
+
+impl SubmitHandoff {
+    pub(super) fn arm(&mut self) {
+        if !self.0 && coalesce_pump() {
+            SUBMIT_IMMINENT.store(true, Ordering::Release);
+            self.0 = true;
+        }
+    }
+
+    pub(super) fn imminent() -> bool {
+        SUBMIT_IMMINENT.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for SubmitHandoff {
+    fn drop(&mut self) {
+        if self.0 {
+            SUBMIT_IMMINENT.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PumpHandoff {
+    yielded: bool,
+}
+
+impl PumpHandoff {
+    // A submit can stall before getting TITLE. Yield once between actual
+    // pumps so a waiting submit never becomes the only driver of progress.
+    pub(super) fn should_run(&mut self, submit_imminent: bool) -> bool {
+        if submit_imminent && !self.yielded {
+            self.yielded = true;
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn pumped(&mut self) {
+        self.yielded = false;
+    }
+}
+
 pub(super) fn install() {
     let _ = THREAD.set(thread::current());
     baremetal_metal::gfx::set_completion_wake(|| {
-        if MODE.load(Ordering::Acquire) != IDLE {
+        if wake_on_completion(MODE.load(Ordering::Acquire), coalesce_pump()) {
             wake();
         }
     });
+}
+
+fn wake_on_completion(mode: u8, coalesce: bool) -> bool {
+    // Every command buffer calls back. The 1 ms poll already covers CPU
+    // stores, retries and unrelated completions while a polling head exists.
+    mode == FENCE || (mode == POLL && !coalesce)
 }
 
 pub(super) fn wake() {

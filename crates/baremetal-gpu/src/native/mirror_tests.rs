@@ -1383,7 +1383,8 @@ fn the_pool_list_resolves_alternating_pools_and_follows_the_table() {
     for dense in [true, false] {
         let mut h = NativeHost::new(Recording::default());
         h.dense_entries = dense;
-        let pools: Vec<_> = (0..6).map(|i| PoolInfo { id: 1 + i, base: 0x3000_0000 + (i << 24), len: 65536, memory_entry: None }).collect();
+        let pool_count = POOL_WAYS + 2;
+        let pools: Vec<_> = (0..pool_count).map(|i| PoolInfo { id: 1 + i, base: 0x3000_0000 + (i << 24), len: 65536, memory_entry: None }).collect();
         for (i, pool) in pools.iter().enumerate() {
             h.memory.mapped(0x7000_0000 + (i << 20), 65536, pool, 0);
         }
@@ -1393,7 +1394,7 @@ fn the_pool_list_resolves_alternating_pools_and_follows_the_table() {
             seed ^= seed >> 7;
             seed ^= seed << 17;
             // Mostly two or three pools, as a ring heap's views; sometimes any, a gap or an end.
-            let pool = if n % 7 == 0 { seed as usize % 6 } else { seed as usize % 3 };
+            let pool = if n % 7 == 0 { seed as usize % pool_count } else { seed as usize % 3 };
             let at = 0x7000_0000 + ((pool as u64) << 20) + (seed >> 16) % 65536;
             let len = [0, 1, 64, 65536][(seed >> 40) as usize % 4];
             let found = h.resolve_pool_cached(at, len).unwrap().map(|(_, ptr)| ptr);
@@ -1404,7 +1405,7 @@ fn the_pool_list_resolves_alternating_pools_and_follows_the_table() {
                 assert_eq!(h.resolve_pool_cached(0x7000_0010, 16).unwrap().unwrap().1 as usize, moved.base + 16);
             }
         }
-        for i in 1..6u64 {
+        for i in 1..pool_count as u64 {
             assert!(h.resolve_pool_cached(0x7000_0000 + (i << 20), 16).unwrap().is_some());
         }
         let held = h.last_pool.borrow().hits.iter().flatten().count();

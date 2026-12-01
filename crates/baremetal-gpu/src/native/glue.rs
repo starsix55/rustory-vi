@@ -309,27 +309,37 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
         return;
     }
     t.host.begin_mirror_scope();
-    for op in queued {
-        match op {
-            DeferredOp::Created { handle, record, realize, in_heap } => {
-                apply_realize(t, realize, true);
-                if in_heap {
-                    mirror_slot_expected(t, handle, Some(record));
+    // Filter stale deferred copies and extract realizations under one `view_records` lock.
+    let mut ready = Vec::with_capacity(queued.len());
+    {
+        let mut views = None;
+        for op in queued {
+            match op {
+                DeferredOp::Created { handle, record, realize, in_heap } => {
+                    ready.push((handle, record, realize, in_heap, true));
+                }
+                DeferredOp::Copied { handle, record, in_heap } => {
+                    if in_heap && !t.host.slot_matches(handle, record) {
+                        continue;
+                    }
+                    let views = views.get_or_insert_with(crate::descriptor::view_records);
+                    let realize = views
+                        .get(record)
+                        .ok()
+                        .map(|v| crate::descriptor::view_realize(&v))
+                        .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+                    ready.push((handle, record, realize, in_heap, false));
                 }
             }
-            DeferredOp::Copied { handle, record, in_heap } => {
-                if in_heap && !t.host.slot_matches(handle, record) {
-                    continue;
-                }
-                let realize = crate::descriptor::view_records()
-                    .get(record)
-                    .ok()
-                    .map(|v| crate::descriptor::view_realize(&v))
-                    .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
-                apply_realize(t, realize, false);
-                if in_heap {
-                    mirror_slot_expected(t, handle, Some(record));
-                }
+        }
+    }
+    for (handle, record, realize, in_heap, placement) in ready {
+        apply_realize(t, realize, placement);
+        if in_heap {
+            if placement {
+                mirror_slot_expected(t, handle, Some(record));
+            } else if let Err(e) = t.host.mirror_verified(handle, record) {
+                mirror_slot_log_err(handle, &e);
             }
         }
     }
@@ -556,6 +566,12 @@ fn start_timer() {
 }
 
 fn refresh(t: &mut MetalTitle) {
+    // The 8 ms completion fallback is already slower than the periodic timer.
+    // Keep its retry cadence even when a submit has announced a handoff.
+    if !super::timer_wake::coalesce_pump()
+        || t.timer_should_pump(
+            !super::timer_wake::enabled() && super::timer_wake::SubmitHandoff::imminent(),
+        )
     {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
@@ -1077,6 +1093,7 @@ fn submit_now(queue: This, lists: &Lists) {
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    let mut handoff = super::timer_wake::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
@@ -1104,19 +1121,14 @@ fn submit_now(queue: This, lists: &Lists) {
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                if t.names_wanted() {
-                    let segs = segments(t);
-                    named = t.keep_named(segs.iter().map(|(l, _)| l));
-                    t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
-                } else {
-                    super::list_local::keep_heap_draw_sources_for_lists(t, lists);
-                }
+                named = super::list_local::keep_named_for_lists(t, lists);
+                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
             // known dirty or not loaded (`Title::take_probe_round`).
             let frame = crate::frame::current();
-            if let Some(w) = worker {
+            let jobs = if let Some(w) = worker {
                 let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
                 let mut jobs = if hand_over && t.take_probe_round(frame) {
                     let (initial, snapshot) = t.probe_jobs();
@@ -1140,7 +1152,13 @@ fn submit_now(queue: This, lists: &Lists) {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
-            } else { t.sync_jobs() }
+            } else {
+                t.sync_jobs()
+            };
+            if jobs.is_empty() && probes.is_none() {
+                handoff.arm();
+            }
+            jobs
         })
         .unwrap_or_default();
         if worker.is_some() {
@@ -1170,6 +1188,7 @@ fn submit_now(queue: This, lists: &Lists) {
             });
         }
     }
+    handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
             drain_barrier_owned(t);
@@ -2915,12 +2934,16 @@ fn apply_realize(
     }
 }
 
+fn mirror_slot_log_err(handle: u64, e: &str) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 3000 {
+        tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
+    }
+}
+
 fn mirror_slot_expected(t: &mut MetalTitle, handle: u64, expected: Option<[u8; 12]>) {
     if let Err(e) = t.host.mirror_expected(handle, expected) {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 3000 {
-            tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
-        }
+        mirror_slot_log_err(handle, &e);
     }
 }
 

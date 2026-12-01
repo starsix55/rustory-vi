@@ -469,6 +469,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
+    #[cfg(target_os = "macos")]
+    timer_pump_handoff: super::timer_wake::PumpHandoff,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
     next_action: usize,
@@ -602,6 +604,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             ghosts: HashMap::new(),
             hold_limit: parse_hold_limit(std::env::var("BAREMETAL_HOLD_LIMIT").ok().as_deref()),
             held: Held::new(),
+            #[cfg(target_os = "macos")]
+            timer_pump_handoff: Default::default(),
             actions: HashMap::new(),
             next_action: 0,
             stats: Stats::default(),
@@ -913,8 +917,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.held.has_polling_head() || !self.unmade.waits.is_empty() || self.host.holds_fills()
     }
 
+    /// A timer pass may publish fences without running a queue pump. Failed
+    /// submissions' held fills and explicit wait timeouts keep their cadence.
+    #[cfg(target_os = "macos")]
+    pub(super) fn timer_should_pump(&mut self, submit_imminent: bool) -> bool {
+        self.host.holds_fills()
+            || (!self.held.is_empty()
+                && self.timer_pump_handoff.should_run(submit_imminent && self.hold_limit.is_none()))
+    }
+
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.timer_pump_handoff.pumped();
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
@@ -1223,15 +1238,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 }
 
-/// The value a wait tests: from the pool when the address lies in one, else read from the
-/// process's own memory (which may fault-free fail: the read is checked by the kernel).
+/// The value a wait tests: read plainly from the pool when mapped there, else resolve or read
+/// through the kernel (which cannot fault).
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
+    let mut v = [0u8; 8];
+    if super::plain_reads() && memory.read_plain(address as usize, &mut v[..n]) {
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::PlainReads, 1);
+        return Some(u64::from_le_bytes(v));
+    }
     let at = match memory.resolve(address, n as u64) {
         Some((_, p)) => p,
         None => address as *const u8,
     };
-    let mut v = [0u8; 8];
     crate::native::safe_read(at, &mut v[..n]).then(|| u64::from_le_bytes(v))
 }
 
@@ -1332,6 +1352,30 @@ mod timer_cpu_tests {
         assert!(t.timer_needed());
         t.forget_fence(3);
         assert!(!t.timer_needed());
+    }
+
+    #[test]
+    fn an_imminent_submit_only_defers_one_timer_pump() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.hold_limit = None;
+        let fence = t.fence(2, 0).unwrap();
+        t.wait_queue(1, 2, 0, 1);
+        t.host.backend.signal(&fence, 1);
+        assert!(!t.timer_should_pump(true), "give the approaching submit one tick");
+        assert_eq!(t.completed(), vec![(2, 1)], "still publish completed fences");
+        assert!(t.holds());
+        assert!(t.timer_should_pump(true), "the submit may be blocked on TITLE");
+        t.pump();
+        assert!(!t.holds());
+        assert!(!t.timer_should_pump(false), "nothing to pump");
+
+        t.wait_queue(1, 2, 0, 2);
+        assert!(!t.timer_should_pump(true));
+        t.submit_synced(1, Vec::new());
+        assert!(!t.timer_should_pump(true), "the submit pump resets the allowance");
+        assert!(t.timer_should_pump(false), "no reason to defer after the submit");
+        t.hold_limit = Some(std::time::Duration::ZERO);
+        assert!(t.timer_should_pump(true), "keep the explicit hold timeout");
     }
 
     /// A queue wait for a fence nothing signals holds its queue until `hold_limit`, then goes

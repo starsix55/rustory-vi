@@ -156,7 +156,28 @@ struct PoolHits<Buf> {
     /// is that of every view the mapping holds; `None` if not asked for.
     hits: [Option<PoolWay<Buf>>; POOL_WAYS],
 }
-const POOL_WAYS: usize = 4;
+const POOL_WAYS: usize = 8;
+const NAMED_CACHE_SLOTS: usize = 1 << 14;
+
+#[derive(Clone, Copy)]
+struct NamedSlot {
+    record: [u8; 12],
+    epoch: (u64, u64),
+    state: u8, // 0 = empty, 1 = none, 2 = some(key)
+    key: usize,
+}
+
+impl NamedSlot {
+    const EMPTY: Self = Self { record: [0; 12], epoch: (0, 0), state: 0, key: 0 };
+}
+
+#[inline]
+fn named_slot_index(r: [u8; 12]) -> usize {
+    let a = u64::from_ne_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+    let b = u32::from_ne_bytes([r[8], r[9], r[10], r[11]]) as u64;
+    let h = a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h ^ (h >> 32)) as usize) & (NAMED_CACHE_SLOTS - 1)
+}
 impl<Buf> Default for PoolHits<Buf> {
     fn default() -> Self {
         Self { generation: u64::MAX, hits: Default::default() }
@@ -245,6 +266,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     table_ranges: bool,
     clean_tables: table_clean::CleanTables,
     last_pool: PoolHit<B::Buffer>,
+    named_cache: RefCell<Vec<NamedSlot>>,
     release_generation: Cell<u64>,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
@@ -738,6 +760,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
+            named_cache: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             #[cfg(target_os = "macos")]
             trace_mirrors: frame_time::enabled(),
@@ -1142,6 +1165,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn resolve(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
         crate::native::freed::check(addr, len, "resolve");
         self.forget_released();
+        if self.fast_buffers && let Some((buf, ptr, _)) = self.resolve_pool_hit(addr, len, false)? {
+            return Ok((buf, ptr));
+        }
         match self.memory.resolve(addr, len) {
             Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr)),
             None => self.own_buffer(addr, len)
@@ -1183,48 +1209,64 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// [`Self::resolve_pool_cached`], with the signature of the title's mappings under the view
-    /// ([`Self::alias_signature`]) for [`Self::follow_title_pages`]: the one mapping's, kept with
-    /// the mapping, where the view's pages are all in it (one walk of the pool table a mapping
-    /// and pool-table generation, not one a view). `None` with `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
+    /// ([`Self::alias_signature`]) for [`Self::follow_title_pages`]. `None` when the range crosses
+    /// mapping boundaries or is unmapped in `PoolTable`.
     fn resolve_pool_followed(&self, addr: u64, len: u64) -> Result<Option<FollowedBuffer<B::Buffer>>, String> {
-        let Some(end) = addr.checked_add(len.max(1)) else { return Ok(None) };
-        let generation = self.memory.generation();
-        let fits = |m: &Mapping| m.at <= addr && end <= m.at.saturating_add(m.len);
-        // The signature of a view `m` holds: `m`'s own where the view's pages are all in `m`.
-        let signature = |m: &Mapping, of_mapping: Option<u64>| {
-            if !self.follow_pool_views { return None; }
+        let Some((buf, ptr, (m, of_mapping))) = self.resolve_pool_hit(addr, len, self.follow_pool_views)? else {
+            return Ok(None);
+        };
+        let sig = if !self.follow_pool_views {
+            None
+        } else {
             match Self::alias_range(addr, len) {
                 Some((base, end)) if m.at <= base && end <= m.at.saturating_add(m.len) => of_mapping,
                 _ => self.alias_signature(addr, len),
             }
         };
-        // The reference remembers one mapping; a ring heap's views alternate over a few pools.
+        Ok(Some((buf, ptr, sig)))
+    }
+
+    /// Resolves `[addr, addr + len)` through `last_pool` when one mapping holds it completely,
+    /// populating `last_pool` on a miss so `resolve`, `resolve_span`, `root_view`, and descriptor
+    /// mirroring share the same generation-tagged MRU cache without re-locking `PoolTable`.
+    fn resolve_pool_hit(
+        &self,
+        addr: u64,
+        len: u64,
+        need_sig: bool,
+    ) -> Result<Option<(Rc<B::Buffer>, *const u8, (Mapping, Option<u64>))>, String> {
+        let Some(end) = addr.checked_add(len.max(1)) else { return Ok(None) };
+        let generation = self.memory.generation();
+        let fits = |m: &Mapping| m.at <= addr && end <= m.at.saturating_add(m.len);
         let ways = if self.dense_entries { POOL_WAYS } else { 1 };
         {
             let mut last = self.last_pool.borrow_mut();
             if last.generation == generation {
                 for i in 0..ways {
-                    if let Some((m, buf, sig)) = &last.hits[i]
-                        && fits(m)
-                    {
-                        let found = (buf.clone(), (m.base as u64 + m.offset + addr - m.at) as *const u8, signature(m, *sig));
+                    let hit = match &mut last.hits[i] {
+                        Some((m, buf, sig)) if fits(m) => {
+                            if need_sig && self.follow_pool_views && sig.is_none() {
+                                *sig = self.memory.signature(m.at, m.len);
+                            }
+                            Some((*m, buf.clone(), *sig))
+                        }
+                        _ => None,
+                    };
+                    if let Some((m, buf, sig)) = hit {
+                        let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
                         if i != 0 { last.hits.swap(0, i); }
                         #[cfg(target_os = "macos")]
                         if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
-                        return Ok(Some(found));
+                        return Ok(Some((buf, ptr, (m, sig))));
                     }
                 }
             }
         }
-        // One lookup in the pool table, not a snapshot of all of it (`mapping_list`): streaming
-        // changes the table between draws, and a snapshot made again per change cost about a
-        // fifth of the remirror time in the world (#537). `generation` was read before the
-        // lookup, so a change after it only makes the hit below stale, never wrong.
         let Some(m) = self.memory.mapping_at(addr) else { return Ok(None) };
-        if !fits(&m) { return Ok(None); } // multi-mapping runs/spans use the established resolver
+        if !fits(&m) { return Ok(None); }
         let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
         let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
-        let of_mapping = if self.follow_pool_views { self.memory.signature(m.at, m.len) } else { None };
+        let of_mapping = if need_sig && self.follow_pool_views { self.memory.signature(m.at, m.len) } else { None };
         let mut last = self.last_pool.borrow_mut();
         if last.generation != generation {
             *last = PoolHits { generation, hits: Default::default() };
@@ -1233,7 +1275,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         last.hits[0] = Some((m, buf.clone(), of_mapping));
         #[cfg(target_os = "macos")]
         if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }
-        Ok(Some((buf, ptr, signature(&m, of_mapping))))
+        Ok(Some((buf, ptr, (m, of_mapping))))
+    }
+
+    fn pool_mapping_cached(&self, addr: u64) -> Option<Mapping> {
+        let end = addr.checked_add(1)?;
+        let generation = self.memory.generation();
+        let ways = if self.dense_entries { POOL_WAYS } else { 1 };
+        let mut last = self.last_pool.borrow_mut();
+        if last.generation == generation {
+            for i in 0..ways {
+                if let Some((m, _, _)) = &last.hits[i]
+                    && m.at <= addr && end <= m.at.saturating_add(m.len)
+                {
+                    let found = *m;
+                    if i != 0 { last.hits.swap(0, i); }
+                    return Some(found);
+                }
+            }
+        }
+        drop(last);
+        self.memory.mapping_at(addr)
     }
 
     /// Brings what heap entries show of title memory up to the pool table, once per change of it
@@ -1279,12 +1341,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         self.drop_moved_snapshots(since, generation);
+        let mem_changed = (since < generation).then(|| self.memory.changed_since(since)).flatten();
+        let mem_touches = |addr: u64, len: u64| match &mem_changed {
+            None => true,
+            Some(c) => {
+                const PAGE: u64 = 1 << 16;
+                let a = (addr & !(PAGE - 1)) as usize;
+                let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b as usize)
+            }
+        };
         // The spans whose range is mapped differently now (their buffers show the old pages).
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
         for (&k, s) in self.spans.borrow_mut().iter_mut() {
             if s.generation != generation {
-                if self.memory.covering(k.0, k.0 + k.1) == s.layout {
+                if !mem_touches(k.0 as u64, k.1 as u64)
+                    || self.memory.covering(k.0, k.0 + k.1) == s.layout
+                {
                     s.generation = generation;
                 } else {
                     stale.push(k);
@@ -1303,7 +1378,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // trying up to 4,096 such entries each time took ~10 ms a world frame under the lock.
         let own = self.own_made.get();
         let changed = (self.own_seen.replace(own) == own && since < generation)
-            .then(|| self.memory.changed_since(since))
+            .then_some(mem_changed)
             .flatten();
         let touched = |&(addr, len): &(u64, u64)| match &changed {
             None => true,
@@ -1327,6 +1402,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if look { SPANNED_LOOKS.with(|n| n.set(n.get() + 1)); }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
         let mut again = 0usize;
+        let check_unmapped = !changed.as_ref().is_some_and(|c| c.is_empty());
         for heap in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
             let mut entries: Vec<usize> = if look {
                 heap.spanned
@@ -1338,7 +1414,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Vec::new()
             };
-            entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+            if check_unmapped {
+                entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+            }
             #[cfg(test)]
             SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
             entries.sort_unstable();
@@ -1510,6 +1588,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let len = len.max(1);
         crate::native::freed::check(addr, len, "resolve");
         self.forget_released();
+        if self.fast_buffers && let Some((buf, ptr, _)) = self.resolve_pool_hit(addr, len, false)? {
+            return Ok((buf, ptr));
+        }
         match self.memory.resolve_prefix(addr, len) {
             Some(super::memory::ResolvedPrefix::Linear(pool, ptr)) => {
                 Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr))
@@ -1872,10 +1953,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
-        // The 1st, 10th, 100th... look: the large views followed and their signatures now.
+        // The 1st, 10th, 100th... look (or 1,000+ only when descriptor tracing is on so world
+        // frames never stall under the lock scanning and formatting tens of thousands of entries).
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let looks = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if matches!(looks, 1 | 10 | 100 | 1_000 | 10_000 | 100_000 | 1_000_000) {
+        if matches!(looks, 1 | 10 | 100)
+            || (super::descriptor_trace::on() && matches!(looks, 1_000 | 10_000 | 100_000 | 1_000_000))
+        {
             let large: Vec<String> = heaps
                 .iter()
                 .flat_map(|h| h.title_views.borrow().iter().filter(|v| v.1.1 >= 16 << 20).map(|(i, &(a, l, _))| format!("{i}: {a:#x}+{l:#x} {:?}", self.alias_signature(a, l).map(|s| format!("{s:#x}")))).collect::<Vec<_>>())
@@ -2828,11 +2912,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
     /// record no longer matches it (a deferred write superseded before drain).
     pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
-        #[cfg(target_os = "macos")]
-        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
-        self.clean_tables.invalidate(heap.start, index, index + 1);
-        // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let record = if self.records_readable(&heap) {
             // SAFETY: the heap's whole range is readable, and `index` is inside it.
             unsafe { record_loaded(handle) }
@@ -2844,25 +2924,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if expected.is_some_and(|want| !same_record(&record, &want)) {
             return Ok(false);
         }
+        self.mirror_with_record(&heap, index, record)
+    }
+
+    /// Mirrors a slot whose live record has already been verified to match `record`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn mirror_verified(&self, handle: u64, record: [u8; 12]) -> Result<bool, String> {
+        let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
+        self.mirror_with_record(&heap, index, record)
+    }
+
+    fn mirror_with_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+        self.clean_tables.invalidate(heap.start, index, index + 1);
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
-        if self.mirror_current(&heap, index, record, memory, epoch) {
+        if self.mirror_current(heap, index, record, memory, epoch) {
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
             return Ok(true);
         }
-        if self.quick_mirrors(&heap) {
+        if self.quick_mirrors(heap) {
             let quick = {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
                 Self::classify(views.get(record), &resources)
             };
-            if let Some(done) = self.mirror_quick(&heap, index, record, quick, memory, epoch) {
+            if let Some(done) = self.mirror_quick(heap, index, record, quick, memory, epoch) {
                 return done;
             }
         }
-        self.mirror_record(&heap, index, record, memory, epoch)
+        self.mirror_record(heap, index, record, memory, epoch)
     }
 
     #[cfg(target_os = "macos")]
@@ -3466,6 +3560,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    pub(crate) fn push_table_range(
+        &self,
+        h: &Rc<NativeHeap<B>>,
+        slot: usize,
+        at: usize,
+        binding: Option<&Binding>,
+        heaps: &mut Vec<Rc<NativeHeap<B>>>,
+        tables: &mut Vec<(usize, usize, usize)>,
+    ) {
+        if h.kind != HeapKind::Resource {
+            return;
+        }
+        let span = Self::table_span(h, slot, at, binding);
+        if !span.is_empty() {
+            let hi = heaps
+                .iter()
+                .position(|other| Rc::ptr_eq(other, h))
+                .unwrap_or_else(|| {
+                    heaps.push(h.clone());
+                    heaps.len() - 1
+                });
+            tables.push((hi, span.start, span.end));
+        }
+    }
+
+    pub(crate) fn collect_list_tables(
+        &self,
+        list: &NativeList<B>,
+        heaps: &mut Vec<Rc<NativeHeap<B>>>,
+        tables: &mut Vec<(usize, usize, usize)>,
+    ) {
+        for cmd in &list.cmds {
+            let (root, binding) = match cmd {
+                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                _ => continue,
+            };
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                self.push_table_range(h, slot, *at, binding, heaps, tables);
+            }
+        }
+    }
+
     /// The resources the records of the tables `lists`' draws and dispatches bind name now: the
     /// entries [`Self::remirror_tables`] mirrors when the lists are encoded, so a texture named
     /// there must be made before (the texture budget).
@@ -3476,70 +3614,102 @@ impl<B: DescriptorBackend> NativeHost<B> {
     where
         B: 'a,
     {
-        use crate::descriptor::View;
+        let mut heaps = Vec::new();
         let mut tables = Vec::new();
-        for cmd in lists.flat_map(|l| &l.cmds) {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
-                _ => continue,
-            };
-            for (slot, r) in root.iter().enumerate() {
-                let Some(Root::Table(h, at)) = r else { continue };
-                if h.kind == HeapKind::Resource {
-                    let span = Self::table_span(h, slot, *at, binding);
-                    if !span.is_empty() {
-                        tables.push((h.start, span.start, span.end));
-                    }
-                }
-            }
+        for l in lists {
+            self.collect_list_tables(l, &mut heaps, &mut tables);
+        }
+        self.resources_named_from(&heaps, tables)
+    }
+
+    pub(crate) fn resources_named_from(
+        &self,
+        heaps: &[Rc<NativeHeap<B>>],
+        mut tables: Vec<(usize, usize, usize)>,
+    ) -> std::collections::HashSet<usize> {
+        use crate::descriptor::View;
+        if tables.is_empty() {
+            return std::collections::HashSet::new();
         }
         tables.sort_unstable();
         tables.dedup();
         let mut named = std::collections::HashSet::new();
         let mut records = Vec::new();
         let mut views = None;
+        let mut cache = self.named_cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(NAMED_CACHE_SLOTS, NamedSlot::EMPTY);
+        }
+        let epoch = (self.resources_epoch.get(), crate::descriptor::forget_epoch());
         let step = Self::step(HeapKind::Resource) as usize;
-        let mut scan = |heap: u64, start: usize, end: usize| {
+        let readable: Vec<bool> = heaps.iter().map(|h| self.records_readable(h)).collect();
+        let mut record_view = |record: [u8; 12]| {
+            if record == [0; 12] {
+                return;
+            }
+            let slot_idx = named_slot_index(record);
+            let slot = &mut cache[slot_idx];
+            if slot.state != 0 && slot.record == record && slot.epoch == epoch {
+                if slot.state == 2 {
+                    named.insert(slot.key);
+                }
+                return;
+            }
+            let views = views.get_or_insert_with(crate::descriptor::view_records);
+            let key = match views.get(record) {
+                Ok(v) => match &*v {
+                    View::Shader(r, _) | View::Unordered(r, ..) => Some(*r),
+                    View::Placed(_, res, d) => Some(super::textures::placed_key(
+                        u64::from(d[10]) | u64::from(d[11]) << 32,
+                        res,
+                    )),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            *slot = match key {
+                Some(k) => {
+                    named.insert(k);
+                    NamedSlot { record, epoch, state: 2, key: k }
+                }
+                None => NamedSlot { record, epoch, state: 1, key: 0 },
+            };
+        };
+        let mut scan = |hi: usize, start: usize, end: usize| {
+            let heap = heaps[hi].start;
+            if readable[hi] {
+                for index in start..end {
+                    // SAFETY: `records_readable` verified the heap's entire descriptor range.
+                    let record = unsafe { record_loaded(heap + (index * step) as u64) };
+                    record_view(record);
+                }
+                return true;
+            }
             records.resize((end - start) * step, 0);
             if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
                 return false;
             }
-            for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
-                let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
-                let views = views.get_or_insert_with(crate::descriptor::view_records);
-                if let Ok(v) = views.get(record) {
-                    match &*v {
-                        View::Shader(r, _) | View::Unordered(r, ..) => {
-                            named.insert(*r);
-                        }
-                        View::Placed(_, res, d) => {
-                            named.insert(super::textures::placed_key(
-                                u64::from(d[10]) | u64::from(d[11]) << 32,
-                                res,
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
+            for chunk in records.chunks_exact(step) {
+                let record: [u8; 12] = chunk[..12].try_into().expect("12 bytes");
+                record_view(record);
             }
             true
         };
         let mut first = 0;
-        while let Some(&(heap, start, mut end)) = tables.get(first) {
+        while let Some(&(hi, start, mut end)) = tables.get(first) {
             let mut next = first + 1;
             // Overlapping tables across shaders may have different lengths but name the same
             // entries. Read their union once, falling back to each table if a page is unmapped.
-            while let Some(&(next_heap, next_start, next_end)) = tables.get(next) {
-                if next_heap != heap || next_start > end {
+            while let Some(&(next_hi, next_start, next_end)) = tables.get(next) {
+                if next_hi != hi || next_start > end {
                     break;
                 }
                 end = end.max(next_end);
                 next += 1;
             }
-            if !scan(heap, start, end) && next - first > 1 {
-                for &(heap, start, end) in &tables[first..next] {
-                    scan(heap, start, end);
+            if !scan(hi, start, end) && next - first > 1 {
+                for &(hi, start, end) in &tables[first..next] {
+                    scan(hi, start, end);
                 }
             }
             first = next;
@@ -4165,7 +4335,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
         #[cfg(test)]
         ROOT_VIEWS.with(|n| n.set(n.get() + 1));
-        let mapping = self.memory.mapping_at(a);
+        let mapping = if self.fast_buffers {
+            self.pool_mapping_cached(a)
+        } else {
+            self.memory.mapping_at(a)
+        };
         addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
     }
 

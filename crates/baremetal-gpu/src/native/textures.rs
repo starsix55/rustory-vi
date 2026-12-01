@@ -4762,16 +4762,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     where
         B: 'a,
     {
+        self.keep_named_with(|this| {
+            let held: Vec<Rc<NativeList<B>>> = this.held.segments().cloned().collect();
+            let mut all: Vec<&NativeList<B>> = lists.collect();
+            all.extend(held.iter().map(|l| &**l));
+            this.host.resources_named(all.into_iter())
+        })
+    }
+
+    pub(super) fn keep_named_tables(
+        &mut self,
+        heaps: &[Rc<super::list::NativeHeap<B>>],
+        tables: Vec<(usize, usize, usize)>,
+    ) -> HashSet<usize> {
+        self.keep_named_with(|this| this.host.resources_named_from(heaps, tables))
+    }
+
+    fn keep_named_with(&mut self, scan: impl FnOnce(&mut Self) -> HashSet<usize>) -> HashSet<usize> {
         if !self.names_wanted() {
             return HashSet::new();
         }
         // shortcut: a record changed after this read (before held work is encoded) still gets the
         // cleared entry and `take_wanted`; reading again at encoding needs the title's state there.
         let since = std::time::Instant::now();
-        let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
-        let mut all: Vec<&NativeList<B>> = lists.collect();
-        all.extend(held.iter().map(|l| &**l));
-        let named = self.host.resources_named(all.into_iter());
+        let named = scan(self);
         if lock_traced() {
             SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }

@@ -766,6 +766,43 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     t.finish_heap_draw_scan(scan);
 }
 
+/// Scans `lists` and any held segments for resource-table texture names without materialising
+/// or cloning `NativeList` segments.
+pub(super) fn keep_named_for_lists(
+    t: &mut MetalTitle,
+    lists: &glue::Lists,
+) -> std::collections::HashSet<usize> {
+    if !t.names_wanted() {
+        return std::collections::HashSet::new();
+    }
+    let mut heaps = Vec::new();
+    let mut tables = Vec::new();
+    lists.each(|l| {
+        for (seg_list, _) in &l.done {
+            t.host.collect_list_tables(seg_list, &mut heaps, &mut tables);
+        }
+        t.host.collect_list_tables(&l.list, &mut heaps, &mut tables);
+        for (_, _, fcmd) in &l.fast.cmds {
+            let (f_tables, binding) = match fcmd {
+                FastCmd::Dispatch { pso, tables, .. } => (tables, pso.get(t).binding.as_ref()),
+                FastCmd::Draw { binding, tables, .. } => {
+                    (tables, binding.as_ref().map(|b| &**b.get(t)))
+                }
+                FastCmd::Ambient { .. } => continue,
+            };
+            for (slot, entry) in f_tables.iter().enumerate() {
+                let Some((th_slot, at)) = entry else { continue };
+                let h = l.fast.heaps[*th_slot as usize].get(t);
+                t.host.push_table_range(h, slot, *at, binding, &mut heaps, &mut tables);
+            }
+        }
+    });
+    for seg in t.held.segments() {
+        t.host.collect_list_tables(seg, &mut heaps, &mut tables);
+    }
+    t.keep_named_tables(&heaps, tables)
+}
+
 /// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
 pub(super) fn sync_targets(l: &mut MetalList) {
     if !enabled() {
