@@ -9,9 +9,10 @@
 //!   as `VICTORY_QUAD_SWAP=1`): a quad permutation with a constant pattern that is the identity,
 //!   a broadcast or a swap across X, Y or the diagonal is one quad operation instead of four
 //!   `QuadReadLaneAt`s and four selects ([`Lower::quad_form_pick`]).
-//!
-//! Both read the same bytes and lanes as the lowering without the switch; only the number of
-//! operations changes. Other bits mean nothing yet.
+//! - **512, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
+//!   requests depth-before-shader and its inputs and outputs support that order.
+//! - **1024, fast math**: omit an operation on a known operand when that cannot change the result.
+//! - **2048, fast flush**: fold constant flushes and omit flushes of values already known flushed.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, V};
@@ -20,6 +21,9 @@ use crate::emit::bitcode::{Attr, Bin, V};
 pub(super) const WIDE_LOADS: u32 = 64;
 /// The bit of the quad swaps.
 pub(super) const QUAD_SWAP: u32 = 128;
+pub(super) const EARLY_DEPTH: u32 = 512;
+pub(super) const FAST_MATH: u32 = 1024;
+pub(super) const FAST_FLUSH: u32 = 2048;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

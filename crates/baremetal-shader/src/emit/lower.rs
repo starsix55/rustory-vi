@@ -35,6 +35,10 @@ pub(crate) use predicate::{atomic, communicates};
 mod synchronized;
 mod paired;
 mod rect;
+mod early_depth;
+#[cfg(test)]
+mod early_depth_tests;
+mod fast_float;
 mod shader_opt;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
@@ -129,6 +133,8 @@ pub(crate) struct Lowered {
     /// Whether it declares rasterizer-ordered views.
     #[cfg(test)]
     pub rovs: bool,
+    #[cfg(test)]
+    pub early_depth: bool,
     /// Barriers added for narrow host waves ([`split_wave_barriers`]).
     #[cfg(test)]
     pub split_barriers: usize,
@@ -380,6 +386,7 @@ fn lower_program_with(
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
         }
+        lower.native_f16 = options.native_f16;
         lower.barycentrics = barycentrics;
         lower.table_words = table_words;
         match lower.run() {
@@ -604,6 +611,8 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// f32 values that a second denormal flush must leave unchanged.
+    flushed_floats: Set<V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -804,6 +813,8 @@ struct Lower<'a> {
     shadow_occlusion: bool,
     lds_bounds: bool,
     frame_seconds_at: Option<u32>,
+    /// [`Options::native_f16`](super::Options).
+    native_f16: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1655,6 +1666,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            flushed_floats: Set::default(),
             low16: Map::default(),
             high16: Map::default(),
             block: vec![None; p.blocks.len()],
@@ -1758,6 +1770,7 @@ impl<'a> Lower<'a> {
             lds_bounds: false,
             shadow_occlusion: false,
             frame_seconds_at: None,
+            native_f16: false,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2795,6 +2808,7 @@ impl<'a> Lower<'a> {
                 *entry = count;
             }
         }
+        self.set_early_depth();
         let table_entries = self.table_entries.into_iter().collect();
         Ok(Lowered {
             #[cfg(test)]
@@ -2836,6 +2850,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             rovs: self.s.flags & flags::ROVS != 0,
+            #[cfg(test)]
+            early_depth: self.s.flags & flags::FORCE_EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             split_barriers: self.split_barriers.len(),
             #[cfg(test)]
@@ -5296,6 +5312,9 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies).
     fn ftz(&mut self, f: V) -> V {
+        if let Some(result) = self.known_ftz(f) {
+            return result;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let (exp, sign, zero) = (
@@ -5307,7 +5326,8 @@ impl<'a> Lower<'a> {
         let den = self.s.m.cmp(c, pred::EQ, e, zero);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
-        self.as_float(r)
+        let r = self.as_float(r);
+        self.mark_flushed(r)
     }
 
     /// Scale a normal f32 by an integer power of two without overflowing
@@ -5358,8 +5378,12 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if let Some(result) = self.known_max_min(max, a, b) {
+            return result;
+        }
         let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let result = self.max_min_flushed(max, a, b);
+        self.mark_flushed(result)
     }
 
     /// [`Self::max_min`] of operands without denormals.
@@ -5786,7 +5810,8 @@ impl<'a> Lower<'a> {
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        self.s.m.select(c, nan, least, median)
+        let result = self.s.m.select(c, nan, least, median);
+        self.mark_flushed(result)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -5882,6 +5907,9 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if let Some(result) = self.known_legacy_mul(a, b) {
+            return result;
+        }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -7060,11 +7088,16 @@ impl<'a> Lower<'a> {
                 let e = self.s.m.bin(c, Bin::And, x, exp);
                 let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
                 let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
+                let result = self.as_float(x);
+                f = self.mark_flushed(result);
             }
         }
         if v.clamp {
+            let known_flushed = self.flushed_floats.contains(&f);
             f = self.unary(7, f);
+            if known_flushed {
+                f = self.mark_flushed(f);
+            }
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
@@ -13489,6 +13522,65 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// `v_fma_f16`, `v_fmac_f16`, `v_mad_f16` and `v_mac_f16` as one native `half` multiply-add
+    /// ([`Options::native_f16`](super::Options), #708): each source's 16 bits as a `half` (`abs`
+    /// clears and `neg` flips the sign bit, as the console's modifiers do, so NaNs keep their
+    /// bits), `dx.op.tertiary.f16` FMad, saturated for `clamp`, and its bits written to the
+    /// destination's half. Rounded once, as the console's fused multiply-add is; the f32 path
+    /// rounds the sum to f32 and again to f16.
+    fn fma16_native(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.omod != 0 {
+            return Err("an output modifier on a 16-bit operation");
+        }
+        let c = self.cur;
+        let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+        let accumulates = matches!(name, "v_fmac_f16" | "v_mac_f16");
+        let mut halves = [None; 3];
+        for (k, half) in halves.iter_mut().enumerate() {
+            let bits = if k == 2 && accumulates {
+                // The accumulator is the destination's half that is written, as in `valu16_op`.
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err("an accumulator");
+                };
+                let high = v.opsel >> 3 & 1 != 0;
+                let x = self.value_half(inst.read(Reg::V(reg)).ok_or("an accumulator")?, high)?;
+                if high {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                }
+            } else {
+                let mut x = self.half_src(inst, k)?;
+                if v.abs >> k & 1 != 0 {
+                    let magnitude = self.s.m.i32(0x7FFF);
+                    x = self.s.m.bin(c, Bin::And, x, magnitude);
+                }
+                if v.neg >> k & 1 != 0 {
+                    let sign = self.s.m.i32(0x8000);
+                    x = self.s.m.bin(c, Bin::Xor, x, sign);
+                }
+                x
+            };
+            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16t);
+            *half = Some(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+        }
+        let [Some(a), Some(b), Some(acc)] = halves else {
+            unreachable!()
+        };
+        let mut r = self.s.op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, acc]);
+        if v.clamp {
+            r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);
+        }
+        let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
+        self.write_half(inst, bits, guard)
+    }
+
     /// 16-bit operations, computed in f32 or i32: f16 sums, differences and
     /// products are exact there and round once to f16 (f32 has the 2 x 11 +
     /// 2 bits that make double rounding harmless); `None` if `name` is none.
@@ -13599,6 +13691,9 @@ impl<'a> Lower<'a> {
                 _ => self.max_min(false, a, b),
             };
             return float_result(self, r);
+        }
+        if self.native_f16 && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16") {
+            return self.fma16_native(inst, name, guard);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);

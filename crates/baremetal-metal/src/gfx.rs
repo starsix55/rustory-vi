@@ -12,6 +12,11 @@ use crate::resources::*;
 
 pub(crate) mod ambient;
 mod buffer_batch;
+mod clear_fold;
+#[cfg(test)]
+mod gate_barrier_tests;
+mod root_replay;
+use self::root_replay::RootReplay;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -1673,31 +1678,23 @@ impl Metal {
         }))
     }
 
-    fn bind_root_compute(
+    fn bind_root_compute<'a>(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
-        root: &RootArgs,
+        root: &'a RootArgs,
         heaps: &Heaps<'_, Metal>,
         statics: Option<&StaticSamplers>,
-        bound_heaps: &mut [Option<usize>; 2],
-        bound_static: &mut Option<usize>,
+        sent: &mut SentCompute<'a>,
     ) {
-        let root = StaticSamplers::args(statics, &root.0);
-        if !root.is_empty() {
+        sent.root.bind(0, &root.0, statics, |ptr, len| {
             // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
-            unsafe {
-                e.setBytes_length_atIndex(
-                    NonNull::new(root.as_ptr().cast_mut().cast()).unwrap(),
-                    root.len(),
-                    ARGUMENT_BUFFER,
-                )
-            };
-        }
+            unsafe { e.setBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) };
+        });
         if let Some(t) = StaticSamplers::table(statics) {
             let key = t as *const ProtocolObject<dyn MTLResource> as usize;
-            if *bound_static != Some(key) {
+            if sent.statics != Some(key) {
                 e.useResource_usage(t, MTLResourceUsage::Read);
-                *bound_static = Some(key);
+                sent.statics = Some(key);
             }
         }
         for (i, (h, slot)) in [
@@ -1709,49 +1706,37 @@ impl Metal {
         {
             if let Some(h) = h {
                 let key = Retained::as_ptr(h.buf()) as *const u8 as usize;
-                if bound_heaps[i] != Some(key) {
+                if sent.heaps[i] != Some(key) {
                     // SAFETY: a live buffer at an in-range slot.
                     unsafe { e.setBuffer_offset_atIndex(Some(h.buf()), 0, slot) };
-                    bound_heaps[i] = Some(key);
+                    sent.heaps[i] = Some(key);
                 }
             }
         }
     }
 
-    fn bind_root_render(
+    fn bind_root_render<'a>(
         &self,
         e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        d: &Draw<'_, Metal>,
+        d: &'a Draw<'_, Metal>,
         bound_heaps: &mut [Option<(usize, u8)>; 2],
+        roots: &mut RootReplay<'a, 4>,
     ) {
         let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
         let fragment = d.fragment_root.as_ref().unwrap_or(root);
         let object = d.object_root.as_ref().unwrap_or(root);
         let (vs, ps, os) = (pipeline.vs_static.as_ref(), pipeline.ps_static.as_ref(), pipeline.object_static.as_ref());
-        let (root, fragment, object) = (
-            StaticSamplers::args(vs, &root.0),
-            StaticSamplers::args(ps, &fragment.0),
-            StaticSamplers::args(os, &object.0),
-        );
-        // SAFETY: setBytes copies the bytes before returning.
-        unsafe {
-            if !root.is_empty() {
-                let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
-                if mesh.is_some() {
-                    e.setMeshBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
-                } else {
-                    e.setVertexBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
-                }
-            }
-            if mesh.is_some_and(|m| m.object) && !object.is_empty() {
-                e.setObjectBytes_length_atIndex(NonNull::new(object.as_ptr().cast_mut().cast()).unwrap(), object.len(), ARGUMENT_BUFFER);
-            }
-            if !fragment.is_empty() {
-                let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
-                e.setFragmentBytes_length_atIndex(p, fragment.len(), ARGUMENT_BUFFER);
-            }
+        // SAFETY: each setBytes copies the bytes before returning.
+        if mesh.is_some() {
+            roots.bind(0, &root.0, vs, |ptr, len| unsafe { e.setMeshBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
+        } else {
+            roots.bind(1, &root.0, vs, |ptr, len| unsafe { e.setVertexBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
         }
+        if mesh.is_some_and(|m| m.object) {
+            roots.bind(2, &object.0, os, |ptr, len| unsafe { e.setObjectBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
+        }
+        roots.bind(3, &fragment.0, ps, |ptr, len| unsafe { e.setFragmentBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) });
         for (t, stage) in [
             (vs, if mesh.is_some() { MTLRenderStages::Mesh } else { MTLRenderStages::Vertex }),
             (os, MTLRenderStages::Object),
@@ -2767,7 +2752,13 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
+        let fold_clears = self.fold_render_clears && per == 0 && !fence_on_barrier
+            && order.is_none_or(|o| o.single.is_some());
+        let mut skip_folded_draw = false;
         for (n, pass) in work.passes.iter().enumerate() {
+            if std::mem::take(&mut skip_folded_draw) {
+                continue;
+            }
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
             let isolated = isolates_encoder_wave(pass);
@@ -2795,7 +2786,16 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    if fold_clears
+                        && let Some(Pass::Render(draw)) = work.passes.get(n + 1)
+                        && let Some(loads) = clear_fold::loads(rp, draw)
+                        && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
+                    {
+                        skip_folded_draw = true;
+                        Ok(())
+                    } else {
+                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None)
+                    }
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -4983,7 +4983,25 @@ struct GateRecord<'a> {
 /// record runs at most, then as many for what it asked for.
 const GATE_STRIDE: usize = 40;
 
+fn gate_output_barrier(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    output: &ProtocolObject<dyn MTLBuffer>,
+    scoped: bool,
+) {
+    if scoped {
+        let resource = NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(output));
+        // SAFETY: the encoder consumes one pointer to a live buffer from this array.
+        unsafe { e.memoryBarrierWithResources_count(NonNull::from(&resource), 1) };
+    } else {
+        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+}
+
 impl Metal {
+    fn scoped_gate_output_barrier(&self) -> bool {
+        self.gate_stats.is_none()
+            && baremetal_core::switch_on!(baremetal_core::switches::COMPUTE_GATE_OUTPUT_BARRIER)
+    }
     fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
         self.gate_kernel(&self.gate, "gate")
     }
@@ -5087,7 +5105,7 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        gate_output_barrier(e, out, self.scoped_gate_output_barrier());
         Ok(())
     }
 
@@ -5179,7 +5197,9 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        // The compute gate only writes its private argument buffer. The input dependency
+        // remains the full wave barrier before this batch. Render gates keep their scope.
+        gate_output_barrier(e, out, pre_scope.is_none() && self.scoped_gate_output_barrier());
         Ok(())
     }
 
@@ -5276,8 +5296,7 @@ impl Metal {
         let mut wave_end = 0usize;
         let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
         let mut bound_pso: Option<usize> = None;
-        let mut bound_heaps: [Option<usize>; 2] = [None, None];
-        let mut bound_static: Option<usize> = None;
+        let mut sent = SentCompute { heaps: [None; 2], statics: None, root: RootReplay::new() };
         let mut last_heaps = None;
         for (idx, &(d, barrier_before)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
@@ -5344,7 +5363,8 @@ impl Metal {
                     self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
                 }
             }
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static);
+            // The indirect gate changes the pipeline and slots 20–25, leaving the root at slot 2.
+            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut sent);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -5457,6 +5477,7 @@ impl Metal {
             set_on_queue,
             order,
             attached_heaps,
+            None,
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -5485,6 +5506,7 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
+        folded: Option<&clear_fold::ClearLoads>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
@@ -5560,7 +5582,7 @@ impl Metal {
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match c.clear {
+            match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
@@ -5635,7 +5657,7 @@ impl Metal {
             let a = desc.depthAttachment();
             a.setTexture(Some(&dp.texture.tex));
             a.setStoreAction(MTLStoreAction::Store);
-            match dp.clear {
+            match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearDepth(v as f64);
@@ -5647,7 +5669,7 @@ impl Metal {
                 let a = desc.stencilAttachment();
                 a.setTexture(Some(&dp.texture.tex));
                 a.setStoreAction(MTLStoreAction::Store);
-                match dp.clear_stencil {
+                match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
                         a.setClearStencil(u32::from(v));
@@ -5720,6 +5742,7 @@ impl Metal {
         );
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender::default();
+        let mut roots = RootReplay::new();
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -5856,7 +5879,7 @@ impl Metal {
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
             }
-            self.bind_root_render(&e, d, &mut sent.bound_heaps);
+            self.bind_root_render(&e, d, &mut sent.bound_heaps, &mut roots);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage_stages(
@@ -6254,6 +6277,12 @@ fn heap_key(h: &Heaps<'_, Metal>) -> [usize; 2] {
     [h.resource, h.sampler].map(|h| h.map_or(0, |h| std::ptr::from_ref(h) as usize))
 }
 
+struct SentCompute<'a> {
+    heaps: [Option<usize>; 2],
+    statics: Option<usize>,
+    root: RootReplay<'a, 1>,
+}
+
 /// The state one render encoder was last given ([`set_if_changed`]); a new encoder starts empty.
 #[derive(Default)]
 struct SentRender {
@@ -6579,11 +6608,8 @@ mod render_target_tests {
 
     /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
     /// cleared to 1.
-    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
-        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let queue = metal.create_queue().unwrap();
-        let fence = metal.create_fence(0).unwrap();
-        let passes = [Pass::Render(RenderPass {
+    fn triangle_pass<'a>(target: &'a Texture, depth: Option<&'a Texture>, clear: Option<[f64; 4]>, draws: &[(&'a RenderPipeline, DrawState)]) -> RenderPass<'a, Metal> {
+        RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
             draws: draws.iter().map(|&(pipeline, state)| Draw {
@@ -6608,13 +6634,71 @@ mod render_target_tests {
                 count: None,
             }).collect(),
             barrier_before: true,
-        })];
+        }
+    }
+
+    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
+    /// cleared to 1.
+    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let passes = [Pass::Render(triangle_pass(target, depth, clear, draws))];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
             waits: &[],
             signals: &[(&fence, 1)],
         }).expect("draw green triangles");
         assert!(metal.wait(&fence, 1, 2000), "draw did not complete");
+    }
+
+    #[test]
+    fn folding_an_adjacent_render_clear_preserves_color_and_depth() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut metal = Metal::new().expect("Metal device");
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let pipeline = green_pipeline(&metal, true, Some(MTLCompareFunction::Less));
+        let texture = |format| {
+            let mut desc = TextureDesc::d2(format, 16, 16);
+            desc.render_target = true;
+            metal.create_texture(&desc).unwrap()
+        };
+        let color = texture(Format::Rgba8Unorm);
+        let depth = texture(Format::D32Float);
+        let mut seed = triangle_pass(&color, Some(&depth), Some([0.0, 0.0, 1.0, 1.0]), &[]);
+        seed.depth.as_mut().unwrap().clear = Some(0.0);
+        let clear = triangle_pass(&color, Some(&depth), Some([1.0, 0.0, 0.0, 1.0]), &[]);
+        let state = DrawState { scissor: Some([0, 0, 8, 16]), ..Default::default() };
+        let mut draw = triangle_pass(&color, Some(&depth), None, &[(&pipeline, state)]);
+        draw.depth.as_mut().unwrap().clear = None;
+        assert!(clear_fold::loads(&clear, &draw).is_none(), "honor a recorded barrier");
+        draw.barrier_before = false;
+        assert!(clear_fold::loads(&clear, &draw).is_some());
+        let heap = metal.create_heap(HeapKind::Resource, 1).unwrap();
+        metal.write_texture(&heap, 0, &color, 0.0);
+        let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true }];
+        draw.draws[0].heaps.resource = Some(&heap);
+        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges };
+        assert!(clear_fold::loads(&clear, &draw).is_none(), "a shader can read the cleared attachment");
+        draw.draws[0].heaps.resource = None;
+        draw.draws[0].heap_access = HeapAccess::default();
+        let passes = [Pass::Render(seed), Pass::Render(clear), Pass::Render(draw)];
+        let mut images = [[0u8; 16 * 16 * 4]; 2];
+        for (i, pixels) in images.iter_mut().enumerate() {
+            metal.fold_render_clears = i > 0;
+            let value = i as u64 + 1;
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes: &passes, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 2000));
+            metal.read_texture(&color, 0, 0, pixels, 16 * 4, 0);
+        }
+        assert_eq!(images[0], images[1]);
+        for (i, pixel) in images[1].as_chunks::<4>().0.iter().enumerate() {
+            let expected = if i % 16 < 8 { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
+            assert_eq!(*pixel, expected);
+        }
     }
 
     #[test]

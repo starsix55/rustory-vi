@@ -169,6 +169,14 @@ were refused as "a hardware SGPR input".
 
 VOP3 0x140 and VOP2 0x006 were named and lowered as GFX10.1's `v_mad_legacy_f32` and `v_mac_legacy_f32`: the legacy product (a zero factor gives +0 against anything), rounded, then the add. On GFX10.3, which is RDNA2, the same encodings are `v_fma_legacy_f32` and `v_fmac_legacy_f32`, one rounding: `llvm-mc -mcpu=gfx1030` assembles `v_fma_legacy_f32` to the bytes gfx1010 gives `v_mad_legacy_f32` and refuses the latter, and gfx1010 and gfx1013 do the opposite (`GFX10_3Insts` brings `FeatureFmaLegacy32Insts`). They are now lowered as DXIL's `fmad` of both factors made 0 where either is 0, which Metal fuses: `legacy_fma_tests` reads (1 + 2^-12)^2 - 1 as 0x3a000400, as `v_fma_f32` gives, where rounding the product first gave 0x3a000000.
 
+## 16-bit multiply-adds as native halves (#708)
+
+By default `v_fma_f16`, `v_fmac_f16`, `v_mad_f16` and `v_mac_f16` widen each half to f32 (`legacyF16ToF32`), multiply-add in f32 and narrow back (`narrow16`): two roundings, and several instructions where the console runs one. With `BAREMETAL_NATIVE_F16=1` (off by default, part of the shader cache key) `Lower::fma16_native` takes the sources' 16 bits as `half` (`abs` clears and `neg` flips the sign bit), emits one `dx.op.tertiary.f16` FMad, `dx.op.unary.f16` Saturate for `clamp`, and writes the result's bits to the destination's half; `omod` is refused as before. A module that uses `half` or `i16` declares native 16-bit types: DXC's 16-bit data layout (`i16:16`, `f16:16`, `i8:8`), the `LowPrecisionPresent` and `UseNativeLowPrecision` flags and SFI0 bit 0x40000. Modules without 16-bit types are written exactly as before.
+
+Metal runs the converter's half FMad fused, with half denormals kept in and out: `f16_fma_tests::native_half_multiply_adds_round_once_on_the_gpu` (baremetal-gpu) checks 20,480 results bit for bit against the exact sum rounded once, and `the_f32_path_double_rounds_where_native_halves_do_not` shows a tie (0x3C01) the f32 path rounds to 0x3C00. On an M1 Max (arm64, Series S) the three hottest f16 programs (about 31% of GPU time) are mostly these instructions; GPU time per frame fell about 10% (#759).
+
+Guess: the console's MODE could flush f16 denormals; the translation keeps them, as RDNA2's default mode does and as the f32 path already did.
+
 ## Scalar absolute difference
 
 `s_absdiff_i32` was decoded but refused ("s_absdiff_i32 is not supported", one compute program in

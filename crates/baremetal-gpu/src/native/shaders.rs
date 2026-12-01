@@ -64,6 +64,9 @@ pub fn options() -> Options {
         barrier_fence: barrier_fence(),
         lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
         quad_sample_mask: sample_mask_on(),
+        // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
+        // options, so of the shader cache key.
+        native_f16: baremetal_core::switches::NATIVE_F16.on(),
         ..Options::default()
     }
 }

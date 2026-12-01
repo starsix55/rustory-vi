@@ -133,6 +133,10 @@ See [switch documentation](switches/) for individual switch entries.
 
 [Legacy multiply-adds on RDNA2 (#321)](native-host-shaders.md#legacy-multiply-adds-on-rdna2-321)
 
+<a name="16-bit-multiply-adds-as-native-halves-708"></a>
+
+[16-bit multiply-adds as native halves (#708)](native-host-shaders.md#16-bit-multiply-adds-as-native-halves-708)
+
 <a name="scalar-absolute-difference"></a>
 
 [Scalar absolute difference](native-host-shaders.md#scalar-absolute-difference)

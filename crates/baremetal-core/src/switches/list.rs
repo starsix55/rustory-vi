@@ -321,6 +321,8 @@ super::switches! {
         "0 restores the old names-path test that counts every covered copy, heap-read or not";
     NARROW_WAVES: Enum = "auto", Gpu, Deprecated, Value,
         "`0` or `1` turns 32-lane runs of wave64 programs off or on; else on only under Wine (Windows host only)";
+    NATIVE_F16: Bool = "off", Gpu, Experimental, Number,
+        "Translates 16-bit float multiply-adds as native half ops instead of in f32 (#708); part of the shader cache key";
     NO_COMM_WAVES: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the communicating multi-wave fallback of the translator; part of the shader cache key";
     NO_CPU_WARN: Bool = "off", Gpu, Stable, SetNotEmptyNotZero,
@@ -545,6 +547,8 @@ super::switches! {
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,
         "Adds a compute wave boundary where known buffer ranges overlap and either dispatch writes", requires CONCURRENT_COMPUTE;
+    COMPUTE_GATE_OUTPUT_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
+        "Restricts each compute gate's output barrier to its indirect arguments buffer", requires CONCURRENT_COMPUTE;
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,
@@ -555,12 +559,16 @@ super::switches! {
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
+    METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
+        "Folds a full clear into the next draw pass when the attachments and order match (#23, review by 2026-12-15)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
         "0 useResource per encoder; heap: a set per heap; other: also pool sets. Unset: heap sets from 24 GiB, pool from 48 GiB";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
+    MSC_GPU_FAMILY: Enum = "off", Metal, Experimental, Value,
+        "1: shader converter targets this GPU's family and macOS. check compares each library (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
@@ -571,6 +579,8 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
+    ROOT_REPLAY_CACHE: Bool = "off", Metal, Experimental, Number,
+        "Skips repeated inline root argument uploads within a Metal encoder (#23, expires 14 days after merge)";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed buffer views in one 256-element window share one texture buffer, wider than each view";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
@@ -626,7 +636,7 @@ super::switches! {
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "0", Shader, Experimental, Value,
-        "Translator speedups bitmask: 64 = 4-dword raw loads, 128 = 1-op quad swaps (#627; review by 2026-12-15)";
+        "64 wide loads, 128 quad swaps, 512 early depth, 1024 exact math, 2048 exact flush (#23, #627, review by 2026-12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

@@ -551,7 +551,7 @@ test_max_fps_and_mute_flags() {
   fixture "$default"
   cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
 #!/bin/bash
-printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
+printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
   "${BAREMETAL_UPSCALER-unset}" \
   "${BAREMETAL_PROBE_ONCE_A_FRAME-unset}" \
   "${BAREMETAL_PLAIN_READS-unset}" \
@@ -578,12 +578,17 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
   "${BAREMETAL_ENSURE_MEMO-unset}" \
   "${BAREMETAL_ARGS_MEMO-unset}" \
   "${BAREMETAL_RECORD_ROOT_ARGS-unset}" \
+  "${BAREMETAL_RAW_HEAP_PUBLISH-unset}" \
+  "${BAREMETAL_FENCE_ON_BARRIER-unset}" \
+  "${BAREMETAL_METAL_FOLD_RENDER_CLEARS-unset}" \
+  "${BAREMETAL_ROOT_REPLAY_CACHE-unset}" \
+  "${BAREMETAL_COMPUTE_GATE_OUTPUT_BARRIER-unset}" \
   "${BAREMETAL_MUTE-unset}" > "$RECORD"
 FIXTURE
   run_script run-native.sh --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,1,192,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1" ]] || fail "--max-fps --mute switches missing: $(cat "$RECORD")"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,1,704,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1" ]] || fail "--max-fps --mute switches missing: $(cat "$RECORD")"
   BAREMETAL_UPSCALER=6 BAREMETAL_MUTE=0 BAREMETAL_SHADER_OPT=64 run_script run-native.sh --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "6,1,1,1,1,1,1,1,1,1,1,64,25,1,1,1,1,1,1,1,1,1,1,1,1,1,0" ]] || fail "explicit env overrides with --max-fps --mute failed"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "6,1,1,1,1,1,1,1,1,1,1,64,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0" ]] || fail "explicit env overrides with --max-fps --mute failed"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
