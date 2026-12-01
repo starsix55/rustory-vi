@@ -1481,6 +1481,18 @@ pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {
     (tag == VIEW_TAG).then(|| VIEWS.view_at(i, generation)).flatten()
 }
 
+/// Whether `record` can name a resource object (`Shader`, `Unordered`, or `Placed`): skips empty,
+/// foreign, and inline constant-buffer records without locking the view table.
+#[inline]
+pub(crate) fn might_name_resource(record: [u8; 12]) -> bool {
+    let tag = u32::from_le_bytes(record[..4].try_into().expect("tag word"));
+    if tag != VIEW_TAG {
+        return false;
+    }
+    let generation = u32::from_le_bytes(record[8..12].try_into().expect("generation word"));
+    (generation >> KIND_SHIFT) != CONSTANT
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.

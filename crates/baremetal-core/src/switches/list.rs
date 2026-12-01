@@ -359,6 +359,8 @@ super::switches! {
         "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "on", Gpu, KillSwitch, Number,
         "0: hot and blank texture probes get a time budget per submission again instead of one per presented frame";
+    RAW_HEAP_PUBLISH: Enum = "off", Gpu, Experimental, Value,
+        "1 publishes raw descriptors at write time; check compares to ordered mirroring (#537, expires 2026-12-15)";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECORD_ROOT_ARGS: Enum = "off", Gpu, Experimental, Value,

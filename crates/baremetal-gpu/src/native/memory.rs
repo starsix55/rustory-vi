@@ -140,11 +140,43 @@ impl Inner {
     }
 }
 
+/// Incremental or full pool-table snapshot for rebuilding the GPU memory page table `[0, 1 << 40)`.
+pub enum TableChanges {
+    /// No mapping overlapping `[0, 1 << 40)` changed after `since`.
+    Unchanged(u64),
+    /// Only `[from, end)` (64 KiB-aligned, disjoint, sorted, `< 1 << 40`) changed; `maps` lists
+    /// every live mapping overlapping those ranges in title-address order.
+    Patch(u64, Vec<(u64, u64)>, Vec<super::addr::Mapping>),
+    /// Change history no longer reaches `since`; caller must rebuild from all live mappings `< 1 << 40`.
+    Full(u64, Vec<super::addr::Mapping>),
+}
+
+const TABLE_LIMIT: usize = 1usize << 40;
+
+fn to_addr_mapping(at: usize, m: Map, pool: &PoolInfo) -> super::addr::Mapping {
+    super::addr::Mapping {
+        at: at as u64,
+        len: m.len as u64,
+        pool: pool.id,
+        base: pool.base,
+        pool_len: pool.len as u64,
+        offset: m.offset as u64,
+    }
+}
+
+fn collect_table_mappings(g: &Inner) -> Vec<super::addr::Mapping> {
+    g.maps
+        .range(..TABLE_LIMIT)
+        .filter_map(|(&at, &m)| Some(to_addr_mapping(at, m, g.pools.get(&m.pool)?)))
+        .collect()
+}
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
     inner: Mutex<Inner>,
     published_generation: std::sync::atomic::AtomicU64,
+    released_pending_flag: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
@@ -437,14 +469,80 @@ impl PoolTable {
         (g.generation, maps)
     }
 
+    /// Live mappings overlapping `[0, 1 << 40)` in title-address order, and the generation read.
+    pub(super) fn table_mappings(&self) -> (u64, Vec<super::addr::Mapping>) {
+        let g = self.lock();
+        (g.generation, collect_table_mappings(&g))
+    }
+
+    /// Changes overlapping the page-table address space `[0, 1 << 40)` since `since`, together with
+    /// the overlapping live mappings needed to patch an existing table atomically under one lock.
+    pub(super) fn table_changes(&self, since: u64) -> TableChanges {
+        use super::addr::PAGE;
+        let g = self.lock();
+        let generation = g.generation;
+        if since == generation {
+            return TableChanges::Unchanged(generation);
+        }
+        if since < g.changes_floor {
+            return TableChanges::Full(generation, collect_table_mappings(&g));
+        }
+        let mut raw: Vec<(u64, u64)> = g
+            .changes
+            .iter()
+            .filter(|&&(cg, a, _)| cg > since && a < TABLE_LIMIT)
+            .filter_map(|&(_, a, b)| {
+                let lo = (a as u64) & !(PAGE - 1);
+                let hi = (b.min(TABLE_LIMIT) as u64 + PAGE - 1) & !(PAGE - 1);
+                (lo < hi).then_some((lo, hi))
+            })
+            .collect();
+        if raw.is_empty() {
+            return TableChanges::Unchanged(generation);
+        }
+        raw.sort_unstable();
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+        for (lo, hi) in raw {
+            match ranges.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => ranges.push((lo, hi)),
+            }
+        }
+        let mut maps = Vec::new();
+        let mut last_at: Option<usize> = None;
+        for &(lo, hi) in &ranges {
+            let (lo, hi) = (lo as usize, hi as usize);
+            let start = g
+                .maps
+                .range(..lo)
+                .next_back()
+                .filter(|&(&at, m)| at.saturating_add(m.len) > lo)
+                .map(|(&at, _)| at)
+                .unwrap_or(lo);
+            for (&at, &m) in g.maps.range(start..hi) {
+                if last_at.is_some_and(|prev| at <= prev) {
+                    continue;
+                }
+                if let Some(pool) = g.pools.get(&m.pool) {
+                    last_at = Some(at);
+                    maps.push(to_addr_mapping(at, m, pool));
+                }
+            }
+        }
+        TableChanges::Patch(generation, ranges, maps)
+    }
+
     /// Whether a pool was released that [`Self::take_released`] has not handed out yet.
     pub fn released_pending(&self) -> bool {
-        !self.lock().released.is_empty()
+        self.released_pending_flag.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Pools released since the last call; the host drops their buffers.
     pub fn take_released(&self) -> Vec<usize> {
-        std::mem::take(&mut self.lock().released)
+        let mut g = self.lock();
+        let released = std::mem::take(&mut g.released);
+        self.released_pending_flag.store(false, std::sync::atomic::Ordering::Release);
+        released
     }
 
     /// Reads `[addr, addr + out.len())` across the title-address spans mapped in this table,
@@ -629,6 +727,7 @@ impl PoolObserver for PoolTable {
         }
         g.maps.retain(|_, m| m.pool != pool.id);
         g.released.push(pool.id);
+        self.released_pending_flag.store(true, std::sync::atomic::Ordering::Release);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -973,6 +1072,33 @@ mod tests {
             Some(ResolvedPrefix::Linear(p, (0x1000_0000 + 0x4_1000) as *const u8))
         );
         assert_eq!(t.resolve_prefix(0x7002_0000, 0x100), None);
+    }
+
+    #[test]
+    fn table_changes_ignores_pools_without_low_mappings_and_patches_splits() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x1000_0000, 0x4_0000, &p, 0);
+        let g0 = t.generation();
+
+        // Creating another pool or mapping above 40 bits leaves < 1 TiB table unchanged.
+        t.pool_created(&pool(2));
+        t.mapped(1usize << 40, 0x1_0000, &pool(2), 0);
+        assert!(matches!(t.table_changes(g0), TableChanges::Unchanged(_)));
+
+        // Unmapping a partial page reports the snapped 64 KiB page and the split pieces overlapping it.
+        t.unmapped(0x1001_4000, 0x4000);
+        match t.table_changes(g0) {
+            TableChanges::Patch(g1, ranges, maps) => {
+                assert_eq!(g1, t.generation());
+                assert_eq!(ranges, vec![(0x1001_0000, 0x1002_0000)]);
+                assert_eq!(maps.len(), 2);
+                assert_eq!((maps[0].at, maps[0].len), (0x1000_0000, 0x1_4000));
+                assert_eq!((maps[1].at, maps[1].len), (0x1001_8000, 0x2_8000));
+            }
+            _ => panic!("expected Patch"),
+        }
     }
 }
 

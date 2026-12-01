@@ -72,14 +72,50 @@ impl Metal {
         }
     }
 
+    /// Stages one dense raw-buffer entry while holding `state` and `ro` across a batch; returns
+    /// `(retained_reused, flush_retired_now)`.
+    fn stage_dense_raw_entry(
+        heap: &Heap,
+        state: &mut crate::dense::Dense<Res, TextureObject>,
+        ro: &mut std::collections::HashSet<usize>,
+        index: usize,
+        allocation: &ProtocolObject<dyn MTLResource>,
+        id: usize,
+    ) -> (bool, bool) {
+        let mut made = false;
+        let change = state.set(
+            index,
+            Some(id),
+            || {
+                made = true;
+                allocation.retain()
+            },
+            None,
+        );
+        if (!ro.is_empty() && ro.remove(&index)) || change.added || change.retired {
+            heap.slices_dirty.set(true);
+        }
+        let retired_views = state.retired_views();
+        let mut flush = false;
+        if heap.set.is_some() {
+            if change.added || change.retired {
+                heap.dirty.set(true);
+            }
+            if retired_views > 0 {
+                heap.views_dirty.set(true);
+            }
+            flush = (change.retired || retired_views > 0)
+                && state.retired() + retired_views > RETIRED_OBJECTS;
+        }
+        (!made, flush)
+    }
+
     pub(super) fn write_raw_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
         const MIN_PARALLEL: usize = 4096;
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
-        if entries.len() < MIN_PARALLEL
-            || workers == 1
-            || !heap.fast_buffers
-            || heap.dense.is_none()
-        {
+        if entries.is_empty() {
+            return;
+        }
+        if entries.len() == 1 || !heap.fast_buffers || heap.dense.is_none() {
             for e in entries {
                 self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
             }
@@ -90,21 +126,116 @@ impl Metal {
         assert!(entries.windows(2).all(|w| w[0].index < w[1].index));
         assert!(entries.last().is_some_and(|e| e.index < heap.count));
         let dense = heap.dense.as_ref().expect("dense heap");
-        let writes: Vec<_> = entries
-            .iter()
-            .map(|e| {
-                let allocation = ProtocolObject::from_ref(&*e.buffer.buf);
-                let id = self.buffer_allocation_identity(&e.buffer);
-                let state = dense.borrow_mut();
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
+
+        if entries.len() < MIN_PARALLEL || workers == 1 {
+            let mut state = dense.borrow_mut();
+            let mut ro = heap.read_only.borrow_mut();
+            let (mut written, mut fast, mut retained, mut same_count, mut null) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut last_buf: Option<(*const Buffer, usize)> = None;
+            for e in entries {
+                let buf_ptr = std::ptr::from_ref(&*e.buffer);
+                let id = match last_buf {
+                    Some((p, id)) if p == buf_ptr => id,
+                    _ => {
+                        let id = self.buffer_allocation_identity(&e.buffer);
+                        last_buf = Some((buf_ptr, id));
+                        id
+                    }
+                };
                 let same = state.is_raw(e.index, id);
                 if !same {
-                    self.bind_dense_buffer(heap, e.index, allocation, id, state);
+                    let allocation = ProtocolObject::from_ref(&*e.buffer.buf);
+                    let (reused, flush) =
+                        Self::stage_dense_raw_entry(heap, &mut state, &mut ro, e.index, allocation, id);
+                    if reused {
+                        retained += 1;
+                    }
+                    if flush {
+                        heap.typed_views.set(state.typed());
+                        drop(ro);
+                        drop(state);
+                        if heap.dirty.get() {
+                            heap.commit_set(self);
+                        } else if heap.views_dirty.get() {
+                            heap.flush_retired_views(self);
+                        }
+                        state = dense.borrow_mut();
+                        ro = heap.read_only.borrow_mut();
+                    }
+                } else {
+                    fast += 1;
                 }
                 let gpu = self.gpu_address(&e.buffer, e.address);
-                (e.index, [gpu, 0, u64::from(e.size)], same)
-            })
-            .collect();
-        let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
+                let words = [gpu, 0, u64::from(e.size)];
+                // SAFETY: checked in bounds (`entries.last().index < heap.count`); exclusive live slot.
+                let slot = unsafe { base.add(e.index) };
+                if !same || unsafe { slot.read_volatile() } != words {
+                    unsafe { slot.write_volatile(words) };
+                    written += 1;
+                    if e.size == 0 {
+                        null += 1;
+                    }
+                } else {
+                    same_count += 1;
+                }
+            }
+            heap.typed_views.set(state.typed());
+            drop(ro);
+            drop(state);
+            self.count(|c| c.entry_writes += written);
+            if heap.trace_mirrors {
+                frame_time::count(Metric::EntrySame, same_count);
+                frame_time::count(Metric::BufferFast, fast);
+                frame_time::count(Metric::BufferRetained, retained);
+                frame_time::count(Metric::MirrorNull, null);
+                frame_time::count(Metric::MirrorBuffer, written - null);
+            }
+            return;
+        }
+
+        let mut writes = Vec::with_capacity(entries.len());
+        let mut last_buf: Option<(*const Buffer, usize)> = None;
+        let mut state = dense.borrow_mut();
+        let mut ro = heap.read_only.borrow_mut();
+        for e in entries {
+            let buf_ptr = std::ptr::from_ref(&*e.buffer);
+            let id = match last_buf {
+                Some((p, id)) if p == buf_ptr => id,
+                _ => {
+                    let id = self.buffer_allocation_identity(&e.buffer);
+                    last_buf = Some((buf_ptr, id));
+                    id
+                }
+            };
+            let same = state.is_raw(e.index, id);
+            if !same {
+                let allocation = ProtocolObject::from_ref(&*e.buffer.buf);
+                let (reused, flush) =
+                    Self::stage_dense_raw_entry(heap, &mut state, &mut ro, e.index, allocation, id);
+                if heap.trace_mirrors && reused {
+                    frame_time::count(Metric::BufferRetained, 1);
+                }
+                if flush {
+                    heap.typed_views.set(state.typed());
+                    drop(ro);
+                    drop(state);
+                    if heap.dirty.get() {
+                        heap.commit_set(self);
+                    } else if heap.views_dirty.get() {
+                        heap.flush_retired_views(self);
+                    }
+                    state = dense.borrow_mut();
+                    ro = heap.read_only.borrow_mut();
+                }
+            }
+            let gpu = self.gpu_address(&e.buffer, e.address);
+            writes.push((e.index, [gpu, 0, u64::from(e.size)], same));
+        }
+        heap.typed_views.set(state.typed());
+        drop(ro);
+        drop(state);
         let (written, same, null) = std::thread::scope(|scope| {
             let len = writes.len().div_ceil(workers);
             let mut stripes = writes.chunks(len);

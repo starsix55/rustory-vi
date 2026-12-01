@@ -162,9 +162,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// View pairs of the pool-offset contract ([`super::addr`]) written into the heap's reserved
     /// entries so far, and the pairs' epoch they were written in.
     pub pairs: std::cell::Cell<(u64, usize)>,
-    /// The page table built for this heap (its view indices are the heap's own) and the pool-table
-    /// generation it is current for.
-    pub table: std::cell::RefCell<Option<(u64, Rc<super::addr::Pages<B>>)>>,
+    /// The page table cache built for this heap (its view indices are the heap's own),
+    /// incrementally patched when mappings change and backed by recycled page-table buffers.
+    pub table: std::cell::RefCell<Option<super::addr::TableCache<B>>>,
     /// The view-stride table (the translator's root SRV `t255`: a dword an entry, see
     /// `NativeHost::view_strides`), made the first time a shader needs it and kept current by
     /// every mirrored write after that.

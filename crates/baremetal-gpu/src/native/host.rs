@@ -162,13 +162,13 @@ const NAMED_CACHE_SLOTS: usize = 1 << 14;
 #[derive(Clone, Copy)]
 struct NamedSlot {
     record: [u8; 12],
-    epoch: (u64, u64),
+    epoch: u64,
     state: u8, // 0 = empty, 1 = none, 2 = some(key)
     key: usize,
 }
 
 impl NamedSlot {
-    const EMPTY: Self = Self { record: [0; 12], epoch: (0, 0), state: 0, key: 0 };
+    const EMPTY: Self = Self { record: [0; 12], epoch: 0, state: 0, key: 0 };
 }
 
 #[inline]
@@ -248,6 +248,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[cfg(target_os = "macos")]
+mod raw_publish;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "table_clean.rs"]
@@ -3158,8 +3160,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && pending.get(&index)
                     != Some(&(record, dependencies.memory, dependencies.resources))
             {
-                let views = views.get_or_insert_with(crate::descriptor::view_records);
-                quick.push((index, record, Self::classify(views.get(record), &resources)));
+                let kind = if same_record(&record, &[0; 12]) {
+                    Quick::Nothing { kind: Nothing::Empty, words: Some(([0; 8], 0)) }
+                } else if &record[..4] != b"vVIE" {
+                    Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }
+                } else {
+                    let views = views.get_or_insert_with(crate::descriptor::view_records);
+                    Self::classify(views.get(record), &resources)
+                };
+                quick.push((index, record, kind));
             }
         }
     }
@@ -3199,8 +3208,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Quick::General => None,
             Quick::Nothing { kind, words } => {
                 // A snapshot of the record replays in the general path (a view whose resource
-                // the title is still releasing).
-                if self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record) { return None; }
+                // the title is still releasing). Empty and non-view records never live in cache.
+                if self.cache_mirrors
+                    && !matches!(kind, Nothing::Empty | Nothing::Foreign)
+                    && self.mirror_cache.borrow().contains_key(&record)
+                {
+                    return None;
+                }
                 Self::forget_entry(heap, index);
                 tables(words);
                 self.count_quick(record, Some(kind), false);
@@ -3706,7 +3720,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return super::FxSet::default();
         }
         tables.sort_unstable();
-        tables.dedup();
+        let mut out = 0usize;
+        for i in 0..tables.len() {
+            let (hi, start, end) = tables[i];
+            if start >= end {
+                continue;
+            }
+            if out > 0 && tables[out - 1].0 == hi && start <= tables[out - 1].2 {
+                tables[out - 1].2 = tables[out - 1].2.max(end);
+            } else {
+                tables[out] = (hi, start, end);
+                out += 1;
+            }
+        }
+        tables.truncate(out);
         let mut named = super::FxSet::default();
         let mut records = Vec::new();
         let mut views = None;
@@ -3714,20 +3741,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if cache.is_empty() {
             cache.resize(NAMED_CACHE_SLOTS, NamedSlot::EMPTY);
         }
-        let epoch = (self.resources_epoch.get(), crate::descriptor::forget_epoch());
+        let epoch = crate::descriptor::forget_epoch();
         let step = Self::step(HeapKind::Resource) as usize;
         let readable: Vec<bool> = heaps.iter().map(|h| self.records_readable(h)).collect();
-        let mut record_view = |record: [u8; 12]| {
-            if record == [0; 12] {
-                return;
+        let mut last: Option<([u8; 12], Option<usize>)> = None;
+        let mut resolve_view = |record: [u8; 12]| -> Option<usize> {
+            if !crate::descriptor::might_name_resource(record) {
+                return None;
+            }
+            if let Some((prev, key)) = last
+                && same_record(&prev, &record)
+            {
+                return key;
             }
             let slot_idx = named_slot_index(record);
             let slot = &mut cache[slot_idx];
             if slot.state != 0 && slot.record == record && slot.epoch == epoch {
-                if slot.state == 2 {
-                    named.insert(slot.key);
-                }
-                return;
+                let key = (slot.state == 2).then_some(slot.key);
+                last = Some((record, key));
+                return key;
             }
             let views = views.get_or_insert_with(crate::descriptor::view_records);
             let key = match views.get(record) {
@@ -3742,12 +3774,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Err(_) => None,
             };
             *slot = match key {
-                Some(k) => {
-                    named.insert(k);
-                    NamedSlot { record, epoch, state: 2, key: k }
-                }
+                Some(k) => NamedSlot { record, epoch, state: 2, key: k },
                 None => NamedSlot { record, epoch, state: 1, key: 0 },
             };
+            last = Some((record, key));
+            key
         };
         let mut scan = |hi: usize, start: usize, end: usize| {
             let heap = heaps[hi].start;
@@ -3755,7 +3786,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for index in start..end {
                     // SAFETY: `records_readable` verified the heap's entire descriptor range.
                     let record = unsafe { record_loaded(heap + (index * step) as u64) };
-                    record_view(record);
+                    if let Some(k) = resolve_view(record) {
+                        named.insert(k);
+                    }
                 }
                 return true;
             }
@@ -3765,7 +3798,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             for chunk in records.chunks_exact(step) {
                 let record: [u8; 12] = chunk[..12].try_into().expect("12 bytes");
-                record_view(record);
+                if let Some(k) = resolve_view(record) {
+                    named.insert(k);
+                }
             }
             true
         };
@@ -4077,6 +4112,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !any_table_pending && !any_heap_pending {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _typed_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepTyped));
         let memory = self.memory.generation();
         let promote = |h: &NativeHeap<B>, index: usize| {
             let handle = h.start + index as u64 * Self::step(h.kind);
@@ -4389,7 +4426,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
-    /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
+    /// incrementally patched across changed address ranges (or rebuilt into a recycled GPU-idle
+    /// buffer) when mappings change.
     pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
         if !addr::fits(heap.count) {
             return Err(format!(
@@ -4397,19 +4435,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.count
             ));
         }
-        if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
+        let cur_gen = self.memory.generation();
+        let pairs_epoch = self.contract.borrow().pairs.epoch;
+        if let Some(ht) = &*heap.table.borrow()
+            && ht.generation == cur_gen
+            && ht.pairs_epoch == pairs_epoch
         {
-            return Ok(t.clone());
+            return Ok(ht.current.clone());
         }
-        let (generation, maps) = self.mapping_list();
-        let mut c = self.contract.borrow_mut();
-        let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
-        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
-        table.write(&words);
-        // The table it replaces stays with the submissions that read it ([`Pages`]).
-        *heap.table.borrow_mut() = Some((generation, table.clone()));
-        Ok(table)
+        let mut slot = heap.table.borrow_mut();
+        if let Some(ht) = slot.as_mut() {
+            if ht.pairs_epoch == pairs_epoch {
+                match self.memory.table_changes(ht.generation) {
+                    super::memory::TableChanges::Unchanged(generation) => {
+                        ht.generation = generation;
+                        return Ok(ht.current.clone());
+                    }
+                    super::memory::TableChanges::Patch(generation, ranges, maps) => {
+                        let mut c = self.contract.borrow_mut();
+                        addr::patch(
+                            &mut ht.words,
+                            &ranges,
+                            &maps,
+                            &mut c.pairs,
+                            heap.count as u32,
+                        );
+                        ht.generation = generation;
+                        ht.pairs_epoch = c.pairs.epoch;
+                        return ht.publish(&self.backend);
+                    }
+                    super::memory::TableChanges::Full(generation, maps) => {
+                        let mut c = self.contract.borrow_mut();
+                        addr::build_into(&maps, &mut c.pairs, heap.count as u32, &mut ht.words);
+                        ht.generation = generation;
+                        ht.pairs_epoch = c.pairs.epoch;
+                        return ht.publish(&self.backend);
+                    }
+                }
+            } else {
+                let (generation, maps) = self.memory.table_mappings();
+                let mut c = self.contract.borrow_mut();
+                addr::build_into(&maps, &mut c.pairs, heap.count as u32, &mut ht.words);
+                ht.generation = generation;
+                ht.pairs_epoch = c.pairs.epoch;
+                return ht.publish(&self.backend);
+            }
+        }
+        let (generation, maps) = self.memory.table_mappings();
+        let mut words = Vec::new();
+        let new_epoch = {
+            let mut c = self.contract.borrow_mut();
+            addr::build_into(&maps, &mut c.pairs, heap.count as u32, &mut words);
+            c.pairs.epoch
+        };
+        let cache = addr::TableCache::new(&self.backend, generation, new_epoch, words)?;
+        let current = cache.current.clone();
+        *slot = Some(cache);
+        Ok(current)
     }
 
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
@@ -5375,6 +5457,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 count,
                 ..
             } => {
+                #[cfg(target_os = "macos")]
+                let r_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepResolve));
                 if let Some(a) = indirect {
                     p.indirect = Some(self.resolve_or_alias(*a, 12)?);
                 }
@@ -5382,6 +5466,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
+                #[cfg(target_os = "macos")]
+                drop(r_timer);
                 tracing::debug!(?groups, "dispatch");
                 if env_set!("BAREMETAL_TRACE_TARGETS") {
                     static G: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -5391,7 +5477,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
+                #[cfg(target_os = "macos")]
+                let s_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepSyncTables));
                 check.sync_tables(self, root, pso.binding.as_ref());
+                #[cfg(target_os = "macos")]
+                drop(s_timer);
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
@@ -5405,6 +5495,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &mut p,
                         Replay::for_stage(recorded.as_deref().and_then(|args| args.first.as_ref())),
                     )?;
+                    #[cfg(target_os = "macos")]
+                    let p_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
                     if b.memory {
                         self.memory_args(heaps.0.as_ref(), &mut p)?;
                     } else if let Some(h) = p.heap.clone() {
@@ -5416,6 +5508,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.atomic_locks {
                         self.lock_word_args(&mut p)?;
                     }
+                    #[cfg(target_os = "macos")]
+                    drop(p_timer);
+                    #[cfg(target_os = "macos")]
+                    let hr_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepRanges));
                     let bh = p.heap.clone().or_else(|| heaps.0.clone());
                     push_stage_heap_ranges(
                         &b.heap_access,
@@ -5427,6 +5523,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         ranges,
                     );
                     p.heap_ranges = (range_start, ranges.len());
+                    #[cfg(target_os = "macos")]
+                    drop(hr_timer);
                 }
                 None => {
                     self.root_args(root, &mut p)?;
@@ -5448,6 +5546,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 state,
                 ..
             } => {
+                #[cfg(target_os = "macos")]
+                let r_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepResolve));
                 if let Some(a) = indirect {
                     p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
                 }
@@ -5455,10 +5555,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
+                #[cfg(target_os = "macos")]
+                drop(r_timer);
                 if !vertex.is_empty() {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
+                #[cfg(target_os = "macos")]
+                let s_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepSyncTables));
                 check.sync_tables(self, root, binding.as_deref());
+                #[cfg(target_os = "macos")]
+                drop(s_timer);
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
@@ -5474,6 +5580,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             &mut p,
                             Replay::for_stage(recorded.as_deref().and_then(|args| args.first.as_ref())),
                         )?;
+                        #[cfg(target_os = "macos")]
+                        let p_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
                         if b.memory {
                             self.memory_args(heaps.0.as_ref(), &mut p)?;
                         }
@@ -5483,6 +5591,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if b.atomic_locks {
                             self.lock_word_args(&mut p)?;
                         }
+                        #[cfg(target_os = "macos")]
+                        drop(p_timer);
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
                             self.translated_args(
@@ -5494,6 +5604,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 &mut p,
                                 Replay::for_stage(recorded.as_deref().and_then(|args| args.fragment.as_ref())),
                             )?;
+                            #[cfg(target_os = "macos")]
+                            let p2_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
                             if ps.memory {
                                 self.memory_args(heaps.0.as_ref(), &mut p)?;
                             }
@@ -5503,17 +5615,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             if ps.atomic_locks {
                                 self.lock_word_args(&mut p)?;
                             }
+                            #[cfg(target_os = "macos")]
+                            drop(p2_timer);
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
+                        #[cfg(target_os = "macos")]
+                        let wp_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
                         if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
                             && let Some(h) = p.heap.clone()
                         {
                             self.write_pairs(&h)?;
                         }
+                        #[cfg(target_os = "macos")]
+                        drop(wp_timer);
                     }
                     None => self.root_args(root, &mut p)?,
                 }
                 if !matches!(call, DrawCall::Mesh { .. }) {
+                    #[cfg(target_os = "macos")]
+                    let v_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepResolve));
                     for &(slot, address, size) in vertex {
                         let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
                         p.vertex.push((slot, buffer, ptr));
@@ -5523,9 +5643,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     {
                         p.index = Some(self.resolve_span(*a, u64::from(*size))?);
                     }
+                    #[cfg(target_os = "macos")]
+                    drop(v_timer);
                 }
                 match binding {
                     Some(b) => {
+                        #[cfg(target_os = "macos")]
+                        let hr_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepRanges));
                         let bh = p.heap.clone().or_else(|| heaps.0.clone());
                         push_stage_heap_ranges(
                             &b.heap_access,
@@ -5552,6 +5676,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             );
                         }
                         p.heap_ranges = (range_start, ranges.len());
+                        #[cfg(target_os = "macos")]
+                        drop(hr_timer);
                     }
                     None => {
                         p.heap_all_stages = STAGE_FIRST | STAGE_FRAGMENT;
@@ -5669,7 +5795,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
+        #[cfg(target_os = "macos")]
+        let batch_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepBatch));
         let mut batch_check = self.batch_tables(lists);
+        #[cfg(target_os = "macos")]
+        drop(batch_timer);
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
         // its window was open hold notes.
         let noted = lists.iter().any(|l| !l.notes.is_empty());
@@ -5723,7 +5853,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
+            #[cfg(target_os = "macos")]
+            let cmd_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepCmds));
             let prepared = self.prep(c, &mut heap_ranges, &mut batch_check);
+            #[cfg(target_os = "macos")]
+            drop(cmd_timer);
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -5733,6 +5867,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             match prepared {
                 Ok(p) => {
+                    #[cfg(target_os = "macos")]
+                    let note_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepNote));
                     // Only a dispatch that will run writes its views.
                     if let Cmd::Dispatch { root, pso, .. } = c {
                         self.note_written(root, pso.binding.as_ref());
@@ -5742,6 +5878,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The other records of an `ExecuteIndirect`: the same preparation, each with
                     // its own record (and count index), as if recorded one by one.
                     let more = self.more_records(c, &p);
+                    #[cfg(target_os = "macos")]
+                    drop(note_timer);
                     cmds.push(c);
                     preps.push(p);
                     for q in more {
@@ -6758,6 +6896,35 @@ mod tests {
         // A view running past its mapping goes to the multi-mapping resolver.
         assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
         assert!(h.maps.borrow().is_none());
+    }
+
+    #[test]
+    fn resources_named_from_coalesces_overlapping_and_adjacent_tables() {
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let mut slots = [0u64; 8 * 4];
+        let base = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, base, 8).unwrap();
+        let mut keys = Vec::new();
+        for slot in [1usize, 3, 6] {
+            let addr = 0x7000_0000u64 + (slot as u64) * 0x1000;
+            let res = [2u32, 0, 0, 0, 32, 0, 32, 1, 0, 0, 0, 0, 28, 0];
+            let mut desc = [0u32; 16];
+            desc[0] = 28;
+            desc[1] = 4;
+            desc[10] = addr as u32;
+            desc[11] = (addr >> 32) as u32;
+            crate::descriptor::record(base + slot as u64 * 32, crate::descriptor::View::Placed(false, res, desc));
+            keys.push(super::super::textures::placed_key(addr, &res));
+        }
+        let heaps = [heap];
+        let merged = h.resources_named_from(
+            &heaps,
+            vec![(0, 2, 5), (0, 0, 3), (0, 6, 8), (0, 5, 6), (0, 1, 4)],
+        );
+        assert_eq!(merged.len(), keys.len());
+        for k in keys {
+            assert!(merged.contains(&k));
+        }
     }
 }
 

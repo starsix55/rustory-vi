@@ -21,6 +21,8 @@ use baremetal_backend::resources::{HeapKind};
 use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::metal::Metal;
 
+mod raw_publish;
+
 pub type MetalTitle = Title<Metal>;
 pub type MetalList = TitleList<Metal>;
 
@@ -268,6 +270,9 @@ fn slot_record(handle: u64) -> Option<[u8; 12]> {
 }
 
 fn enqueue_deferred(op: DeferredOp) {
+    if raw_publish::try_publish(std::slice::from_ref(&op)) {
+        return;
+    }
     let flush = {
         let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
         let prev = q.len();
@@ -287,6 +292,9 @@ fn enqueue_deferred(op: DeferredOp) {
 
 fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
     if ops.is_empty() {
+        return;
+    }
+    if raw_publish::try_publish(&ops) {
         return;
     }
     let flush = {
@@ -321,14 +329,16 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
         return;
     }
     t.host.begin_mirror_scope();
+    let check = raw_publish::checking();
     // Filter stale deferred copies and extract realizations under one `view_records` lock.
     let mut ready = Vec::with_capacity(queued.len());
     {
         let mut views = None;
         for op in queued {
+            let candidate = check.then(|| raw_publish::candidate(&op)).flatten();
             match op {
                 DeferredOp::Created { handle, record, realize, in_heap } => {
-                    ready.push((handle, record, realize, in_heap, true));
+                    ready.push((handle, record, realize, in_heap, true, candidate));
                 }
                 DeferredOp::Copied { handle, record, in_heap } => {
                     if in_heap && !t.host.slot_matches(handle, record) {
@@ -340,12 +350,12 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                         .ok()
                         .map(|v| crate::descriptor::view_realize(&v))
                         .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
-                    ready.push((handle, record, realize, in_heap, false));
+                    ready.push((handle, record, realize, in_heap, false, candidate));
                 }
             }
         }
     }
-    for (handle, record, realize, in_heap, placement) in ready {
+    for (handle, record, realize, in_heap, placement, candidate) in ready {
         apply_realize(t, realize, placement);
         if in_heap {
             if placement {
@@ -353,6 +363,9 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
             } else if let Err(e) = t.host.mirror_verified(handle, record) {
                 mirror_slot_log_err(handle, &e);
             }
+        }
+        if let Some((handle, record)) = candidate {
+            raw_publish::compare(t, handle, record);
         }
     }
 }
@@ -2906,6 +2919,9 @@ fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
                     }) else {
                         continue;
                     };
+                    if !in_heap && (step == 16 || !crate::descriptor::might_name_resource(record)) {
+                        continue;
+                    }
                     ops.push(DeferredOp::Copied { handle: h, record, in_heap });
                 }
             }

@@ -100,10 +100,16 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
         state: ([u8; 12], u64, u64),
     ) -> Option<Result<bool, String>> {
         if self.enabled && matches!(kind, Quick::Buffer { .. }) {
+            if self.pending.last().is_some_and(|e| e.index >= index) {
+                self.flush(host, heap);
+            }
             let result = host.mirror_quick_with(heap, index, kind, state, |entry| {
                 self.pending.push(entry);
             });
-            if result.is_none() {
+            if result.is_none()
+                && self.pending.last().is_some_and(|e| e.index >= index)
+                && self.pending.binary_search_by_key(&index, |e| e.index).is_ok()
+            {
                 self.flush(host, heap);
             }
             return result;
@@ -121,7 +127,11 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
                 }
             });
         }
-        self.flush(host, heap);
+        if self.pending.last().is_some_and(|e| e.index >= index)
+            && self.pending.binary_search_by_key(&index, |e| e.index).is_ok()
+        {
+            self.flush(host, heap);
+        }
         let (record, memory, resources) = state;
         host.mirror_quick(heap, index, record, kind, memory, resources)
     }

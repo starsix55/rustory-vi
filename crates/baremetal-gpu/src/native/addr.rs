@@ -133,44 +133,151 @@ pub fn pair_index(first: u32, n: u32) -> u32 {
     first + 2 * n
 }
 
-/// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
-pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
-    let null = pair_index(first, 0);
-    let mut words = vec![0u32; LEVEL_1];
-    for _ in 0..BLOCK / 2 {
-        words.extend([null, 0]);
+const TABLE_LIMIT: u64 = 1 << 40;
+const L1_SPAN: u64 = 1 << 28;
+const TABLE_ALLOC_ALIGN: usize = 256 << 10;
+
+fn fill_null_block(words: &mut Vec<u32>, null: u32) {
+    let start = words.len();
+    words.resize(start + BLOCK, 0);
+    for pair in words[start..].chunks_exact_mut(2) {
+        pair[0] = null;
+        pair[1] = 0;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_mapping_pages(
+    words: &mut Vec<u32>,
+    pairs: &mut Pairs,
+    first: u32,
+    null: u32,
+    m: &Mapping,
+    from: u64,
+    end: u64,
+    last_key: &mut Option<(PairKey, u32)>,
+) {
+    for page in (from..end).step_by(PAGE as usize) {
+        // Addresses of 40 bits only; the translator sends the rest to block 0.
+        if page >> 40 != 0 {
+            break;
+        }
+        let pool_at = m.offset + (page - m.at);
+        if pool_at + PAGE > m.pool_len {
+            continue;
+        }
+        let key = PairKey {
+            pool: m.pool,
+            base: m.base,
+            len: m.pool_len,
+            chunk: pool_at / CHUNK,
+        };
+        let pair = match *last_key {
+            Some((lk, lp)) if lk == key => lp,
+            _ => match pairs.pair(key) {
+                Some(lp) => {
+                    *last_key = Some((key, lp));
+                    lp
+                }
+                None => continue,
+            },
+        };
+        let l1 = (page >> 28) as usize;
+        if words[l1] == 0 {
+            words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
+            fill_null_block(words, null);
+        }
+        let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
+        let in_view = pool_at - key.chunk * CHUNK;
+        words[at] = pair_index(first, pair);
+        words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
+    }
+}
+
+/// Builds the page table into an existing `words` buffer, reusing its heap allocation.
+pub fn build_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &mut Vec<u32>) {
+    let null = pair_index(first, 0);
+    words.clear();
+    words.resize(LEVEL_1, 0);
+    fill_null_block(words, null);
+    let mut last_key: Option<(PairKey, u32)> = None;
     for m in maps {
         let from = m.at.next_multiple_of(PAGE);
-        let end = (m.at + m.len) & !(PAGE - 1);
-        for page in (from..end).step_by(PAGE as usize) {
-            // Addresses of 40 bits only; the translator sends the rest to block 0.
-            if page >> 40 != 0 {
-                break;
-            }
-            let pool_at = m.offset + (page - m.at);
-            if pool_at + PAGE > m.pool_len {
+        let end = m.at.saturating_add(m.len) & !(PAGE - 1);
+        write_mapping_pages(words, pairs, first, null, m, from, end, &mut last_key);
+    }
+}
+
+/// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
+pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
+    let mut words = Vec::new();
+    build_into(maps, pairs, first, &mut words);
+    words
+}
+
+/// Updates `words` in place across the 64 KiB-aligned ranges `ranges` using every mapping
+/// overlapping those ranges (`maps`), producing the same lookups as [`build`] when
+/// `pairs.epoch` has not changed since `words` was built or last patched.
+pub fn patch(
+    words: &mut Vec<u32>,
+    ranges: &[(u64, u64)],
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+) {
+    assert!(words.len() >= LEVEL_1 + BLOCK);
+    let null = pair_index(first, 0);
+    let snap = |lo: u64, hi: u64| -> (u64, u64) {
+        let lo = lo & !(PAGE - 1);
+        let hi = (hi.min(TABLE_LIMIT) + PAGE - 1) & !(PAGE - 1);
+        (lo, hi)
+    };
+    for &(r_from, r_end) in ranges {
+        let (r_from, r_end) = snap(r_from, r_end);
+        if r_from >= r_end {
+            continue;
+        }
+        let l1_start = r_from >> 28;
+        let l1_last = (r_end - 1) >> 28;
+        for l1 in l1_start..=l1_last {
+            let block = words[l1 as usize] as usize;
+            if block == 0 {
                 continue;
             }
-            let key = PairKey {
-                pool: m.pool,
-                base: m.base,
-                len: m.pool_len,
-                chunk: pool_at / CHUNK,
-            };
-            let Some(pair) = pairs.pair(key) else { continue };
-            let l1 = (page >> 28) as usize;
-            if words[l1] == 0 {
-                words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
-                words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
+            let blk_base = l1 << 28;
+            let lo = r_from.max(blk_base);
+            let hi = r_end.min(blk_base + L1_SPAN);
+            let p_lo = ((lo >> 16) as usize) & 0xFFF;
+            let p_hi = (((hi - 1) >> 16) as usize & 0xFFF) + 1;
+            let start = LEVEL_1 + block * BLOCK + p_lo * 2;
+            let stop = LEVEL_1 + block * BLOCK + p_hi * 2;
+            for pair in words[start..stop].chunks_exact_mut(2) {
+                pair[0] = null;
+                pair[1] = 0;
             }
-            let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
-            let in_view = pool_at - key.chunk * CHUNK;
-            words[at] = pair_index(first, pair);
-            words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
         }
     }
-    words
+    let mut last_key: Option<(PairKey, u32)> = None;
+    for m in maps {
+        let m_from = m.at.next_multiple_of(PAGE);
+        let m_end = (m.at.saturating_add(m.len) & !(PAGE - 1)).min(TABLE_LIMIT);
+        if m_from >= m_end {
+            continue;
+        }
+        let mut ri = ranges.partition_point(|&(_, re)| snap(0, re).1 <= m_from);
+        while ri < ranges.len() {
+            let (r_lo, r_hi) = snap(ranges[ri].0, ranges[ri].1);
+            if r_lo >= m_end {
+                break;
+            }
+            let p_from = m_from.max(r_lo);
+            let p_end = m_end.min(r_hi);
+            if p_from < p_end {
+                write_mapping_pages(words, pairs, first, null, m, p_from, p_end, &mut last_key);
+            }
+            ri += 1;
+        }
+    }
 }
 
 /// A root SRV or UAV address as the translator's root views want it (`emit`, "Root SRVs and root
@@ -284,6 +391,95 @@ impl<B: ComputeBackend> Pages<B> {
         assert!(words.len() * 4 <= self.len);
         // SAFETY: inside the buffer `buf` keeps; the GPU does not read a table before it is bound.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast(), words.len()) };
+    }
+}
+
+struct RetiredTable<B: ComputeBackend> {
+    pages: Rc<Pages<B>>,
+    mark: std::cell::Cell<Option<u64>>,
+}
+
+/// Per-heap page table state: caches built words for incremental patching and recycles
+/// GPU-completed [`Pages`] buffers instead of allocating a fresh host buffer per generation.
+pub struct TableCache<B: ComputeBackend> {
+    pub generation: u64,
+    pub pairs_epoch: u64,
+    pub words: Vec<u32>,
+    pub current: Rc<Pages<B>>,
+    retired: std::collections::VecDeque<RetiredTable<B>>,
+}
+
+impl<B: ComputeBackend> TableCache<B> {
+    const MAX_RETIRED: usize = 8;
+
+    pub fn new(
+        backend: &B,
+        generation: u64,
+        pairs_epoch: u64,
+        words: Vec<u32>,
+    ) -> Result<Self, String> {
+        let alloc = (words.len() * 4).max(1).next_multiple_of(TABLE_ALLOC_ALIGN);
+        let current = Rc::new(Pages::new(backend, alloc)?);
+        current.write(&words);
+        Ok(TableCache {
+            generation,
+            pairs_epoch,
+            words,
+            current,
+            retired: std::collections::VecDeque::new(),
+        })
+    }
+
+    /// Retires `current`, publishes the current `words` into either a retired GPU-idle buffer or a
+    /// new buffer of `words.len() * 4` rounded up to [`TABLE_ALLOC_ALIGN`], and returns it.
+    pub fn publish(&mut self, backend: &B) -> Result<Rc<Pages<B>>, String> {
+        let bytes = self.words.len() * 4;
+        let Some(cur_mark) = backend.work_mark() else {
+            self.retired.clear();
+            let alloc = bytes.max(1).next_multiple_of(TABLE_ALLOC_ALIGN);
+            let fresh = Rc::new(Pages::new(backend, alloc)?);
+            fresh.write(&self.words);
+            self.current = fresh;
+            return Ok(self.current.clone());
+        };
+        let alone = Rc::strong_count(&self.current) == 1 && Rc::strong_count(&self.current.buf) == 1;
+        for entry in &self.retired {
+            if entry.mark.get().is_none()
+                && Rc::strong_count(&entry.pages) == 1
+                && Rc::strong_count(&entry.pages.buf) == 1
+            {
+                entry.mark.set(Some(cur_mark));
+            }
+        }
+        self.retired.retain(|entry| {
+            entry.pages.len >= bytes
+                || !entry.mark.get().is_some_and(|m| backend.work_done(m))
+        });
+        let recycled_idx = self.retired.iter().position(|entry| {
+            entry.pages.len >= bytes
+                && Rc::strong_count(&entry.pages) == 1
+                && Rc::strong_count(&entry.pages.buf) == 1
+                && entry.mark.get().is_some_and(|m| backend.work_done(m))
+        });
+        let next = if let Some(idx) = recycled_idx {
+            let entry = self.retired.remove(idx).expect("checked index");
+            entry.pages.write(&self.words);
+            entry.pages
+        } else {
+            let alloc = bytes.max(1).next_multiple_of(TABLE_ALLOC_ALIGN);
+            let fresh = Rc::new(Pages::new(backend, alloc)?);
+            fresh.write(&self.words);
+            fresh
+        };
+        let prev = std::mem::replace(&mut self.current, next);
+        if self.retired.len() >= Self::MAX_RETIRED {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(RetiredTable {
+            pages: prev,
+            mark: std::cell::Cell::new(alone.then_some(cur_mark)),
+        });
+        Ok(self.current.clone())
     }
 }
 
@@ -487,5 +683,39 @@ mod tests {
         assert_eq!(resolve(&words, &pairs, 0x20_0000_0010), Some((999, 0x10)));
         assert_eq!(lookup(&words, 0x20_0000_0000).unwrap().0, pair_index(FIRST, 6));
         assert_eq!(pairs.keys.len(), PAIRS - 1);
+    }
+
+    #[test]
+    fn incremental_patch_matches_full_build_across_maps_splits_and_unmaps() {
+        let mut p_inc = Pairs::default();
+        let mut p_full = Pairs::default();
+        let base_maps = [
+            map(0x10_0000_0000, 0x8_0000, 1, 0x20_0000, 0),
+            map(0x20_0000_0000, 0x4_0000, 2, 0x10_0000, 0x1_0000),
+        ];
+        let mut words = build(&base_maps, &mut p_inc, FIRST);
+        let full0 = build(&base_maps, &mut p_full, FIRST);
+        assert_eq!(words, full0);
+
+        let updated_maps = [
+            map(0x10_0000_0000, 0x2_4000, 1, 0x20_0000, 0),
+            map(0x10_0002_8000, 0x5_8000, 1, 0x20_0000, 0x2_8000),
+            map(0x20_0000_0000, 0x2_0000, 2, 0x10_0000, 0x1_0000),
+            map(0x30_0000_0000, 0x3_0000, 3, 0x10_0000, 0),
+        ];
+        let ranges = [
+            (0x10_0002_0000, 0x10_0003_0000),
+            (0x20_0002_0000, 0x20_0004_0000),
+            (0x30_0000_0000, 0x30_0003_0000),
+        ];
+        patch(&mut words, &ranges, &updated_maps, &mut p_inc, FIRST);
+        let expected = build(&updated_maps, &mut p_full, FIRST);
+
+        for region in [0x10_0000_0000u64, 0x20_0000_0000, 0x30_0000_0000] {
+            for page in 0..10u64 {
+                let va = region + page * PAGE + 0x123;
+                assert_eq!(resolve(&words, &p_inc, va), resolve(&expected, &p_full, va), "{va:#x}");
+            }
+        }
     }
 }
