@@ -963,10 +963,9 @@ fn run_job(job: Job) {
             with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
         }
         Job::Present { queue, keys } => {
-            present_now(queue, &keys);
-            if submit_worker().is_some() {
-                frame_time::report();
-            }
+            let presented = present_now(queue, &keys);
+            super::textures::maybe_log_watch_trace(false);
+            super::ab::present(presented, &SUBMIT_ORDER);
         }
         Job::Flush(done) => {
             let _ = done.send(());
@@ -1018,6 +1017,9 @@ impl Lists<'_> {
         }
     }
 }
+
+/// Submission order, also held when an A/B phase changes at a present boundary.
+static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
@@ -1072,9 +1074,8 @@ fn apply_drew() {
 fn submit_now(queue: This, lists: &Lists) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
-    static ORDER: Mutex<()> = Mutex::new(());
     let order_wait = Timer::new(Metric::OrderWait);
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -2353,23 +2354,25 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     super::exposure::presented();
     pass_present(resource);
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
-    let queued = submit_worker().is_some();
-    send(Job::Present { queue: queue as usize, keys });
-    drop(present);
-    super::textures::maybe_log_watch_trace(false);
-    // Queued, the frame is presented (and reported) by the submit thread.
-    if !queued {
-        frame_time::report();
+    if let Some(w) = submit_worker() {
+        drop(present);
+        enqueue(w, Job::Present { queue: queue as usize, keys });
+    } else {
+        let presented = present_now(queue as usize, &keys);
+        drop(present);
+        super::textures::maybe_log_watch_trace(false);
+        super::ab::present(presented, &SUBMIT_ORDER);
     }
 }
 
-fn present_now(queue: usize, keys: &[usize]) {
+fn present_now(queue: usize, keys: &[usize]) -> bool {
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
         t.present(queue, keys)
     });
+    let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
         Some(Ok(false)) => {
@@ -2377,6 +2380,7 @@ fn present_now(queue: usize, keys: &[usize]) {
         }
         _ => {}
     }
+    presented
 }
 
 /// Nanoseconds since the first present, at the last present.

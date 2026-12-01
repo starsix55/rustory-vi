@@ -523,6 +523,8 @@ super::switches! {
         "Textures earlier dispatches wrote stop taking title memory before the next sync, not after it";
 
     // Metal
+    AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
+        "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,

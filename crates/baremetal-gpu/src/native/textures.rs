@@ -3352,7 +3352,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// runs.
     #[cfg(target_os = "macos")]
     pub(super) fn take_probe_round(&mut self, frame: u64) -> bool {
-        if !switch::on(switch::PROBE_ONCE_A_FRAME) || frame == 0 {
+        let once = super::ab::Switch::ProbeOnce.enabled(switch::on(switch::PROBE_ONCE_A_FRAME));
+        if !once || frame == 0 {
             return true;
         }
         if self.probe_round_frame == frame {
