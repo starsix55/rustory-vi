@@ -91,6 +91,8 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// Cached `minimumTextureBufferAlignmentForPixelFormat` per raw `MTLPixelFormat`.
+    pub(crate) texbuf_aligns: std::cell::RefCell<Vec<(usize, usize)>>,
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -405,6 +407,28 @@ pub struct Pipeline(
     pub(crate) Option<crate::gfx::StaticSamplers>,
 );
 
+#[derive(Default)]
+pub(crate) struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+pub(crate) type FxBuild = std::hash::BuildHasherDefault<Fx>;
+
 /// A wrapped range of title memory.
 pub struct Buffer {
     pub(crate) buf: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -420,7 +444,7 @@ pub struct Buffer {
     /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
     /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
     pub(crate) views: std::cell::RefCell<std::collections::HashMap<
-        (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
+        (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>, FxBuild,
     >>,
 }
 
@@ -588,6 +612,7 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window: baremetal_core::env_on("BAREMETAL_TEXBUF_WINDOW"),
+            texbuf_aligns: Default::default(),
         })
     }
 

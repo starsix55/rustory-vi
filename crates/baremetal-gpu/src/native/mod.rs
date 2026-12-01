@@ -58,7 +58,33 @@ pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
 pub mod memory;
+mod recorded_root;
 pub use memory::set_pool_release_hook;
+
+/// Shared Fx-style hasher and integer-keyed collections used across native-host hot paths.
+#[derive(Default)]
+pub(crate) struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+pub(crate) type FxBuild = std::hash::BuildHasherDefault<Fx>;
+pub(crate) type FxMap<K, V> = std::collections::HashMap<K, V, FxBuild>;
+pub(crate) type FxSet<T> = std::collections::HashSet<T, FxBuild>;
 #[cfg(target_os = "macos")]
 pub mod offline;
 #[cfg(target_os = "macos")]

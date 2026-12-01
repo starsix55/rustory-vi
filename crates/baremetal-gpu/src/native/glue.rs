@@ -1135,7 +1135,10 @@ fn submit_now(queue: This, lists: &Lists) {
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                named = super::list_local::keep_named_for_lists(t, lists);
+                {
+                    let _tables = Timer::new(Metric::SyncNamedTables);
+                    named = super::list_local::keep_named_for_lists(t, lists);
+                }
                 super::list_local::keep_heap_draw_sources_for_lists(t, lists);
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the

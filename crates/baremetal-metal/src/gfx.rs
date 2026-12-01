@@ -1961,10 +1961,19 @@ impl ResourceBackend for Metal {
             return false;
         }
         let pf = pixel_format(format);
-        let align = self
-            .dev
-            .minimumTextureBufferAlignmentForPixelFormat(pf)
-            .max(elem_bytes);
+        let align = {
+            let mut cache = self.texbuf_aligns.borrow_mut();
+            let raw = pf.0;
+            match cache.iter().find(|&&(k, _)| k == raw) {
+                Some(&(_, cached)) => cached,
+                None => {
+                    let queried = self.dev.minimumTextureBufferAlignmentForPixelFormat(pf);
+                    cache.push((raw, queried));
+                    queried
+                }
+            }
+        }
+        .max(elem_bytes);
         let offset = title as usize - buffer.base as usize;
         // A texture buffer must start at a multiple of `align` (16 bytes here). A view that starts
         // inside a 16-byte unit gets one that starts at the multiple below, and the entry's
@@ -2001,6 +2010,48 @@ impl ResourceBackend for Metal {
         };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
         let key = (start, width, pf.0, writable);
+        let gpu = self.gpu_address(buffer, title);
+        let metadata = u64::from(size) | (skip as u64) << 32;
+        let views = buffer.views.borrow();
+        if let Some(cached) = views.get(&key) {
+            frame_time::count(Metric::TexbufCached, 1);
+            let tex_id = resource_id(cached.gpuResourceID());
+            let words = [gpu, tex_id, metadata];
+            if let Some(dense) = &heap.dense
+                && index < heap.count
+                && dense.borrow().get(index).is_some_and(|(old_id, _, old_view)| {
+                    let id = (ProtocolObject::from_ref(&*buffer.buf) as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
+                    old_id == id && old_view.is_some_and(|v| std::ptr::eq(&**v, &**cached))
+                })
+            {
+                // SAFETY: `index < heap.count` is verified above and title excludes writes during mirror.
+                let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
+                if unsafe { p.read_volatile() } == words {
+                    if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
+                    return true;
+                }
+                // SAFETY: same live slot and unchanged backing/view; only offset/size words changed.
+                unsafe { p.write_volatile(words); }
+                self.count(|c| c.entry_writes += 1);
+                if heap.trace_mirrors { frame_time::count(Metric::MirrorTyped, 1); }
+                drop(views);
+                heap.note_entry(index, false, false);
+                return true;
+            }
+            let tex = cached.clone();
+            drop(views);
+            let keep_buf: Res = ProtocolObject::from_ref(&*buffer.buf).retain();
+            self.heap_entry(
+                heap,
+                index,
+                words,
+                Some(Rc::new((keep_buf, Some(tex)))),
+                Metric::MirrorTyped,
+                true,
+            );
+            return true;
+        }
+        drop(views);
         let mut views = buffer.views.borrow_mut();
         let tex = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
@@ -2034,12 +2085,10 @@ impl ResourceBackend for Metal {
             tex
         };
         drop(views);
-        let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
         let keep_buf: Res = ProtocolObject::from_ref(&*buffer.buf).retain();
         // IRDescriptorTableSetBufferView: the view's own address, the texture buffer, and
         // metadata = size | the view's element offset in the texture << 32.
-        let metadata = u64::from(size) | (skip as u64) << 32;
         self.heap_entry(
             heap,
             index,

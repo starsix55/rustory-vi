@@ -1,7 +1,8 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
-use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}};
+use std::cell::{Cell, RefCell};
+use crate::native::FxMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -12,18 +13,19 @@ pub(super) struct Dependencies {
 
 pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
 
-/// The entries of one heap found clean under one set of dependencies: disjoint, merged ranges
-/// `start -> end`. A mark under other dependencies replaces them (older marks are only dropped).
+/// The entries of one heap found clean under one set of dependencies: sorted, disjoint, merged
+/// `[start, end)` ranges. Using a flat `Vec` avoids `BTreeMap` node and scratch `Vec` allocations
+/// across thousands of checks per frame. A mark under other dependencies replaces them.
 #[derive(Default)]
 struct Clean {
     dependencies: Option<Dependencies>,
-    ranges: BTreeMap<usize, usize>,
+    ranges: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
-    entries: RefCell<HashMap<(u64, *const ()), Clean>>,
+    entries: RefCell<FxMap<(u64, *const ()), Clean>>,
     scratch: RefCell<Vec<(usize, usize)>>,
 }
 
@@ -63,11 +65,13 @@ impl CleanTables {
             return gaps;
         };
         let mut from = first;
-        // The range starting at or before `first` may reach into the table; then those after it.
-        let before = clean.ranges.range(..=first).next_back().map(|(&a, &b)| (a, b));
-        for (a, b) in before.into_iter().chain(clean.ranges.range(first + 1..end).map(|(&a, &b)| (a, b))) {
-            if from >= end {
+        let idx = clean.ranges.partition_point(|&(a, _)| a <= first).saturating_sub(1);
+        for &(a, b) in &clean.ranges[idx..] {
+            if from >= end || a >= end {
                 break;
+            }
+            if b <= from {
+                continue;
             }
             if a > from {
                 gaps.push((from, a.min(end)));
@@ -95,20 +99,18 @@ impl CleanTables {
             clean.dependencies = Some(dependencies);
         }
         let (mut a, mut b) = (first, end);
-        // Merge every range that overlaps or touches [a, b).
-        let touching: Vec<usize> = clean
-            .ranges
-            .range(..=b)
-            .rev()
-            .take_while(|&(_, &e)| e >= a)
-            .map(|(&s, _)| s)
-            .collect();
-        for s in touching {
-            let e = clean.ranges.remove(&s).expect("listed");
-            a = a.min(s);
-            b = b.max(e);
+        let start = clean.ranges.partition_point(|&(_, e)| e < a);
+        let mut stop = start;
+        while stop < clean.ranges.len() && clean.ranges[stop].0 <= b {
+            a = a.min(clean.ranges[stop].0);
+            b = b.max(clean.ranges[stop].1);
+            stop += 1;
         }
-        clean.ranges.insert(a, b);
+        if start < stop {
+            clean.ranges.splice(start..stop, std::iter::once((a, b)));
+        } else {
+            clean.ranges.insert(start, (a, b));
+        }
     }
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
@@ -117,24 +119,26 @@ impl CleanTables {
         }
         let mut entries = self.entries.borrow_mut();
         for (&(h, _), clean) in entries.iter_mut() {
-            if h != heap {
+            if h != heap || clean.ranges.is_empty() {
                 continue;
             }
-            let hit: Vec<(usize, usize)> = clean
-                .ranges
-                .range(..end)
-                .rev()
-                .take_while(|&(_, &e)| e > first)
-                .map(|(&s, &e)| (s, e))
-                .collect();
-            for (s, e) in hit {
-                clean.ranges.remove(&s);
-                if s < first {
-                    clean.ranges.insert(s, first);
+            let start = clean.ranges.partition_point(|&(_, e)| e <= first);
+            let mut stop = start;
+            let mut left = None;
+            let mut right = None;
+            while stop < clean.ranges.len() && clean.ranges[stop].0 < end {
+                let (s, e) = clean.ranges[stop];
+                if s < first && left.is_none() {
+                    left = Some((s, first));
                 }
                 if end < e {
-                    clean.ranges.insert(end, e);
+                    right = Some((end, e));
                 }
+                stop += 1;
+            }
+            if start < stop {
+                let pieces = left.into_iter().chain(right);
+                clean.ranges.splice(start..stop, pieces);
             }
         }
     }

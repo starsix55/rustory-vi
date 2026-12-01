@@ -25,6 +25,7 @@ use super::entries::Entries;
 pub struct PendingTyped {
     typed: Vec<u64>,
     explicit: Vec<u64>,
+    typed_count: usize,
     explicit_count: usize,
     /// The batch leaves typed candidates ordered even after their pending bits are drained.
     batch_ordered: Option<BTreeSet<usize>>,
@@ -56,10 +57,13 @@ impl PendingTyped {
             self.explicit.resize(word + 1, 0);
         }
         let bit = 1u64 << (index & 63);
-        if is_typed {
+        let was_typed = (self.typed[word] & bit) != 0;
+        if is_typed && !was_typed {
             self.typed[word] |= bit;
-        } else {
+            self.typed_count += 1;
+        } else if !is_typed && was_typed {
             self.typed[word] &= !bit;
+            self.typed_count -= 1;
         }
         let was_explicit = (self.explicit[word] & bit) != 0;
         let now_explicit = is_typed && is_explicit;
@@ -78,8 +82,12 @@ impl PendingTyped {
             .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
     }
 
+    pub fn has_any(&self) -> bool {
+        self.typed_count > 0
+    }
+
     pub fn count(&self) -> usize {
-        self.typed.iter().map(|w| w.count_ones() as usize).sum()
+        self.typed_count
     }
 
     pub fn is_explicit(&self, index: usize) -> bool {
@@ -91,6 +99,9 @@ impl PendingTyped {
     }
 
     pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
+        if self.typed_count == 0 {
+            return;
+        }
         let end = end.min(self.typed.len() * 64);
         if start >= end {
             return;
@@ -106,6 +117,7 @@ impl PendingTyped {
                 continue;
             }
             self.typed[w] &= !mask;
+            self.typed_count -= bits.count_ones() as usize;
             let ex = self.explicit[w] & mask;
             if ex != 0 {
                 self.explicit[w] &= !mask;
@@ -129,7 +141,9 @@ impl PendingTyped {
             if bits == 0 {
                 continue;
             }
+            let cleared = self.typed[w] & bits;
             self.typed[w] &= !bits;
+            self.typed_count -= cleared.count_ones() as usize;
             while bits != 0 {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
@@ -1690,6 +1704,7 @@ type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 pub enum Cmd<B: GraphicsBackend> {
     Dispatch {
         pso: Rc<ComputePso<B>>,
+        recorded: Option<std::sync::Arc<super::recorded_root::RecordedArgs>>,
         root: Vec<Option<Root<B>>>,
         heaps: Heaps<B>,
         groups: [usize; 3],
@@ -1756,6 +1771,7 @@ pub enum Cmd<B: GraphicsBackend> {
         pso: Rc<B::RenderPipeline>,
         binding: Option<Rc<Binding>>,
         topology: Topology,
+        recorded: Option<std::sync::Arc<super::recorded_root::RecordedArgs>>,
         root: Vec<Option<Root<B>>>,
         heaps: Heaps<B>,
         targets: Targets<B>,
@@ -1786,6 +1802,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
         match self {
             Cmd::Dispatch {
                 pso,
+                recorded,
                 root,
                 heaps,
                 groups,
@@ -1795,6 +1812,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 records,
             } => Cmd::Dispatch {
                 pso: pso.clone(),
+                recorded: recorded.clone(),
                 root: root.clone(),
                 heaps: heaps.clone(),
                 groups: *groups,
@@ -1885,6 +1903,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 pso,
                 binding,
                 topology,
+                recorded,
                 root,
                 heaps,
                 targets,
@@ -1899,6 +1918,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 pso: pso.clone(),
                 binding: binding.clone(),
                 topology: *topology,
+                recorded: recorded.clone(),
                 root: root.clone(),
                 heaps: heaps.clone(),
                 targets: targets.clone(),
@@ -2412,8 +2432,15 @@ impl<B: GraphicsBackend> NativeList<B> {
         if indirect.is_none() && skip_direct_dispatch(groups) {
             return Ok(());
         }
+        let recorded = super::recorded_root::RecordedArgs::capture(
+            pso.binding.as_ref(),
+            &self.state.compute_root,
+            threads,
+            None,
+        );
         self.cmds.push(Cmd::Dispatch {
             pso,
+            recorded,
             root: self.state.compute_root.clone(),
             heaps: self.state.heaps.clone(),
             groups,
@@ -2750,10 +2777,17 @@ impl<B: GraphicsBackend> NativeList<B> {
         if indirect.is_none() && skip_direct_draw(&call) {
             return Ok(());
         }
+        let recorded = super::recorded_root::RecordedArgs::capture(
+            self.state.graphics_binding.as_deref(),
+            &self.state.graphics_root,
+            [u32::MAX; 3],
+            self.state.draw.quad_sample_mask,
+        );
         self.cmds.push(Cmd::Draw {
             pso: pso.clone(),
             binding: self.state.graphics_binding.clone(),
             topology: *topology,
+            recorded,
             root: self.state.graphics_root.clone(),
             heaps: self.state.heaps.clone(),
             targets: self.state.targets.clone(),

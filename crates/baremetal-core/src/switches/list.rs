@@ -361,6 +361,8 @@ super::switches! {
         "0: hot and blank texture probes get a time budget per submission again instead of one per presented frame";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
+    RECORD_ROOT_ARGS: Enum = "off", Gpu, Experimental, Value,
+        "1 replays recorded fixed shader arguments. check compares with submit-time packing (#536, review by 2026-12-15)";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,

@@ -42,27 +42,7 @@ const CBV_BYTES: usize = 4096;
 /// scanned for candidate indices; skips larger geometry/instance buffers.
 const SBUF_BYTES: usize = 512;
 
-/// An Fx-style hasher for the scan's sets: their keys are small integers, and the default SipHash
-/// was a large part of the scan's time (thousands of buffers and their words a frame).
-#[derive(Default)]
-pub(crate) struct Fx(u64);
-impl std::hash::Hasher for Fx {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
-        }
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
-    }
-}
-type FxBuild = std::hash::BuildHasherDefault<Fx>;
+use super::super::FxBuild;
 
 /// Counters: heap-indexed draws looked at, texture entries their words named, of those null or
 /// stale at the submission, not yet uploaded before the submission sync, made/mirrored again, and

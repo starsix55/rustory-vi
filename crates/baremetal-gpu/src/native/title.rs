@@ -370,20 +370,20 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// GPU-written textures waiting to be copied back into title memory.
     pub(super) back: super::textures::Back<B>,
     /// Keys of textures realized but not yet uploaded once.
-    pub(super) unloaded: std::collections::HashSet<usize>,
+    pub(super) unloaded: super::FxSet<usize>,
     /// Keys of textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`).
-    pub(super) barrier_owned: std::collections::HashSet<usize>,
+    pub(super) barrier_owned: super::FxSet<usize>,
     /// Barrier-owned textures already cleared on pre-write `Map` that may still be `Unmap`-ped.
-    pub(super) barrier_mapped: std::collections::HashSet<usize>,
+    pub(super) barrier_mapped: super::FxSet<usize>,
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
-    pub(super) ensure_memo: std::collections::HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
+    pub(super) ensure_memo: super::FxMap<(u64, usize), super::textures::bake::EnsureMemo>,
     /// Held segments by address: a weak handle (so the address cannot be reused while listed),
     /// the `sync_serial` they were last scanned at, and cached scan inputs (`BAREMETAL_BAKE_HELD_ONCE`).
     #[allow(clippy::type_complexity)]
-    pub(super) held_scanned: std::collections::HashMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
+    pub(super) held_scanned: super::FxMap<usize, (std::rc::Weak<NativeList<B>>, u64, super::textures::bake::HeapFound<B>, u64, Vec<super::textures::bake::BufRec>, u32, super::textures::bake::HeldDeps<B>)>,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -408,7 +408,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Where `Present` shows frames, if the app gave a layer.
     pub(super) surface: Option<Rc<B::Surface>>,
     /// Title textures no view has named yet.
-    pub(super) pending: HashMap<usize, super::textures::TextureInfo>,
+    pub(super) pending: super::FxMap<usize, super::textures::TextureInfo>,
     /// Textures placed in title memory (no resource object), by address: their key and pool.
     pub(super) placed: std::collections::BTreeMap<u64, (usize, usize)>,
     /// The largest placed texture's size: how far before an address a placed texture over it can
@@ -416,16 +416,16 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) placed_reach: u64,
     /// Title textures whose host texture is another's, laid out identically over the same memory
     /// ([`Self::realize`]): that other key (in `textures`), and their own description.
-    pub(super) copies_of: HashMap<usize, (usize, super::textures::TextureInfo)>,
+    pub(super) copies_of: super::FxMap<usize, (usize, super::textures::TextureInfo)>,
     /// Keys in `textures` by the title memory they start at.
-    pub(super) at_memory: HashMap<usize, Vec<usize>>,
+    pub(super) at_memory: super::FxMap<usize, Vec<usize>>,
     /// Keys in `textures` by their contiguous physical `(pool_id, pool_offset)` start.
-    pub(super) at_pool: HashMap<(usize, u64), Vec<usize>>,
+    pub(super) at_pool: super::FxMap<(usize, u64), Vec<usize>>,
     /// [`PoolTable::generation`] last checked for pool-alias sharing invalidation (`refresh_pool_aliases`).
     pub(super) pool_alias_gen: u64,
     /// Live sampled textures whose leading unmapped fine mips were trimmed on creation, plus the
     /// [`PoolTable::generation`] last checked for newly mapped fine mips (`upgrade_trimmed_textures`).
-    pub(super) trimmed: std::collections::HashSet<usize>,
+    pub(super) trimmed: super::FxSet<usize>,
     pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
     /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
@@ -435,22 +435,22 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// in-flight work has completed across all queues.
     pub(super) gpu_epoch: u64,
     pub(super) retired_epoch: u64,
-    pub(super) queue_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
+    pub(super) queue_fences: super::FxMap<usize, (Rc<B::Fence>, u64)>,
     pub(super) pending_epochs: PendingEpochs<B::Fence>,
     /// Keys whose host texture keeps every level whatever `BAREMETAL_TEXTURE_DROP_TOP_MIP` says: a
     /// GPU copy named a level it would have been made without ([`Self::full_levels`]).
-    pub(super) full: std::collections::HashSet<usize>,
+    pub(super) full: super::FxSet<usize>,
     /// Textures a draw that takes views from the heap at indices in its constants named, with the
     /// submission (`sync_serial`) it was recorded before (`textures/bake.rs`): kept meanwhile.
-    pub(super) heap_read: HashMap<usize, u64>,
+    pub(super) heap_read: super::FxMap<usize, u64>,
     /// Resource objects the GPU writes whose texture placed views over the same memory cannot
     /// show (block-compressed views of plain texels of the block's size): the views' keys, and
     /// the submission (`sync_serial`) through which the object's texture is copied into theirs
     /// ([`Self::alias_copies`]).
-    pub(super) alias_copies: HashMap<usize, (Vec<usize>, u64)>,
+    pub(super) alias_copies: super::FxMap<usize, (Vec<usize>, u64)>,
     /// Placed copies another placement covered, mapped to the displacing key; given up once safe
     /// ([`Self::give_up_covered`]).
-    pub(super) covered: HashMap<usize, usize>,
+    pub(super) covered: super::FxMap<usize, usize>,
     /// The covered copies [`Self::give_up_covered`] has still to check in its current sweep.
     pub(super) covered_queue: Vec<usize>,
     /// Give up covered copies by clearing the entries that show them, unless
@@ -559,12 +559,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             textures: Default::default(),
             budget: Default::default(),
             back,
-            unloaded: std::collections::HashSet::new(),
-            barrier_owned: std::collections::HashSet::new(),
-            barrier_mapped: std::collections::HashSet::new(),
+            unloaded: super::FxSet::default(),
+            barrier_owned: super::FxSet::default(),
+            barrier_mapped: super::FxSet::default(),
             sync_serial: 0,
-            ensure_memo: std::collections::HashMap::new(),
-            held_scanned: std::collections::HashMap::new(),
+            ensure_memo: super::FxMap::default(),
+            held_scanned: super::FxMap::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             probe_frame: (u64::MAX, std::time::Duration::ZERO),
@@ -578,13 +578,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             glyph_probe_frame: u64::MAX,
             probe_buf: Vec::new(),
             surface: None,
-            pending: HashMap::new(),
+            pending: super::FxMap::default(),
             placed: Default::default(),
             shared: Default::default(),
             placed_reach: 0,
-            copies_of: HashMap::new(),
-            at_memory: HashMap::new(),
-            at_pool: HashMap::new(),
+            copies_of: super::FxMap::default(),
+            at_memory: super::FxMap::default(),
+            at_pool: super::FxMap::default(),
             pool_alias_gen: 0,
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
@@ -592,11 +592,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
             gpu_epoch: 0,
             retired_epoch: 0,
-            queue_fences: HashMap::new(),
+            queue_fences: super::FxMap::default(),
             pending_epochs: VecDeque::new(),
             full: Default::default(),
-            heap_read: HashMap::new(),
-            alias_copies: HashMap::new(),
+            heap_read: super::FxMap::default(),
+            alias_copies: super::FxMap::default(),
             covered: Default::default(),
             covered_queue: Default::default(),
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
