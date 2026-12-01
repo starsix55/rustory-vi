@@ -63,7 +63,7 @@ pub(crate) fn signal_event(event: usize) {
 
 struct TitleGuard {
     guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
-    held: Option<std::time::Instant>,
+    held: Option<frame_time::LockTiming>,
     kind: Metric,
     /// Nanoseconds of `held` spent draining the queues, billed to their own counters, not `kind`.
     drained: u64,
@@ -84,11 +84,6 @@ impl TitleGuard {
             self.drained += ns;
             frame_time::count(if retired { Metric::DrainRetired } else { Metric::DrainDeferred }, ns);
         }
-    }
-
-    fn kind(mut self, kind: Metric) -> Self {
-        self.kind = kind;
-        self
     }
 
     fn may_reclaim_memory(&self) -> bool {
@@ -112,6 +107,56 @@ impl TitleGuard {
                 | Metric::HoldSync
         )
     }
+
+    /// Service a pending timer tick on the same holder and at the same queue boundary.
+    /// Keep the refresh separate from the operation that acquired `TITLE`.
+    fn finish(mut self) {
+        self.drain(true);
+        let mut elapsed = std::time::Duration::ZERO;
+        if !std::thread::panicking()
+            && REFRESH_DUE.swap(false, Ordering::AcqRel)
+            && let Some(t) = self.guard.as_mut().and_then(|guard| guard.as_mut())
+        {
+            let started = self.held.as_ref().map(|_| std::time::Instant::now());
+            frame_time::count(Metric::TimerTicks, 1);
+            refresh(&mut t.0);
+            elapsed = started.map_or(elapsed, |start| start.elapsed());
+        }
+        self.release(elapsed);
+    }
+
+    fn release(&mut self, refresh_elapsed: std::time::Duration) {
+        let may_reclaim = self.may_reclaim_memory();
+        let mut ready_memory = Vec::new();
+        let mut wake_timer = false;
+        if let Some(guard) = self.guard.as_mut() {
+            if !std::thread::panicking()
+                && may_reclaim
+                && let Some(t) = guard.as_mut()
+            {
+                ready_memory = t.0.host.take_ready_memory();
+            }
+            let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
+            TIMER_PENDING.store(pending, Ordering::Release);
+            if super::timer_wake::enabled() {
+                wake_timer = super::timer_wake::publish(
+                    pending,
+                    guard.as_ref().is_some_and(|t| t.0.timer_poll_needed()),
+                );
+            }
+        }
+        if let Some(held) = self.held.take() {
+            let refresh_ns = refresh_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64;
+            frame_time::lock_released(held, self.kind, self.drained, refresh_ns);
+        }
+        // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
+        // `TITLE`).
+        drop(self.guard.take());
+        if wake_timer {
+            super::timer_wake::wake();
+        }
+        drop(ready_memory);
+    }
 }
 
 impl std::ops::Deref for TitleGuard {
@@ -130,51 +175,18 @@ impl std::ops::DerefMut for TitleGuard {
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
-        self.drain(true);
-        let may_reclaim = self.may_reclaim_memory();
-        let mut ready_memory = Vec::new();
-        let mut wake_timer = false;
-        if let Some(guard) = self.guard.as_mut() {
-            if !std::thread::panicking()
-                && REFRESH_DUE.swap(false, Ordering::AcqRel)
-                && let Some(t) = guard.as_mut()
-            {
-                frame_time::count(Metric::TimerTicks, 1);
-                refresh(&mut t.0);
-            }
-            if !std::thread::panicking()
-                && may_reclaim
-                && let Some(t) = guard.as_mut()
-            {
-                ready_memory = t.0.host.take_ready_memory();
-            }
-            let pending = guard.as_ref().is_some_and(|t| t.0.timer_needed());
-            TIMER_PENDING.store(pending, Ordering::Release);
-            if super::timer_wake::enabled() {
-                wake_timer = super::timer_wake::publish(
-                    pending,
-                    guard.as_ref().is_some_and(|t| t.0.timer_poll_needed()),
-                );
-            }
+        if self.guard.is_some() {
+            self.drain(true);
+            self.release(std::time::Duration::ZERO);
         }
-        if let Some(held) = self.held {
-            frame_time::lock_released(held, self.kind, self.drained);
-        }
-        // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
-        // `TITLE`).
-        drop(self.guard.take());
-        if wake_timer {
-            super::timer_wake::wake();
-        }
-        drop(ready_memory);
     }
 }
 
-fn lock() -> TitleGuard {
+fn lock(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    let held = waiting.map(frame_time::lock_acquired);
-    let mut guard = TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther, drained: 0 };
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
+    let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
     guard.drain(false);
     guard
@@ -268,8 +280,8 @@ fn enqueue_deferred(op: DeferredOp) {
         }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
-    if flush {
-        let _ = try_lock_kind(Metric::HoldMirror);
+    if flush && let Some(guard) = try_lock_kind(Metric::HoldMirror) {
+        guard.finish();
     }
 }
 
@@ -290,8 +302,8 @@ fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
         }
         len >= 4096 && (len / 1024 != prev / 1024)
     };
-    if flush {
-        let _ = try_lock_kind(Metric::HoldMirror);
+    if flush && let Some(guard) = try_lock_kind(Metric::HoldMirror) {
+        guard.finish();
     }
 }
 
@@ -363,7 +375,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return None,
     };
-    let held = waiting.map(frame_time::lock_acquired);
+    let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
     guard.drain(false);
@@ -372,7 +384,7 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
 
 #[cfg(test)]
 pub(super) fn lock_for_test() -> impl Drop {
-    lock()
+    lock(Metric::HoldOther)
 }
 
 use super::textures::{lock_traced, SYNC_PHASES};
@@ -465,7 +477,7 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
 
 fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) { return None; }
-    let mut guard = lock().kind(kind);
+    let mut guard = lock(kind);
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
             return None;
@@ -502,13 +514,15 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
             }
         }
     }
-    guard.as_mut().map(|t| f(&mut t.0))
+    let result = guard.as_mut().map(|t| f(&mut t.0));
+    guard.finish();
+    result
 }
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
 /// (titles read a fence's value from memory), without a call of the title's to drive it.
 /// Unless `BAREMETAL_TIMER_NONBLOCK=0`, a tick while another thread holds [`TITLE`] marks
-/// [`REFRESH_DUE`] instead of parking in `Mutex::lock`, and [`TitleGuard::drop`] runs [`refresh`]
+/// [`REFRESH_DUE`] instead of parking in `Mutex::lock`, and [`TitleGuard::finish`] runs [`refresh`]
 /// right before releasing `TITLE`.
 fn start_timer() {
     let _ = std::thread::Builder::new()
@@ -544,19 +558,19 @@ fn start_timer() {
                         frame_time::count(Metric::TimerTicks, 1);
                         refresh(&mut t.0);
                     }
-                    drop(guard);
+                    guard.finish();
                     if lock_traced() {
                         note_lock(("timer refresh", 0), std::time::Duration::ZERO, got.elapsed());
                     }
                 } else {
                     let asked = std::time::Instant::now();
-                    let mut guard = lock().kind(Metric::HoldTimer);
+                    let mut guard = lock(Metric::HoldTimer);
                     let got = std::time::Instant::now();
                     if let Some(t) = guard.as_mut() {
                         frame_time::count(Metric::TimerTicks, 1);
                         refresh(&mut t.0);
                     }
-                    drop(guard);
+                    guard.finish();
                     if lock_traced() {
                         note_lock(("timer refresh", 0), got - asked, got.elapsed());
                     }
@@ -1184,7 +1198,7 @@ fn submit_now(queue: This, lists: &Lists) {
             drop(prepare);
             with_title_kind(Metric::HoldSync, |t| {
                 let _t = Timer::new(Metric::SyncUpload);
-                t.sync_apply(prepared)
+                super::submit_timing::sync_apply(t, prepared)
             });
         }
     }
@@ -1949,12 +1963,12 @@ fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
     });
     assert!(
         !REFRESH_DUE.load(Ordering::Acquire),
-        "TitleGuard::drop must clear REFRESH_DUE before releasing TITLE"
+        "the explicit refresh must clear REFRESH_DUE before releasing TITLE"
     );
     assert_eq!(
         crate::fence::value(fence),
         7,
-        "TitleGuard::drop must run refresh() and sync completed fence values when REFRESH_DUE was set"
+        "the explicit refresh must sync completed fence values when REFRESH_DUE was set"
     );
     assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }
@@ -2478,11 +2492,13 @@ pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
         return;
     }
     let returned = {
-        let mut guard = lock().kind(Metric::HoldResource);
-        match guard.as_mut() {
+        let mut guard = lock(Metric::HoldResource);
+        let returned = match guard.as_mut() {
             Some(t) => t.0.host.defer_or_return_memory(raw),
             None => Some(raw),
-        }
+        };
+        guard.finish();
+        returned
     };
     drop(returned);
 }
@@ -3100,7 +3116,7 @@ fn a_compiler_crash_spends_the_frame_budget() {
     }
     // The budget is the process's and every other test reads it under `TITLE`: hold it, and start
     // the frame here, so no test of theirs runs while this one has spent the budget.
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     whole_frame();
     let _whole = Whole;
     let before = frame_left_now();
@@ -4302,7 +4318,7 @@ fn indirect_compute_translation_releases_title_and_list_locks() {
     assert!(!shader.native_ready());
 
     {
-        let _title = lock();
+        let _title = lock(Metric::HoldOther);
         *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
     }
     let translated = Cell::new(0);
@@ -7014,7 +7030,7 @@ pub(crate) fn with_spent_frame_budget<R>(f: impl FnOnce() -> R) -> R {
             *BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = crate::prewarm::FrameBudget::new();
         }
     }
-    let _title = lock();
+    let _title = lock(Metric::HoldOther);
     let _reset = Reset;
     spend_frame_budget();
     f()
@@ -7215,7 +7231,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // `HoldTimer`: a timer-kind lock must NEVER drop `RawMemory`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        let mut timer_guard = lock().kind(Metric::HoldTimer);
+        let mut timer_guard = lock(Metric::HoldTimer);
         let ready = timer_guard
             .as_mut()
             .is_some_and(|t| !super::host::has_live_own_wraps() || t.0.host.has_ready_memory_for_test());
@@ -7230,7 +7246,7 @@ fn deferred_memory_reclaim_runs_outside_title_lock_on_title_thread() {
     // Now a title-thread lock (`HoldResource`) must reclaim and drop `raw` strictly after
     // releasing `TITLE`.
     {
-        let _title_guard = lock().kind(Metric::HoldResource);
+        let _title_guard = lock(Metric::HoldResource);
     }
     assert_eq!(
         drop_state.load(Ordering::Acquire),

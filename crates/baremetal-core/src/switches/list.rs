@@ -177,8 +177,14 @@ super::switches! {
     // Gpu
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
+    ARGS_MEMO: Bool = "off", Gpu, Experimental, SetNotZero,
+        "A root view's buffer, GPU address and pool view pair stay cached until the pool table changes";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
+    BAKE_HELD_ONCE: String = "off", Gpu, Experimental, Value,
+        "1: the bake scan reads a held segment once and reuses it for 64 submissions; verify: counts misses";
+    BAKE_RESCAN_AGE: String = "off", Gpu, Experimental, Value,
+        "N (1-63): the bake scan skips held segments scanned in the last N submissions; verify: counts misses";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BAKE_DISPATCH_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
@@ -263,6 +269,8 @@ super::switches! {
         "`<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images", requires TRACE_TARGETS;
     DUMP_WRITERS: List = "unset", Gpu, Deprecated, Value,
         "Comma list of shader hash substrings: logs the buffers their pipelines write (Windows host only)", requires DUMP_TARGETS;
+    ENSURE_MEMO: String = "off", Gpu, Experimental, Value,
+        "1: the bake skips a heap entry its last full pass left shown and unchanged for 16 submissions";
     FAULT_TRACKING: Enum = "auto", Gpu, Deprecated, Value,
         "`1` forces title write-fault tracking on, `0` off; other values: on unless under Rosetta (Windows host only)";
     FOLLOW_CHANGED: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -566,7 +574,7 @@ super::switches! {
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
         "Logs each command buffer when committed (encoders, pipelines, counts) and when it completes";
     TRACE_FRAME_TIME: Bool = "off", Metal, Diagnostic, Number,
-        "Accounts native host wall time per scope and logs a frame time breakdown";
+        "Accounts native host wall time per scope, including locked submit phases, and logs a frame time breakdown";
     TRACE_GATE: Bool = "off", Metal, Diagnostic, Number,
         "Records the largest dispatch record each gate let run or stopped and logs it once a second";
     TRACE_GPU_FAILS: Enum = "unset", Metal, Diagnostic, Value,

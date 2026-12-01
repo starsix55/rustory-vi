@@ -185,6 +185,26 @@ impl<Buf> Default for PoolHits<Buf> {
 }
 type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
 
+/// `BAREMETAL_ARGS_MEMO`: what root views resolved to, for the pool-table generation and pair-slot
+/// epoch in `at`; a change of either empties it.
+struct ArgsMemo<B: DescriptorBackend> {
+    at: (u64, u64),
+    /// Root view address: its pool buffer and GPU address.
+    bufs: HashMap<u64, (Rc<B::Buffer>, u64)>,
+    /// Root view address and heap size: the pair and offset the shader is given.
+    views: HashMap<(u64, usize), (u32, u32)>,
+}
+
+impl<B: DescriptorBackend> ArgsMemo<B> {
+    fn revalidate(&mut self, generation: u64, epoch: u64) {
+        if self.at != (generation, epoch) {
+            self.at = (generation, epoch);
+            self.bufs.clear();
+            self.views.clear();
+        }
+    }
+}
+
 /// What a table scan found a record to be before mirroring it, decoded under one lock of the
 /// view table for the whole table ([`NativeHost::classify`]).
 #[derive(Clone, Copy, Debug)]
@@ -268,6 +288,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     last_pool: PoolHit<B::Buffer>,
     named_cache: RefCell<Vec<NamedSlot>>,
     release_generation: Cell<u64>,
+    /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and pair slots hold.
+    args_memo: RefCell<ArgsMemo<B>>,
+    args_memo_on: bool,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
     mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
@@ -762,6 +785,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             last_pool: RefCell::default(),
             named_cache: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
+            args_memo: RefCell::new(ArgsMemo {
+                at: (u64::MAX, 0),
+                bufs: HashMap::new(),
+                views: HashMap::new(),
+            }),
+            args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
             #[cfg(target_os = "macos")]
             trace_mirrors: frame_time::enabled(),
             memory,
@@ -1686,6 +1715,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         *self.last_pool.borrow_mut() = Default::default();
+        // Its buffers must not outlive the release (as `last_pool`'s).
+        self.args_memo.borrow_mut().revalidate(u64::MAX, 0);
         let mut freed_pairs = Vec::new();
         let contract_heap = {
             let mut buffers = self.buffers.borrow_mut();
@@ -2308,6 +2339,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (rec, status)
     }
 
+    /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mirror_carries(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: &[u8; 12],
+        key: usize,
+        version: u64,
+    ) -> bool {
+        heap.mirrored
+            .borrow()
+            .get(&index)
+            .is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
+    }
+
+    /// Folds the records of entries `at..end` with `f`, each read as [`Self::entry_record`] reads
+    /// it, but with the choice between plain loads and kernel reads made once for the range.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn fold_entry_records<T>(
+        &self,
+        heap: &NativeHeap<B>,
+        at: usize,
+        end: usize,
+        init: T,
+        mut f: impl FnMut(T, &[u8; 12]) -> T,
+    ) -> T {
+        let step = Self::step(heap.kind);
+        let readable = self.records_readable(heap);
+        let mut acc = init;
+        for index in at..end {
+            let record = if index >= heap.count {
+                [0; 12]
+            } else {
+                let handle = heap.start + index as u64 * step;
+                // SAFETY: the heap's whole range is readable when `readable`, and `index` is inside it.
+                if readable { unsafe { record_loaded(handle) } } else { record_at(handle) }
+            };
+            acc = f(acc, &record);
+        }
+        acc
+    }
+
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
     /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
     #[cfg(target_os = "macos")]
@@ -2517,7 +2591,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn resource_version(&self, key: usize) -> u64 {
+    pub(crate) fn resource_version(&self, key: usize) -> u64 {
         self.resource_versions.borrow().get(&key).copied().unwrap_or(0)
     }
 
@@ -4136,7 +4210,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let (view, offset) = match last_view {
                             Some((h, at, found)) if std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
                             _ => {
-                                let found = self.root_view(&heap, *a);
+                                let found = self.root_view_memo(&heap, *a);
                                 last_view = Some((Rc::as_ptr(&heap), *a, found));
                                 found
                             }
@@ -4186,13 +4260,61 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let Root::View(a) = set(slot)? else {
                 return Err(format!("root parameter {slot} is not a root view"));
             };
-            let (buf, ptr) = self.resolve(*a, 1)?;
-            let gpu = self.backend.gpu_address(&buf, ptr);
+            let (buf, gpu) = self.root_buffer(*a)?;
             p.bufs.push(buf);
             args = args.address(gpu);
         }
         p.root = args;
         Ok(())
+    }
+
+    /// The pool buffer and GPU address of root view `a` ([`Self::resolve`] and `gpu_address`), kept
+    /// with `BAREMETAL_ARGS_MEMO` for the next command that binds the same address.
+    fn root_buffer(&self, a: u64) -> Result<(Rc<B::Buffer>, u64), String> {
+        let gpu = |buf: &Rc<B::Buffer>, ptr| self.backend.gpu_address(buf, ptr);
+        if !self.args_memo_on {
+            let (buf, ptr) = self.resolve(a, 1)?;
+            let at = gpu(&buf, ptr);
+            return Ok((buf, at));
+        }
+        self.forget_released();
+        let mut memo = self.args_memo.borrow_mut();
+        memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+        if let Some(hit) = memo.bufs.get(&a) {
+            return Ok(hit.clone());
+        }
+        crate::native::freed::check(a, 1, "resolve");
+        // Only a pool mapping is kept: a host-memory buffer or a span can change without the pool table.
+        let Some((pool, ptr)) = self.memory.resolve(a, 1) else {
+            drop(memo);
+            let (buf, ptr) = self.resolve(a, 1)?;
+            let at = gpu(&buf, ptr);
+            return Ok((buf, at));
+        };
+        let buf = self.pool_buffer(pool.id, pool.base, pool.len)?;
+        let made = (buf.clone(), gpu(&buf, ptr));
+        memo.bufs.insert(a, made.clone());
+        Ok(made)
+    }
+
+    /// [`Self::root_view`], kept with `BAREMETAL_ARGS_MEMO`.
+    fn root_view_memo(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+        if !self.args_memo_on {
+            return self.root_view(heap, a);
+        }
+        let key = (a, heap.count);
+        {
+            let mut memo = self.args_memo.borrow_mut();
+            memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+            if let Some(&hit) = memo.views.get(&key) {
+                return hit;
+            }
+        }
+        let found = self.root_view(heap, a);
+        let mut memo = self.args_memo.borrow_mut();
+        memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+        memo.views.insert(key, found);
+        found
     }
 
     /// A heap entry's dword of the view-stride table ([`super::descriptors::stride_word`]).
@@ -4497,8 +4619,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 Root::Constants(w) => args.constants(w),
                 Root::View(a) => {
-                    let (buf, ptr) = self.resolve(*a, 1)?;
-                    let gpu = self.backend.gpu_address(&buf, ptr);
+                    let (buf, gpu) = self.root_buffer(*a)?;
                     p.bufs.push(buf);
                     args.address(gpu)
                 }
@@ -6484,6 +6605,52 @@ mod tests {
         let view = addr::pair_index(8, 1);
         let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5, super::super::exposure::step_bits()]);
         assert_eq!(p.root.0, want.0);
+    }
+
+    /// `BAREMETAL_ARGS_MEMO`: a second command binding the same root view reuses what the first
+    /// resolved; another address, or a change of the pool table, resolves again.
+    #[test]
+    fn args_memo_reuses_a_root_view_until_its_inputs_change() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_shader::emit::{ROOT_SRV_VIEW, UserData};
+        use baremetal_shader::RootType;
+        let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        h.args_memo_on = true;
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let pool = PoolInfo { id: 1, base: mem.as_ptr() as usize, len: mem.len(), memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+        let b = Binding {
+            dwords: 4,
+            user_data: vec![UserData { index: 0, slot: 0, root: RootType::Descriptor, dword: ROOT_SRV_VIEW }],
+            views: vec![(0, super::super::list::View::Cbv)],
+            ..Binding::default()
+        };
+        let run = |a: u64| {
+            let mut p = Prep {
+                root: RootArgs::default(),
+                ps_root: None,
+                bufs: vec![],
+                vertex: vec![],
+                index: None,
+                blit: vec![],
+                indirect: None,
+                count: None,
+                heap: None,
+                heap_all_stages: 0,
+                heap_all_writes: false,
+                heap_ranges: (0, 0),
+            };
+            ROOT_VIEWS.with(|n| n.set(0));
+            h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], None, &mut p).unwrap();
+            (ROOT_VIEWS.with(Cell::get), p.root.0.clone())
+        };
+        let (first, args) = run(0x7000_0180);
+        assert_eq!(first, 1);
+        assert_eq!(run(0x7000_0180), (0, args.clone()), "the same root view is not looked up again");
+        assert_eq!(run(0x7000_0240).0, 1, "another address is");
+        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
+        assert_eq!(run(0x7000_0180), (1, args), "a change of the pool table is looked up again");
     }
 
     #[test]
