@@ -205,6 +205,8 @@ type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
 #[cfg(target_os = "macos")]
 type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
+#[path = "descriptor_batch.rs"]
+mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "table_clean.rs"]
@@ -237,6 +239,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    descriptor_batch: descriptor_batch::Mode,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -699,6 +702,12 @@ impl Nothing {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn enable_descriptor_batch_for_test(&mut self) {
+        self.descriptor_batch = descriptor_batch::Mode::On;
+    }
+
     pub fn new(backend: B) -> Self {
         Self::with_memory(backend, Arc::new(PoolTable::default()))
     }
@@ -724,6 +733,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
+            descriptor_batch: descriptor_batch::Mode::from_switch(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
@@ -2314,7 +2324,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             used: Default::default(),
-            typed_pending: Default::default(),
+            typed_pending: RefCell::new(super::list::PendingTyped::new(
+                self.descriptor_batch == descriptor_batch::Mode::Check,
+            )),
             records: Cell::new(super::list::Records::Title(None)),
             unread: Default::default(),
         });
@@ -2950,12 +2962,59 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Shared with the ordered path. Stamps, pending attempts, and view records use the
+    /// same comparison and classification in both modes.
+    fn classify_changes(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: impl IntoIterator<Item = usize>,
+        dependencies: table_clean::Dependencies,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        record_of: impl Fn(usize) -> [u8; 12],
+    ) {
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let resources = self.resources.borrow();
+        let mut views = None;
+        let mut stamps = mirrored.cursor();
+        for index in indices {
+            let record = record_of(index);
+            let current = match stamps.get(index) {
+                Some(stamp) => {
+                    same_record(&stamp.record, &record)
+                        && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                }
+                None => same_record(&record, &[0; 12]),
+            };
+            if !current
+                && pending.get(&index)
+                    != Some(&(record, dependencies.memory, dependencies.resources))
+            {
+                let views = views.get_or_insert_with(crate::descriptor::view_records);
+                quick.push((index, record, Self::classify(views.get(record), &resources)));
+            }
+        }
+    }
+
     /// [`Self::mirror_record`] for the two kinds a ring heap's fresh entries mostly are, with
     /// nothing decoded twice, hashed or allocated: a plain buffer view that one pool mapping
     /// holds, and a record that is no view. The same state as the general path leaves; `None`
     /// when that path must run (a buffer no single mapping holds: spans, wraps, unmapped memory;
     /// a record with a cached snapshot).
     fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
+        self.mirror_quick_with(heap, index, quick, (record, memory, epoch), |entry| {
+            self.backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
+        })
+    }
+
+    fn mirror_quick_with(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        quick: Quick,
+        (record, memory, epoch): ([u8; 12], u64, u64),
+        write: impl FnOnce(BufferEntry<Rc<B::Buffer>>),
+    ) -> Option<Result<bool, String>> {
         // The heap's address and stride tables, if made, as the general path writes them.
         let tables = |words: Option<([u32; 8], u32)>| {
             let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
@@ -2990,7 +3049,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
-                self.backend.write_buffer(&heap.heap, index, &buf, ptr, size);
+                write(BufferEntry { index, buffer: buf, address: ptr, size });
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
                 heap.mark_mirrored(index, MirrorStamp {
@@ -3498,6 +3557,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
     fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        self.remirror_tables_with_proof(root, binding, None);
+    }
+
+    fn remirror_tables_with_proof(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        proof: Option<&mut descriptor_batch::RawProof>,
+    ) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
@@ -3505,6 +3573,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
+        let mut raw = descriptor_batch::RawWrites::new(self, trace, proof);
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -3533,17 +3602,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 used[*at..end].fill(frame);
             }
-            let table = (h.start, *at, end);
+            let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
             let dependencies = table_clean::Dependencies {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
-            let mut gaps = self.clean_tables.gaps(table, dependencies);
-            // Off: a table not wholly clean is read whole, as before ranges were kept.
-            if !self.table_ranges && !gaps.is_empty() {
-                gaps.clear();
-                gaps.push((*at, end));
-            }
-            if gaps.is_empty() {
+            let live = !matches!(h.records.get(), super::list::Records::Released);
+            let gaps = if live {
+                let mut gaps = self.clean_tables.gaps(table, dependencies);
+                // Off (or under descriptor check mode, which audits overlapping tables):
+                // a table not wholly clean is read whole, as before ranges were kept.
+                if (!self.table_ranges || self.descriptor_batch == descriptor_batch::Mode::Check)
+                    && !gaps.is_empty()
+                {
+                    gaps.clear();
+                    gaps.push((*at, end));
+                }
+                gaps
+            } else {
+                vec![(*at, end)]
+            };
+            if live && gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
@@ -3594,7 +3672,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             };
             // One entry that needs it, mirrored: the quick path if it was classified for it.
-            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
+            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64, raw: &mut descriptor_batch::RawWrites<'_, B>| {
                 let handle = h.start + (index * step) as u64;
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
@@ -3606,7 +3684,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if super::silent::on() {
                     super::silent::used("table-view", program, slot as u32);
                 }
-                let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
+                let quick_done = raw.mirror(self, h, index, kind, (record, pool_gen, res_gen));
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
                 // shortcut: views of resources the host has not realized yet are not made here
@@ -3659,28 +3737,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
-                {
-                    let mirrored = h.mirrored.borrow();
-                    let pending = h.pending_mirror.borrow();
-                    let resources = self.resources.borrow();
-                    let mut views = None;
-                    let mut stamps = mirrored.cursor();
-                    for index in *at..end {
-                        let (record, _) = record_of(index);
-                        let current = match stamps.get(index) {
-                            Some(stamp) => same_record(&stamp.record, &record) && self.stamp_current(stamp, pool_gen, classified),
-                            None => same_record(&record, &[0; 12]),
-                        };
-                        if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
-                            continue;
-                        }
-                        let views = views.get_or_insert_with(crate::descriptor::view_records);
-                        quick.push((index, record, Self::classify(views.get(record), &resources)));
-                    }
-                }
+                self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
                 exact_from = end;
                 for &(index, record, kind) in &quick {
-                    mirror_entry(index, record, true, kind, classified);
+                    mirror_entry(index, record, true, kind, classified, &mut raw);
                     if self.resources_epoch.get() != classified {
                         exact_from = index + 1;
                         break;
@@ -3701,14 +3761,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     continue;
                 }
-                mirror_entry(index, record, read, Quick::General, res_gen);
+                mirror_entry(index, record, read, Quick::General, res_gen, &mut raw);
             }
+            raw.flush(self, h);
             whole_all &= whole;
             }
             self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
-            if complete && whole_all && dependencies == (table_clean::Dependencies {
+            if live && complete && whole_all && dependencies == (table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             }) { self.clean_tables.mark(table, dependencies); }
             causes.reads_failed = reads_failed;
@@ -4963,7 +5024,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
-    fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>) -> Result<Prep<B>, String> {
+    fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, String> {
         let range_start = ranges.len();
         let mut p = Prep {
             root: RootArgs::default(),
@@ -5007,7 +5068,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 self.trace_draw(root, pso.binding.as_ref(), true);
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
-                self.remirror_tables(root, pso.binding.as_ref());
+                check.sync_tables(self, root, pso.binding.as_ref());
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
                 match &pso.binding {
@@ -5065,7 +5126,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if !vertex.is_empty() {
                     self.trace_draw(root, binding.as_deref(), false);
                 }
-                self.remirror_tables(root, binding.as_deref());
+                check.sync_tables(self, root, binding.as_deref());
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 self.trace_root_span(root, binding.as_deref(), &[0; 3]);
@@ -5262,6 +5323,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
+        let mut batch_check = self.batch_tables(lists);
         // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
         // its window was open hold notes.
         let noted = lists.iter().any(|l| !l.notes.is_empty());
@@ -5315,7 +5377,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c, &mut heap_ranges);
+            let prepared = self.prep(c, &mut heap_ranges, &mut batch_check);
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -5422,6 +5484,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         drop(prep);
+        batch_check.report(self.submissions.get());
 
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.

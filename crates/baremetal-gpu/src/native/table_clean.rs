@@ -10,7 +10,7 @@ pub(super) struct Dependencies {
     pub spans: u64,
 }
 
-type Table = (u64, usize, usize); // heap address, first entry, exclusive end
+pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
 
 /// The entries of one heap found clean under one set of dependencies: disjoint, merged ranges
 /// `start -> end`. A mark under other dependencies replaces them (older marks are only dropped).
@@ -23,7 +23,7 @@ struct Clean {
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
-    entries: RefCell<HashMap<u64, Clean>>,
+    entries: RefCell<HashMap<(u64, *const ()), Clean>>,
     scratch: RefCell<Vec<(usize, usize)>>,
 }
 
@@ -50,14 +50,14 @@ impl CleanTables {
 
     /// The parts of `table` not known clean under `dependencies`, in order. Give the vector back
     /// to [`Self::recycle`] when done.
-    pub fn gaps(&self, (heap, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
+    pub fn gaps(&self, (heap, id, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
         let mut gaps = std::mem::take(&mut *self.scratch.borrow_mut());
         gaps.clear();
         if first >= end {
             return gaps;
         }
         let entries = self.entries.borrow();
-        let clean = entries.get(&heap).filter(|c| self.active.get() && c.dependencies == Some(dependencies));
+        let clean = entries.get(&(heap, id)).filter(|c| self.active.get() && c.dependencies == Some(dependencies));
         let Some(clean) = clean else {
             gaps.push((first, end));
             return gaps;
@@ -84,12 +84,12 @@ impl CleanTables {
         *self.scratch.borrow_mut() = gaps;
     }
 
-    pub fn mark(&self, (heap, first, end): Table, dependencies: Dependencies) {
+    pub fn mark(&self, (heap, id, first, end): Table, dependencies: Dependencies) {
         if !self.active.get() || first >= end {
             return;
         }
         let mut entries = self.entries.borrow_mut();
-        let clean = entries.entry(heap).or_default();
+        let clean = entries.entry((heap, id)).or_default();
         if clean.dependencies != Some(dependencies) {
             clean.ranges.clear();
             clean.dependencies = Some(dependencies);
@@ -116,21 +116,25 @@ impl CleanTables {
             return;
         }
         let mut entries = self.entries.borrow_mut();
-        let Some(clean) = entries.get_mut(&heap) else { return };
-        let hit: Vec<(usize, usize)> = clean
-            .ranges
-            .range(..end)
-            .rev()
-            .take_while(|&(_, &e)| e > first)
-            .map(|(&s, &e)| (s, e))
-            .collect();
-        for (s, e) in hit {
-            clean.ranges.remove(&s);
-            if s < first {
-                clean.ranges.insert(s, first);
+        for (&(h, _), clean) in entries.iter_mut() {
+            if h != heap {
+                continue;
             }
-            if end < e {
-                clean.ranges.insert(end, e);
+            let hit: Vec<(usize, usize)> = clean
+                .ranges
+                .range(..end)
+                .rev()
+                .take_while(|&(_, &e)| e > first)
+                .map(|(&s, &e)| (s, e))
+                .collect();
+            for (s, e) in hit {
+                clean.ranges.remove(&s);
+                if s < first {
+                    clean.ranges.insert(s, first);
+                }
+                if end < e {
+                    clean.ranges.insert(end, e);
+                }
             }
         }
     }
@@ -143,15 +147,17 @@ mod tests {
     fn boundaries_dependencies_and_overlapping_writes() {
         let clean = CleanTables::default();
         let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
-        let table = (100, 4, 16);
+        let heap = std::ptr::dangling::<()>();
+        let table = (100, heap, 4, 16);
         clean.mark(table, deps);
         assert!(!clean.contains(table, deps));
         {
             let _scope = clean.begin(true);
             clean.mark(table, deps);
             assert!(clean.contains(table, deps));
-            assert!(!clean.contains((100, 4, 17), deps));
-            assert!(!clean.contains((101, 4, 16), deps));
+            assert!(!clean.contains((100, heap, 4, 17), deps));
+            assert!(!clean.contains((101, heap, 4, 16), deps));
+            assert!(!clean.contains((100, std::ptr::null(), 4, 16), deps));
             for changed in [Dependencies { memory: 2, ..deps }, Dependencies { resources: 3, ..deps }, Dependencies { spans: 4, ..deps }] {
                 assert!(!clean.contains(table, changed));
             }
@@ -175,24 +181,25 @@ mod tests {
     fn overlapping_tables_leave_only_the_unread_part() {
         let clean = CleanTables::default();
         let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let heap = std::ptr::dangling::<()>();
         let _scope = clean.begin(true);
-        assert_eq!(clean.gaps((7, 10, 26), deps), [(10, 26)]);
-        clean.mark((7, 10, 26), deps);
-        assert_eq!(clean.gaps((7, 14, 30), deps), [(26, 30)]);
-        assert_eq!(clean.gaps((7, 4, 12), deps), [(4, 10)]);
-        assert_eq!(clean.gaps((7, 4, 40), deps), [(4, 10), (26, 40)]);
-        assert!(clean.gaps((7, 12, 20), deps).is_empty());
-        assert_eq!(clean.gaps((8, 12, 20), deps), [(12, 20)]);
-        clean.mark((7, 30, 40), deps);
-        clean.mark((7, 26, 30), deps);
-        assert!(clean.gaps((7, 10, 40), deps).is_empty());
+        assert_eq!(clean.gaps((7, heap, 10, 26), deps), [(10, 26)]);
+        clean.mark((7, heap, 10, 26), deps);
+        assert_eq!(clean.gaps((7, heap, 14, 30), deps), [(26, 30)]);
+        assert_eq!(clean.gaps((7, heap, 4, 12), deps), [(4, 10)]);
+        assert_eq!(clean.gaps((7, heap, 4, 40), deps), [(4, 10), (26, 40)]);
+        assert!(clean.gaps((7, heap, 12, 20), deps).is_empty());
+        assert_eq!(clean.gaps((8, heap, 12, 20), deps), [(12, 20)]);
+        clean.mark((7, heap, 30, 40), deps);
+        clean.mark((7, heap, 26, 30), deps);
+        assert!(clean.gaps((7, heap, 10, 40), deps).is_empty());
         clean.invalidate(7, 20, 22);
-        assert_eq!(clean.gaps((7, 10, 40), deps), [(20, 22)]);
-        assert!(clean.gaps((7, 10, 20), deps).is_empty() && clean.gaps((7, 22, 40), deps).is_empty());
+        assert_eq!(clean.gaps((7, heap, 10, 40), deps), [(20, 22)]);
+        assert!(clean.gaps((7, heap, 10, 20), deps).is_empty() && clean.gaps((7, heap, 22, 40), deps).is_empty());
         let other = Dependencies { spans: 4, ..deps };
-        assert_eq!(clean.gaps((7, 10, 12), other), [(10, 12)]);
-        clean.mark((7, 10, 12), other);
-        assert_eq!(clean.gaps((7, 10, 40), deps), [(10, 40)], "marks under other dependencies replace the old");
+        assert_eq!(clean.gaps((7, heap, 10, 12), other), [(10, 12)]);
+        clean.mark((7, heap, 10, 12), other);
+        assert_eq!(clean.gaps((7, heap, 10, 40), deps), [(10, 40)], "marks under other dependencies replace the old");
     }
 
     #[test]
@@ -200,7 +207,7 @@ mod tests {
         let clean = CleanTables::default();
         let _scope = clean.begin(false);
         let deps = Dependencies { memory: 1, resources: 1, spans: 1 };
-        clean.mark((1, 0, 16), deps);
-        assert!(!clean.contains((1, 0, 16), deps));
+        clean.mark((1, std::ptr::dangling::<()>(), 0, 16), deps);
+        assert!(!clean.contains((1, std::ptr::dangling::<()>(), 0, 16), deps));
     }
 }
