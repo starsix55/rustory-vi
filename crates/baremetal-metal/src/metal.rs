@@ -924,38 +924,102 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Pipelines waiting for a `pipeline-compile` thread. The one asked for last goes first: it is
-/// the one a frame may be waiting for, behind those earlier frames put off.
-static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+#[derive(Default)]
+struct CompileQueue {
+    urgent: Vec<Job>,
+    deferred: Vec<Job>,
+    active_deferred: usize,
+    deferred_cap: usize,
+}
 
-/// Runs `job` on one of the `pipeline-compile` threads, started at the first: the performance
-/// cores but two, at the lowest priority of the default QoS class, like the shader prewarm pool.
-/// Metal's compiler service runs a request at the QoS of the thread that sends it, so one thread
-/// per core at the default priority took every core from the title's threads while a cold world
-/// came into view, and the frame stopped until the backlog was gone (#605).
+impl CompileQueue {
+    #[cfg(test)]
+    fn new(deferred_cap: usize) -> Self {
+        Self { urgent: Vec::new(), deferred: Vec::new(), active_deferred: 0, deferred_cap: deferred_cap.max(1) }
+    }
+
+    fn push(&mut self, job: Job, urgent: bool) {
+        if urgent {
+            self.urgent.push(job);
+        } else {
+            self.deferred.push(job);
+        }
+    }
+
+    fn pop(&mut self) -> Option<(Job, bool)> {
+        if let Some(job) = self.urgent.pop() {
+            return Some((job, false));
+        }
+        if self.active_deferred < self.deferred_cap
+            && let Some(job) = self.deferred.pop()
+        {
+            self.active_deferred += 1;
+            return Some((job, true));
+        }
+        None
+    }
+
+    fn finish_deferred(&mut self) {
+        self.active_deferred = self.active_deferred.saturating_sub(1);
+    }
+}
+
+struct DeferredGuard(bool);
+
+impl Drop for DeferredGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).finish_deferred();
+            JOBS.1.notify_all();
+        }
+    }
+}
+
+/// Pipelines waiting for a `pipeline-compile` thread: urgent waits (requested by a frame with
+/// remaining budget) run ahead of put-off background compiles, which are capped at half the pool
+/// so deferred compiles never occupy all workers and starve active frames (#605).
+static JOBS: (std::sync::Mutex<CompileQueue>, std::sync::Condvar) = (
+    std::sync::Mutex::new(CompileQueue {
+        urgent: Vec::new(),
+        deferred: Vec::new(),
+        active_deferred: 0,
+        deferred_cap: 1,
+    }),
+    std::sync::Condvar::new(),
+);
+
+#[cfg(test)]
 fn compile_later(job: Job) {
+    compile_later_with(job, true);
+}
+
+fn compile_later_with(job: Job, urgent: bool) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        for _ in 0..baremetal_platform::thread::pool_size(cores) {
+        let workers = baremetal_platform::thread::pool_size(cores);
+        JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).deferred_cap = (workers / 2).max(1);
+        for _ in 0..workers {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
                 baremetal_platform::thread::lower_priority();
                 loop {
-                    let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
-                    let job = loop {
-                        match jobs.pop() {
-                            Some(job) => break job,
-                            None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
+                    let (job, is_deferred) = {
+                        let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            match jobs.pop() {
+                                Some(item) => break item,
+                                None => jobs = JOBS.1.wait(jobs).unwrap_or_else(|e| e.into_inner()),
+                            }
                         }
                     };
-                    drop(jobs);
+                    let _guard = DeferredGuard(is_deferred);
                     objc2::rc::autoreleasepool(|_| job());
                 }
             });
         }
     });
-    JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).push(job);
-    JOBS.1.notify_one();
+    JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).push(job, urgent);
+    JOBS.1.notify_all();
 }
 
 /// Set when a compile job ends, however it ends. Any number of lookups of the same pipeline can
@@ -1086,10 +1150,13 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
             let (tx, rx) = std::sync::mpsc::channel();
             let done = std::sync::Arc::new(CompileDone::default());
             let finish = Finish(done.clone());
-            compile_later(Box::new(move || {
-                let _finish = finish;
-                let _ = tx.send(crate::archive::Sendable(job()));
-            }));
+            compile_later_with(
+                Box::new(move || {
+                    let _finish = finish;
+                    let _ = tx.send(crate::archive::Sendable(job()));
+                }),
+                !wait.is_zero(),
+            );
             if mesh && capture_render_wait(wait, &done) {
                 compiling.borrow_mut().insert(key, (rx, done));
                 return Ok(None);
@@ -1626,6 +1693,38 @@ mod tests {
             .expect("a compile thread ran the job");
         assert_eq!(name.as_deref(), Some("pipeline-compile"));
         assert_eq!(qos, (baremetal_platform::thread::QOS_CLASS_DEFAULT, -15));
+    }
+
+    #[test]
+    fn urgent_pipeline_compiles_run_ahead_of_capped_deferred_compiles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut q = CompileQueue::new(1);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for id in [1usize, 2] {
+            let log = log.clone();
+            q.push(Box::new(move || log.lock().unwrap().push(format!("d{id}"))), false);
+        }
+        let ran_urgent = std::sync::Arc::new(AtomicUsize::new(0));
+        let u_cnt = ran_urgent.clone();
+        let u_log = log.clone();
+        q.push(Box::new(move || {
+            u_cnt.fetch_add(1, Ordering::Relaxed);
+            u_log.lock().unwrap().push("u".into());
+        }), true);
+        let (first, first_def) = q.pop().unwrap();
+        assert!(!first_def, "urgent job must run ahead of queued deferred jobs");
+        first();
+        let (second, second_def) = q.pop().unwrap();
+        assert!(second_def);
+        assert!(q.pop().is_none(), "second deferred job must wait until active_deferred < cap");
+        second();
+        q.finish_deferred();
+        let (third, third_def) = q.pop().unwrap();
+        assert!(third_def);
+        third();
+        q.finish_deferred();
+        assert_eq!(ran_urgent.load(Ordering::Relaxed), 1);
+        assert_eq!(*log.lock().unwrap(), vec!["u", "d2", "d1"]);
     }
 
     use super::*;

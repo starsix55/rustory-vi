@@ -444,8 +444,23 @@ pub fn before_title() {
     let first = baremetal_gpu::shader_cache::first_binds_file()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    let first: Vec<&str> = first.lines().map(str::trim).collect();
-    let (files, sizes): (Vec<_>, Vec<_>) = select(dated.collect(), &first).into_iter().unzip();
+    let first: Vec<&str> = first.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    let (mut files, mut sizes): (Vec<_>, Vec<_>) = select(dated.collect(), &first).into_iter().unzip();
+    let bound: HashSet<&str> = first.iter().copied().collect();
+    // When first-binds are known, only block startup on those bound containers (#19); remaining
+    // recent containers stay in `pipeline::prewarm` asynchronously once the title runs.
+    if !bound.is_empty() {
+        let filtered: Vec<_> = files
+            .into_iter()
+            .zip(sizes)
+            .filter(|(p, _)| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| bound.contains(n)))
+            .collect();
+        if !filtered.is_empty() {
+            (files, sizes) = filtered.into_iter().unzip();
+        } else {
+            return;
+        }
+    }
     if files.is_empty() {
         return;
     }
@@ -455,9 +470,6 @@ pub fn before_title() {
         shaders::read_kept(&files[i]).is_some_and(|container| shaders::cached(&container))
     });
     PROGRESS.start(1, files.len(), Some(eta));
-    // Only those a run bound: a run makes a few hundred compute pipelines of some 2,700 compute
-    // shaders it registers, and the others cost about 1 s of Metal's compiler each.
-    let bound: HashSet<&str> = first.iter().copied().collect();
     let ([cached_ok, translated, refused, damaged, cached_refused], compute) =
         translate(&files, workers, true, &PROGRESS, Some(&bound), &jobs);
     tracing::info!(

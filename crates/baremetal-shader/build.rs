@@ -29,7 +29,8 @@ fn main() {
             .to_string_lossy()
             .replace('\\', "/");
         h.write(name.as_bytes());
-        h.write(&std::fs::read(f).unwrap_or_default());
+        let raw = std::fs::read(f).unwrap_or_default();
+        h.write(source_without_trailing_tests(&raw));
     }
     let lock = std::fs::read_to_string(dir.join("../../Cargo.lock")).unwrap_or_default();
     for entry in dependency_entries(&lock, "baremetal-shader") {
@@ -55,4 +56,34 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+/// Drops a trailing top-level `#[cfg(test)] mod <name> { ... }` block when nothing follows it, so
+/// test-only edits at the bottom of a file do not invalidate cached translations (#19). Fails
+/// closed to the full slice if anything else follows or the file is not valid UTF-8.
+fn source_without_trailing_tests(bytes: &[u8]) -> &[u8] {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes;
+    };
+    let needle = "\n#[cfg(test)]\nmod ";
+    let Some(pos) = text.rfind(needle) else {
+        return bytes;
+    };
+    let after = &text[pos + needle.len()..];
+    let Some(open) = after.find(" {\n") else {
+        return bytes;
+    };
+    if after[..open].contains('\n') {
+        return bytes;
+    }
+    let Some(inner) = after[open + 3..].trim_end().strip_suffix("\n}") else {
+        return bytes;
+    };
+    if inner
+        .lines()
+        .all(|l| l.is_empty() || l.starts_with([' ', '\t']) || l.starts_with("//"))
+    {
+        return &bytes[..pos];
+    }
+    bytes
 }
