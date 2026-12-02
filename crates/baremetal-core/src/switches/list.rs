@@ -429,6 +429,8 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
+    TARGETS_IN_TITLE: Bool = "off", Gpu, Experimental, Number,
+        "#500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy";
     TEXTURE_ALIAS_OWNER_INDEX: Bool = "off", Gpu, Experimental, OnlyOne,
         "Use a reverse index for placed texture aliases (Refs #627, expires 2026-12-15)";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
