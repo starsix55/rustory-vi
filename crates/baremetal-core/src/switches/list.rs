@@ -195,6 +195,8 @@ super::switches! {
     // Gpu
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
+    ALPHA_TO_COVERAGE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: apply the blend description's alpha-to-coverage bit (#397, review by 2026-12-16)";
     ARGS_MEMO: Bool = "off", Gpu, Experimental, SetNotZero,
         "A root view's buffer, GPU address and pool view pair stay cached until the pool table changes";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
