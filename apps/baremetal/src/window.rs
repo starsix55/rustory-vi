@@ -265,9 +265,10 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             }
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
-        if std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen") {
-            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
-        }
+        // The event loop enters full screen once the window is key and the app active: sent here,
+        // before the loop has turned, AppKit drops the request (#837).
+        let fullscreen = std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen");
+        FULLSCREEN_PENDING.store(fullscreen, Ordering::Relaxed);
         Ok(window)
     }
 }
@@ -406,6 +407,26 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
         baremetal_hle::modules::gameinput::set_live_key(vk, kind == 10);
     }
     true
+}
+
+/// The saved WindowMode asks for full screen and the window has not entered it yet (#837).
+static FULLSCREEN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enters full screen for the saved WindowMode, unless the window is in it already.
+///
+/// # Safety
+///
+/// On the AppKit main thread, with `window` the live game window.
+unsafe fn enter_full_screen(window: &AnyObject) {
+    // SAFETY: properties and an action of a live window, on the main thread (the caller's contract).
+    unsafe {
+        let style: usize = msg_send![window, styleMask];
+        // NSWindowStyleMaskFullScreen (1 << 14).
+        if style & (1 << 14) == 0 {
+            tracing::info!("window: entering full screen (the saved WindowMode)");
+            let _: () = msg_send![window, toggleFullScreen: std::ptr::null::<AnyObject>()];
+        }
+    }
 }
 
 /// `BAREMETAL_TRACE_PASSES_KEY=1`, read once.
@@ -866,6 +887,9 @@ unsafe fn event_loop(
                     baremetal_hle::modules::gameinput::release_live_pad();
                 } else {
                     poll_controller();
+                    if FULLSCREEN_PENDING.swap(false, Ordering::Relaxed) {
+                        enter_full_screen(window);
+                    }
                 }
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];
