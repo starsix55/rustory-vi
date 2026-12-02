@@ -134,9 +134,265 @@ fn is_cmov_free_load(code: Code) -> bool {
         Code::Movsxd_r64_rm32
             | Code::Mov_r32_rm32
             | Code::Mov_r64_rm64
+            | Code::Movsx_r64_rm16
+            | Code::Movsx_r32_rm16
             | Code::Movzx_r32_rm16
             | Code::Movzx_r64_rm16
+            | Code::Movsx_r64_rm8
+            | Code::Movsx_r32_rm8
+            | Code::Movzx_r32_rm8
+            | Code::Movzx_r64_rm8
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableLoadMatch {
+    base_reg: Register,
+    idx_reg: Register,
+    entry: Entry,
+    preshift4: bool,
+    lea_va: u64,
+    add_va: u64,
+}
+
+fn is_shl_2(i: &Instruction) -> Option<Register> {
+    (i.mnemonic() == Mnemonic::Shl
+        && i.op0_kind() == OpKind::Register
+        && i.op1_kind() == OpKind::Immediate8
+        && i.immediate8() == 2)
+        .then(|| i.op0_register().full_register())
+}
+
+fn is_lea_scale4(i: &Instruction) -> Option<(Register, Register)> {
+    (matches!(i.code(), Code::Lea_r64_m | Code::Lea_r32_m)
+        && i.op0_kind() == OpKind::Register
+        && i.op1_kind() == OpKind::Memory
+        && !i.is_ip_rel_memory_operand()
+        && i.memory_base() == Register::None
+        && i.memory_index() != Register::None
+        && i.memory_index_scale() == 4
+        && i.memory_displacement64() == 0)
+        .then(|| (i.op0_register().full_register(), i.memory_index().full_register()))
+}
+
+/// Whether `idx_reg` at `ins[ld_at]` was formed in the current basic block by scaling an index by 4
+/// (`shl reg, 2` or `lea reg, [src*4]`), allowing register-to-register copies in between.
+fn has_preshift4(
+    ins: &[Instruction],
+    ld_at: usize,
+    idx_reg: Register,
+    labels: &HashSet<u64>,
+    facts: &mut InstructionInfoFactory,
+) -> bool {
+    let mut cur = idx_reg.full_register();
+    let stop = ld_at.saturating_sub(24);
+    for k in (stop..ld_at).rev() {
+        if labels.contains(&ins[k + 1].ip()) {
+            break;
+        }
+        let i = &ins[k];
+        if matches!(
+            i.flow_control(),
+            FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::ConditionalBranch
+                | FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::Return
+                | FlowControl::Interrupt
+        ) {
+            break;
+        }
+        if let Some(r) = is_shl_2(i)
+            && r == cur
+        {
+            return true;
+        }
+        if let Some((dst, _)) = is_lea_scale4(i)
+            && dst == cur
+        {
+            return true;
+        }
+        let writes_cur = facts.info(i).used_registers().iter().any(|u| {
+            matches!(u.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+                && u.register().full_register() == cur
+        });
+        if !writes_cur {
+            continue;
+        }
+        if matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd)
+            && i.op0_kind() == OpKind::Register
+            && i.op1_kind() == OpKind::Register
+            && i.op0_register().full_register() == cur
+        {
+            cur = i.op1_register().full_register();
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn match_table_load(
+    ins: &[Instruction],
+    ld_at: usize,
+    n: usize,
+    labels: &HashSet<u64>,
+    facts: &mut InstructionInfoFactory,
+) -> Option<TableLoadMatch> {
+    let ld = &ins[ld_at];
+    if !is_cmov_free_load(ld.code()) || ld.op1_kind() != OpKind::Memory {
+        return None;
+    }
+    let scale = ld.memory_index_scale();
+    let base0 = ld.memory_base();
+    let idx0 = ld.memory_index();
+    let (entry, preshift4, swapped_candidate) = match ld.code() {
+        Code::Movsxd_r64_rm32 | Code::Mov_r32_rm32 | Code::Mov_r64_rm64 => {
+            let e = if matches!(ld.code(), Code::Mov_r32_rm32 | Code::Mov_r64_rm64) {
+                Entry::Rva32
+            } else {
+                Entry::Rel32
+            };
+            match scale {
+                4 => (e, false, false),
+                1 if idx0 != Register::None => (e, true, true),
+                _ => return None,
+            }
+        }
+        Code::Movsx_r64_rm16 | Code::Movsx_r32_rm16 => {
+            if scale != 2 {
+                return None;
+            }
+            (Entry::Rel16, false, false)
+        }
+        Code::Movzx_r32_rm16 | Code::Movzx_r64_rm16 => {
+            if scale != 2 {
+                return None;
+            }
+            (Entry::U16, false, false)
+        }
+        Code::Movsx_r64_rm8 | Code::Movsx_r32_rm8 => {
+            if scale != 1 || idx0 == Register::None {
+                return None;
+            }
+            (Entry::Rel8, false, true)
+        }
+        Code::Movzx_r32_rm8 | Code::Movzx_r64_rm8 => {
+            if scale != 1 || idx0 == Register::None {
+                return None;
+            }
+            (Entry::U8, false, true)
+        }
+        _ => return None,
+    };
+
+    let try_pair = |base_reg: Register, idx_reg: Register, require_live_lea: bool, facts: &mut InstructionInfoFactory| -> Option<TableLoadMatch> {
+        if base_reg == Register::None || idx_reg == Register::None {
+            return None;
+        }
+        if preshift4 && !has_preshift4(ins, ld_at, idx_reg, labels, facts) {
+            return None;
+        }
+        let lea_va = if require_live_lea {
+            lea_value(ins, ld_at, base_reg.full_register(), facts)?
+        } else {
+            let lea_at = ins[..ld_at].iter().rposition(|i| {
+                i.code() == Code::Lea_r64_m && i.is_ip_rel_memory_operand() && i.op0_register() == base_reg
+            })?;
+            ins[lea_at].ip_rel_memory_address()
+        };
+        let add_va = feeds_jump(ins, ld_at, n, base_reg, lea_va, labels, facts)?;
+        Some(TableLoadMatch {
+            base_reg: base_reg.full_register(),
+            idx_reg: idx_reg.full_register(),
+            entry,
+            preshift4,
+            lea_va,
+            add_va,
+        })
+    };
+
+    try_pair(base0, idx0, false, facts).or_else(|| {
+        if swapped_candidate {
+            try_pair(idx0, base0, true, facts)
+        } else {
+            None
+        }
+    })
+}
+
+fn read_entry(read_u32: &dyn Fn(u32) -> Option<u32>, table_rva: u32, at: u32, size: u32) -> Option<u32> {
+    if let Some(w) = read_u32(at) {
+        return Some(match size {
+            1 => w & 0xff,
+            2 => w & 0xffff,
+            _ => w,
+        });
+    }
+    if size >= 4 {
+        return None;
+    }
+    let max_back = (at.saturating_sub(table_rva)).min(4 - size);
+    for back in 1..=max_back {
+        if let Some(w) = read_u32(at - back) {
+            let shifted = w >> (back * 8);
+            return Some(if size == 1 { shifted & 0xff } else { shifted & 0xffff });
+        }
+    }
+    None
+}
+
+fn cmp_imm_value(i: &Instruction) -> usize {
+    match i.code() {
+        Code::Cmp_AL_imm8 | Code::Cmp_rm8_imm8 => i.immediate(1) as u8 as usize,
+        Code::Cmp_rm16_imm8 | Code::Cmp_rm16_imm16 | Code::Cmp_AX_imm16 => i.immediate(1) as u16 as usize,
+        _ => i.immediate(1) as usize,
+    }
+}
+
+/// For switch blocks entered only by `cmp idx, N; jbe/jb block` with no fallthrough into `block`, records `(idx, bound)`.
+fn incoming_bounds(ins: &[Instruction], labels: &HashSet<u64>) -> HashMap<u64, (Register, usize)> {
+    let mut incoming: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (k, i) in ins.iter().enumerate() {
+        if matches!(i.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch)
+            && i.op0_kind() == OpKind::NearBranch64
+        {
+            incoming.entry(i.near_branch_target()).or_default().push(k);
+        }
+    }
+    let mut out = HashMap::new();
+    for (blk, i) in ins.iter().enumerate().skip(1) {
+        if !labels.contains(&i.ip())
+            || !matches!(
+                ins[blk - 1].flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return | FlowControl::Interrupt
+            )
+        {
+            continue;
+        }
+        let Some(preds) = incoming.get(&i.ip()) else {
+            continue;
+        };
+        if preds.len() != 1 {
+            continue;
+        }
+        let src = preds[0];
+        if src == 0 || labels.contains(&ins[src].ip()) {
+            continue;
+        }
+        let inclusive = match ins[src].code() {
+            Code::Jbe_rel8_64 | Code::Jbe_rel32_64 => true,
+            Code::Jb_rel8_64 | Code::Jb_rel32_64 => false,
+            _ => continue,
+        };
+        let cmp = &ins[src - 1];
+        if is_cmp_imm(cmp) && cmp.op0_kind() == OpKind::Register {
+            let b = cmp_imm_value(cmp).saturating_add(usize::from(inclusive));
+            out.insert(i.ip(), (cmp.op0_register().full_register(), b));
+        }
+    }
+    out
 }
 
 /// Recognises both table styles: clang/gcc (`lea base,[rip+table]` then
@@ -176,6 +432,7 @@ pub fn find_jump_tables_ext(
         })
         .map(|i| i.near_branch_target())
         .collect();
+    let incoming = incoming_bounds(ins, &labels);
     let mut facts = InstructionInfoFactory::new();
     for (n, j) in ins.iter().enumerate() {
         if j.code() == Code::Jmp_rm64 && j.op0_kind() == OpKind::Memory {
@@ -210,38 +467,23 @@ pub fn find_jump_tables_ext(
                     || matches!(ins[k - 1].flow_control(), FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return)
             })
             .unwrap_or(0);
-        let win = &ins[blk.min(n.saturating_sub(40))..n];
-        // The scaled load from the table, then the rip-relative `lea` of its base register: close by in compiler
+        let win_start = blk.min(n.saturating_sub(40));
+        // The table load, then the rip-relative `lea` of its base register: close by in compiler
         // switches, but MSVC's memmove loads `__ImageBase` once at the entry for all its tables.
-        let Some((ld, lea, add_va)) = win.iter().rev().find_map(|ld| {
-            if !(is_cmov_free_load(ld.code())
-                && ld.op1_kind() == OpKind::Memory
-                && ld.memory_index_scale() == 4)
-            {
-                return None;
-            }
-            let base_reg = ld.memory_base();
-            let ld_at = ins[..n].iter().rposition(|i| std::ptr::eq(i, ld) || i.ip() == ld.ip())?;
-            let lea_at = ins[..ld_at]
-                .iter()
-                .rposition(|i| i.code() == Code::Lea_r64_m && i.is_ip_rel_memory_operand() && i.op0_register() == base_reg)?;
-            let lea = &ins[lea_at];
-            feeds_jump(ins, ld_at, n, base_reg, lea.ip_rel_memory_address(), &labels, &mut InstructionInfoFactory::new())
-                .map(|add_va| (ld, lea, add_va))
+        let Some((ld_at, m)) = (win_start..n).rev().find_map(|ld_at| {
+            match_table_load(ins, ld_at, n, &labels, &mut facts).map(|m| (ld_at, m))
         }) else {
             continue;
         };
-        let lea_rva = (lea.ip_rel_memory_address().wrapping_sub(base)) as u32;
+        let ld = &ins[ld_at];
+        let lea_rva = (m.lea_va.wrapping_sub(base)) as u32;
         // What the cases are relative to: the base the `add` takes, the load's own one or another `lea` of it.
-        let add_rva = (add_va.wrapping_sub(base)) as u32;
+        let add_rva = (m.add_va.wrapping_sub(base)) as u32;
         let table_rva = lea_rva.wrapping_add(ld.memory_displacement64() as u32);
-        // The size from the range check `cmp idx, N` / `ja default` on the value the load takes as its index, or,
-        // for MSVC's two-level switch (`movzx eax, byte [base+idx+bytes]` then `mov ecx, [base+4*rax+table]`), from
-        // the largest of the byte table's checked entries. With none, the table runs as far as its entries land inside
-        // the function (a compare of something else would cut a real table short, and a missing entry is a trap at
-        // run time, where an extra one is only a label).
-        let ld_at = ins[..n].iter().rposition(|i| i.ip() == ld.ip()).unwrap_or(n);
-        let bound = match index_bound(ins, ld_at.saturating_sub(40), ld_at, &labels, &mut facts) {
+        // The size from the range check `cmp idx, N` / `ja default` (or incoming `cmp idx, N; jbe/jb` into `blk`)
+        // on the value the load takes as its index, or, for MSVC's two-level switch, from the byte table's max.
+        let bound_from = blk.min(ld_at.saturating_sub(40));
+        let bound = match index_bound(ins, bound_from, ld_at, m.idx_reg, m.base_reg, m.preshift4, &labels, &incoming, &mut facts) {
             Some(Bound::Entries(b)) => Some(b),
             Some(Bound::Bytes { at, entries }) => {
                 let bytes = (0..entries).map(|k| read_u32(lea_rva.wrapping_add(at).wrapping_add(k as u32)).map(|w| w & 0xff));
@@ -250,9 +492,7 @@ pub fn find_jump_tables_ext(
             None => None,
         }
         .filter(|b| (1..=65536).contains(b));
-        // `movsxd`: offsets from the base; `mov`: RVAs (the base is `__ImageBase`).
-        let entry = if matches!(ld.code(), Code::Mov_r32_rm32 | Code::Mov_r64_rm64) { Entry::Rva32 } else { Entry::Rel32 };
-        found.push(((j.ip() - base) as u32, table_rva, add_rva, entry, bound));
+        found.push(((j.ip() - base) as u32, table_rva, add_rva, m.entry, bound));
     }
     // A table ends where the function's next table starts: tables sit side by side in .rdata (and MSVC's byte table
     // right after its offsets), and reading on would take the next one's entries for cases. A range check that
@@ -262,22 +502,51 @@ pub fn find_jump_tables_ext(
     let mut starts: Vec<u32> = found.iter().map(|t| t.1).collect();
     starts.sort_unstable();
     for (jmp_rva, table_rva, lea_rva, entry, bound) in found {
-        let size = if entry == Entry::Abs64 { 8 } else { 4 };
+        // An 8-bit table without a range bound is ambiguous against trailing bytes inside large functions.
+        if matches!(entry, Entry::Rel8 | Entry::U8) && bound.is_none() {
+            continue;
+        }
+        let size = match entry {
+            Entry::Abs64 => 8,
+            Entry::Rel32 | Entry::Rva32 => 4,
+            Entry::Rel16 | Entry::U16 => 2,
+            Entry::Rel8 | Entry::U8 => 1,
+        };
         let room = starts.iter().find(|&&s| s > table_rva).map(|&next| ((next - table_rva) / size) as usize);
         let sized = bound.is_some() || room.is_some();
         let mut targets = vec![];
         for k in 0..bound.unwrap_or(4096).min(room.unwrap_or(4096)) {
             let at = table_rva.wrapping_add(size * k as u32);
-            let Some(e) = read_u32(at) else {
-                break;
-            };
             let t = match entry {
-                Entry::Rel32 => lea_rva.wrapping_add(e as i32 as u32),
-                Entry::Rva32 => lea_rva.wrapping_add(e),
+                Entry::Rel32 => {
+                    let Some(e) = read_entry(read_u32, table_rva, at, 4) else { break };
+                    lea_rva.wrapping_add(e as i32 as u32)
+                }
+                Entry::Rva32 => {
+                    let Some(e) = read_entry(read_u32, table_rva, at, 4) else { break };
+                    lea_rva.wrapping_add(e)
+                }
+                Entry::Rel16 => {
+                    let Some(e) = read_entry(read_u32, table_rva, at, 2) else { break };
+                    lea_rva.wrapping_add(e as u16 as i16 as i32 as u32)
+                }
+                Entry::U16 => {
+                    let Some(e) = read_entry(read_u32, table_rva, at, 2) else { break };
+                    lea_rva.wrapping_add(e & 0xffff)
+                }
+                Entry::Rel8 => {
+                    let Some(e) = read_entry(read_u32, table_rva, at, 1) else { break };
+                    lea_rva.wrapping_add(e as u8 as i8 as i32 as u32)
+                }
+                Entry::U8 => {
+                    let Some(e) = read_entry(read_u32, table_rva, at, 1) else { break };
+                    lea_rva.wrapping_add(e & 0xff)
+                }
                 // The address at the image's preferred base (the loader's relocations move the table with the image).
                 Entry::Abs64 => {
+                    let Some(lo) = read_u32(at) else { break };
                     let Some(hi) = read_u32(at.wrapping_add(4)) else { break };
-                    match (u64::from(hi) << 32 | u64::from(e)).checked_sub(base) {
+                    match (u64::from(hi) << 32 | u64::from(lo)).checked_sub(base) {
                         Some(r) if r <= u64::from(u32::MAX) => r as u32,
                         _ => break,
                     }
@@ -288,7 +557,12 @@ pub fn find_jump_tables_ext(
             }
             targets.push(t);
         }
-        if targets.len() >= 2 || (bound.is_some() && !targets.is_empty()) {
+        let min_ok = if matches!(entry, Entry::Rel8 | Entry::U8) {
+            targets.len() >= 2
+        } else {
+            targets.len() >= 2 || (bound.is_some() && !targets.is_empty())
+        };
+        if min_ok {
             out.push(JumpTable { jmp_rva, table_rva, targets, bounded: bound.is_some(), entry_size: size });
         }
     }
@@ -389,6 +663,14 @@ enum Entry {
     Rel32,
     /// 32-bit RVAs (MSVC: `mov r32` from `[__ImageBase + 4*idx + table]`, then `add` of the base).
     Rva32,
+    /// Signed 16-bit offsets (`movsx` from `[base + 2*idx + disp]`).
+    Rel16,
+    /// Unsigned 16-bit offsets (`movzx` from `[base + 2*idx + disp]`).
+    U16,
+    /// Signed 8-bit offsets (`movsx` from `[base + idx + disp]`).
+    Rel8,
+    /// Unsigned 8-bit offsets (`movzx` from `[base + idx + disp]`).
+    U8,
     /// 64-bit addresses (`jmp qword ptr [base + 8*idx]`).
     Abs64,
 }
@@ -430,32 +712,54 @@ fn index_bound(
     ins: &[Instruction],
     from: usize,
     ld_at: usize,
+    index: Register,
+    table_base: Register,
+    preshift4: bool,
     labels: &HashSet<u64>,
+    incoming: &HashMap<u64, (Register, usize)>,
     facts: &mut InstructionInfoFactory,
 ) -> Option<Bound> {
     use iced_x86::Mnemonic as M;
-    let ld = &ins[ld_at];
-    let (index, table_base) = (ld.memory_index().full_register(), ld.memory_base().full_register());
     let mut value: HashMap<Register, u32> = HashMap::new();
     let mut bounds: HashMap<u32, usize> = HashMap::new();
     // Values loaded from a byte table: the table's displacement and the value of its index.
     let mut byte_of: HashMap<u32, (u32, u32)> = HashMap::new();
+    // Values computed by `shl reg, 2` / `lea reg, [src*4]` -> original unscaled value id.
+    let mut scaled4_of: HashMap<u32, u32> = HashMap::new();
     let mut fresh = 0u32;
-    let mut num = |value: &mut HashMap<Register, u32>, r: Register| -> u32 {
+    let next_id = |fresh: &mut u32| -> u32 {
+        *fresh += 1;
+        *fresh
+    };
+    let num = |value: &mut HashMap<Register, u32>, fresh: &mut u32, r: Register| -> u32 {
         *value.entry(r).or_insert_with(|| {
-            fresh += 1;
-            fresh
+            *fresh += 1;
+            *fresh
         })
     };
+    let seed_incoming = |ip: u64, value: &mut HashMap<Register, u32>, bounds: &mut HashMap<u32, usize>, fresh: &mut u32| {
+        if let Some(&(r, b)) = incoming.get(&ip) {
+            let v = num(value, fresh, r);
+            bounds.entry(v).and_modify(|x| *x = (*x).min(b)).or_insert(b);
+        }
+    };
+    if labels.contains(&ins[from].ip()) {
+        seed_incoming(ins[from].ip(), &mut value, &mut bounds, &mut fresh);
+    }
     for p in from..=ld_at {
         let i = &ins[p];
         if p > from && labels.contains(&i.ip()) {
             value.clear();
             bounds.clear();
             byte_of.clear();
+            scaled4_of.clear();
+            seed_incoming(i.ip(), &mut value, &mut bounds, &mut fresh);
         }
         if p == ld_at {
-            let v = num(&mut value, index);
+            let mut v = num(&mut value, &mut fresh, index);
+            if preshift4 {
+                v = *scaled4_of.get(&v)?;
+            }
             if let Some(&b) = bounds.get(&v) {
                 return Some(Bound::Entries(b));
             }
@@ -468,13 +772,9 @@ fn index_bound(
             && i.op0_kind() == OpKind::Register
             && matches!(jcc, Some(Code::Ja_rel8_64 | Code::Ja_rel32_64 | Code::Jae_rel8_64 | Code::Jae_rel32_64))
         {
-            let v = match i.code() {
-                Code::Cmp_AL_imm8 | Code::Cmp_rm8_imm8 => i.immediate(1) as u8 as usize,
-                Code::Cmp_rm16_imm8 | Code::Cmp_rm16_imm16 | Code::Cmp_AX_imm16 => i.immediate(1) as u16 as usize,
-                _ => i.immediate(1) as usize,
-            };
+            let v = cmp_imm_value(i);
             let b = v.saturating_add(usize::from(!matches!(jcc, Some(Code::Jae_rel8_64 | Code::Jae_rel32_64))));
-            let id = num(&mut value, i.op0_register().full_register());
+            let id = num(&mut value, &mut fresh, i.op0_register().full_register());
             bounds.entry(id).and_modify(|x| *x = (*x).min(b)).or_insert(b);
             continue;
         }
@@ -484,14 +784,28 @@ fn index_bound(
         {
             // A write of 32 bits or more sets the whole register; a narrower one keeps the value only where
             // the register already held it.
-            let s = num(&mut value, i.op1_register().full_register());
+            let s = num(&mut value, &mut fresh, i.op1_register().full_register());
             let d = i.op0_register();
             if d.size() >= 4 || value.get(&d.full_register()) == Some(&s) {
                 value.insert(d.full_register(), s);
             } else {
-                let v = num(&mut HashMap::new(), d);
+                let v = next_id(&mut fresh);
                 value.insert(d.full_register(), v);
             }
+            continue;
+        }
+        if let Some(r) = is_shl_2(i) {
+            let orig = num(&mut value, &mut fresh, r);
+            let nv = next_id(&mut fresh);
+            value.insert(r, nv);
+            scaled4_of.insert(nv, orig);
+            continue;
+        }
+        if let Some((dst, src)) = is_lea_scale4(i) {
+            let orig = num(&mut value, &mut fresh, src);
+            let nv = next_id(&mut fresh);
+            value.insert(dst, nv);
+            scaled4_of.insert(nv, orig);
             continue;
         }
         if matches!(i.code(), Code::Cdqe | Code::Cwde) {
@@ -501,7 +815,7 @@ fn index_bound(
         if matches!(i.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
             // The callee may change the registers the Windows x64 convention leaves to it.
             for r in [Register::RAX, Register::RCX, Register::RDX, Register::R8, Register::R9, Register::R10, Register::R11] {
-                let v = num(&mut HashMap::new(), r);
+                let v = next_id(&mut fresh);
                 value.insert(r, v);
             }
         }
@@ -510,10 +824,10 @@ fn index_bound(
             && i.memory_base().full_register() == table_base
             && i.memory_index_scale() == 1
             && i.memory_index() != Register::None;
-        let of = byte_load.then(|| num(&mut value, i.memory_index().full_register()));
+        let of = byte_load.then(|| num(&mut value, &mut fresh, i.memory_index().full_register()));
         for u in facts.info(i).used_registers() {
             if matches!(u.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
-                let v = num(&mut HashMap::new(), u.register());
+                let v = next_id(&mut fresh);
                 value.insert(u.register().full_register(), v);
                 if let (Some(of), true) = (of, u.register().full_register() == i.op0_register().full_register()) {
                     byte_of.insert(v, (i.memory_displacement64() as u32, of));
@@ -524,7 +838,7 @@ fn index_bound(
         if i.mnemonic() == M::And && i.op0_kind() == OpKind::Register && matches!(i.op1_kind(), OpKind::Immediate8to32 | OpKind::Immediate32 | OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32to64) {
             let m = i.immediate(1) & 0xffff;
             if i.immediate(1) == m && (m + 1).is_power_of_two() {
-                let v = num(&mut value, i.op0_register().full_register());
+                let v = num(&mut value, &mut fresh, i.op0_register().full_register());
                 bounds.insert(v, m as usize + 1);
             }
         }
@@ -1095,7 +1409,18 @@ mod tests {
             .iter()
             .rposition(|i| i.op1_kind() == OpKind::Memory && i.memory_index_scale() == 4)
             .unwrap();
-        index_bound(&ins, 0, ld_at, &labels(&ins), &mut InstructionInfoFactory::new())
+        let ld = &ins[ld_at];
+        index_bound(
+            &ins,
+            0,
+            ld_at,
+            ld.memory_index().full_register(),
+            ld.memory_base().full_register(),
+            false,
+            &labels(&ins),
+            &HashMap::new(),
+            &mut InstructionInfoFactory::new(),
+        )
     }
 
     #[test]
@@ -1574,5 +1899,223 @@ mod tests {
         assert_eq!(tables[0].targets, cases, "the first table's own 8 cases, none of the second's");
         assert!(tables[1].bounded);
         assert_eq!(tables[1].targets, cases.iter().rev().copied().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_16bit_movsx_switch_is_a_table() {
+        let mut words: Vec<u16> = vec![0; 4];
+        let (bytes, f, cases) = loop {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut table = a.create_label();
+            let mut def = a.create_label();
+            let mut labs: Vec<CodeLabel> = (0..4).map(|_| a.create_label()).collect();
+            a.cmp(ecx, 3).unwrap();
+            a.ja(def).unwrap();
+            a.lea(rdx, ptr(table)).unwrap();
+            a.movsx(rax, word_ptr(rdx + rcx * 2)).unwrap();
+            a.add(rax, rdx).unwrap();
+            a.jmp(rax).unwrap();
+            for (k, c) in labs.iter_mut().enumerate() {
+                a.set_label(c).unwrap();
+                a.mov(eax, k as u32).unwrap();
+                a.ret().unwrap();
+            }
+            a.set_label(&mut def).unwrap();
+            a.mov(eax, 99u32).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut table).unwrap();
+            a.dw(&words).unwrap();
+            let r = a.assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+            let ip = |l: &CodeLabel| r.label_ip(l).unwrap();
+            let t = ip(&table);
+            let want: Vec<u16> = labs.iter().map(|c| (ip(c) as i64 - t as i64) as i16 as u16).collect();
+            if want == words {
+                let rva = |x: u64| (x - BASE) as u32;
+                let f = Func { begin: rva(CODE), end: rva(t), unwind: 0, chained: false };
+                let cases: Vec<u32> = labs.iter().map(|c| rva(ip(c))).collect();
+                break (r.inner.code_buffer, f, cases);
+            }
+            words = want;
+        };
+        let read = |rva: u32| {
+            let o = (rva - f.begin) as usize;
+            let mut buf = [0u8; 4];
+            let avail = bytes.get(o..)?.len().min(4);
+            if avail == 0 {
+                return None;
+            }
+            buf[..avail].copy_from_slice(&bytes[o..o + avail]);
+            Some(u32::from_le_bytes(buf))
+        };
+        let ins = decode(&bytes[..(f.end - f.begin) as usize]);
+        let tables = find_jump_tables_with(BASE, &read, &f, &ins);
+        assert_eq!(tables.len(), 1, "{tables:x?}");
+        assert!(tables[0].bounded);
+        assert_eq!(tables[0].entry_size, 2);
+        assert_eq!(tables[0].targets, cases);
+    }
+
+    #[test]
+    fn an_8bit_movzx_and_movsx_switch_is_a_table() {
+        // Signed 8-bit offsets backwards from `table`:
+        let mut offs: Vec<u8> = vec![0; 4];
+        let (bytes, f, cases) = loop {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut table = a.create_label();
+            let mut def = a.create_label();
+            let mut labs: Vec<CodeLabel> = (0..4).map(|_| a.create_label()).collect();
+            a.cmp(ecx, 3).unwrap();
+            a.ja(def).unwrap();
+            a.lea(rdx, ptr(table)).unwrap();
+            a.movsx(rax, byte_ptr(rdx + rcx)).unwrap();
+            a.add(rax, rdx).unwrap();
+            a.jmp(rax).unwrap();
+            for (k, c) in labs.iter_mut().enumerate() {
+                a.set_label(c).unwrap();
+                a.mov(eax, k as u32).unwrap();
+                a.ret().unwrap();
+            }
+            a.set_label(&mut def).unwrap();
+            a.mov(eax, 99u32).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut table).unwrap();
+            a.db(&offs).unwrap();
+            let r = a.assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+            let ip = |l: &CodeLabel| r.label_ip(l).unwrap();
+            let t = ip(&table);
+            let want: Vec<u8> = labs.iter().map(|c| (ip(c) as i64 - t as i64) as i8 as u8).collect();
+            if want == offs {
+                let rva = |x: u64| (x - BASE) as u32;
+                let f = Func { begin: rva(CODE), end: rva(t), unwind: 0, chained: false };
+                let cases: Vec<u32> = labs.iter().map(|c| rva(ip(c))).collect();
+                break (r.inner.code_buffer, f, cases);
+            }
+            offs = want;
+        };
+        let read = |rva: u32| {
+            let o = (rva - f.begin) as usize;
+            let mut buf = [0u8; 4];
+            let avail = bytes.get(o..)?.len().min(4);
+            if avail == 0 {
+                return None;
+            }
+            buf[..avail].copy_from_slice(&bytes[o..o + avail]);
+            Some(u32::from_le_bytes(buf))
+        };
+        let ins = decode(&bytes[..(f.end - f.begin) as usize]);
+        let tables = find_jump_tables_with(BASE, &read, &f, &ins);
+        assert_eq!(tables.len(), 1, "{tables:x?}");
+        assert!(tables[0].bounded);
+        assert_eq!(tables[0].entry_size, 1);
+        assert_eq!(tables[0].targets, cases);
+
+        // Unsigned 8-bit offsets forwards from `base_lbl` (where `table` lies after `base_lbl + disp`):
+        let mut offs_u8: Vec<u8> = vec![0; 4];
+        let mut disp = 0x80i32;
+        let (bytes2, f2, cases2) = loop {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut base_lbl = a.create_label();
+            let mut table = a.create_label();
+            let mut def = a.create_label();
+            let mut labs: Vec<CodeLabel> = (0..4).map(|_| a.create_label()).collect();
+            a.set_label(&mut base_lbl).unwrap();
+            a.cmp(ecx, 3).unwrap();
+            a.ja(def).unwrap();
+            a.lea(rdx, ptr(base_lbl)).unwrap();
+            a.movzx(eax, byte_ptr(rdx + rcx + disp)).unwrap();
+            a.add(rax, rdx).unwrap();
+            a.jmp(rax).unwrap();
+            for (k, c) in labs.iter_mut().enumerate() {
+                a.set_label(c).unwrap();
+                a.mov(eax, k as u32).unwrap();
+                a.ret().unwrap();
+            }
+            a.set_label(&mut def).unwrap();
+            a.mov(eax, 99u32).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut table).unwrap();
+            a.db(&offs_u8).unwrap();
+            let r = a.assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+            let ip = |l: &CodeLabel| r.label_ip(l).unwrap();
+            let b_ip = ip(&base_lbl);
+            let t = ip(&table);
+            let new_disp = (t - b_ip) as i32;
+            let want: Vec<u8> = labs.iter().map(|c| (ip(c) - b_ip) as u8).collect();
+            if new_disp == disp && want == offs_u8 {
+                let rva = |x: u64| (x - BASE) as u32;
+                let f = Func { begin: rva(CODE), end: rva(t), unwind: 0, chained: false };
+                let cases: Vec<u32> = labs.iter().map(|c| rva(ip(c))).collect();
+                break (r.inner.code_buffer, f, cases);
+            }
+            disp = new_disp;
+            offs_u8 = want;
+        };
+        let read2 = |rva: u32| {
+            let o = (rva - f2.begin) as usize;
+            let mut buf = [0u8; 4];
+            let avail = bytes2.get(o..)?.len().min(4);
+            if avail == 0 {
+                return None;
+            }
+            buf[..avail].copy_from_slice(&bytes2[o..o + avail]);
+            Some(u32::from_le_bytes(buf))
+        };
+        let ins2 = decode(&bytes2[..(f2.end - f2.begin) as usize]);
+        let tables2 = find_jump_tables_with(BASE, &read2, &f2, &ins2);
+        assert_eq!(tables2.len(), 1, "{tables2:x?}");
+        assert!(tables2[0].bounded);
+        assert_eq!(tables2[0].entry_size, 1);
+        assert_eq!(tables2[0].targets, cases2);
+    }
+
+    #[test]
+    fn a_preshifted_scale1_switch_with_incoming_jbe_bound_is_a_table() {
+        let mut words: Vec<u32> = vec![0; 4];
+        let (bytes, f, cases) = loop {
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut table = a.create_label();
+            let mut sw = a.create_label();
+            let mut labs: Vec<CodeLabel> = (0..4).map(|_| a.create_label()).collect();
+            a.cmp(ecx, 3).unwrap();
+            a.jbe(sw).unwrap();
+            a.mov(eax, 99u32).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut sw).unwrap();
+            a.mov(eax, ecx).unwrap();
+            a.shl(eax, 2).unwrap();
+            a.lea(rdx, ptr(table)).unwrap();
+            a.movsxd(rax, dword_ptr(rdx + rax)).unwrap();
+            a.add(rax, rdx).unwrap();
+            a.jmp(rax).unwrap();
+            for (k, c) in labs.iter_mut().enumerate() {
+                a.set_label(c).unwrap();
+                a.mov(eax, k as u32).unwrap();
+                a.ret().unwrap();
+            }
+            a.set_label(&mut table).unwrap();
+            a.dd(&words).unwrap();
+            a.dd(&[0xdead_0000; 4]).unwrap();
+            let r = a.assemble_options(CODE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+            let ip = |l: &CodeLabel| r.label_ip(l).unwrap();
+            let t = ip(&table);
+            let want: Vec<u32> = labs.iter().map(|c| ip(c).wrapping_sub(t) as u32).collect();
+            if want == words {
+                let rva = |x: u64| (x - BASE) as u32;
+                let f = Func { begin: rva(CODE), end: rva(t), unwind: 0, chained: false };
+                let cases: Vec<u32> = labs.iter().map(|c| rva(ip(c))).collect();
+                break (r.inner.code_buffer, f, cases);
+            }
+            words = want;
+        };
+        let read = |rva: u32| {
+            let o = (rva - f.begin) as usize;
+            bytes.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let ins = decode(&bytes[..(f.end - f.begin) as usize]);
+        let tables = find_jump_tables_with(BASE, &read, &f, &ins);
+        assert_eq!(tables.len(), 1, "{tables:x?}");
+        assert!(tables[0].bounded, "expected bound from incoming cmp+jbe across block boundary");
+        assert_eq!(tables[0].entry_size, 4);
+        assert_eq!(tables[0].targets, cases);
     }
 }

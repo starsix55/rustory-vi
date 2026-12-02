@@ -203,8 +203,99 @@ struct L<'a> {
     ips: std::collections::HashSet<u64>,
     /// Stack reads that are shared accesses all the same ([`spin_reads`]).
     spin: std::collections::HashSet<u64>,
+    /// Instructions where `RBP` is provably a stack frame pointer alias of `RSP`.
+    frame_rbp: std::collections::HashSet<u64>,
     /// The cases of the function's tables of addresses, which its `JT` switch takes.
     jt: BTreeSet<u64>,
+}
+
+/// Instruction VAs where `RBP` is provably an alias of the thread's stack frame pointer (`mov rbp, rsp` or
+/// `lea rbp, [rsp + disp]` on every path from entry, with no intervening write to `RBP` such as `pop rbp`
+/// or scratch reuse). Functions with SEH `landing_pads` return empty conservatively.
+fn frame_rbp_ips(f: &FuncIn<'_>, has_pads: bool) -> std::collections::HashSet<u64> {
+    use iced_x86::{Code, FlowControl as FC, InstructionInfoFactory, OpAccess};
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut out = HashSet::new();
+    if has_pads || f.ins.is_empty() {
+        return out;
+    }
+    let at: HashMap<u64, usize> = f.ins.iter().enumerate().map(|(k, i)| (i.ip(), k)).collect();
+    let mut state: Vec<Option<bool>> = vec![None; f.ins.len()];
+    let mut q: VecDeque<usize> = VecDeque::new();
+    let mut facts = InstructionInfoFactory::new();
+
+    let push = |state: &mut [Option<bool>], q: &mut VecDeque<usize>, idx: usize, val: bool| {
+        let next = match state[idx] {
+            None => Some(val),
+            Some(prev) => Some(prev && val),
+        };
+        if next != state[idx] {
+            state[idx] = next;
+            q.push_back(idx);
+        }
+    };
+
+    push(&mut state, &mut q, 0, false);
+    for &e in &f.entries {
+        if let Some(&idx) = at.get(&e) {
+            push(&mut state, &mut q, idx, false);
+        }
+    }
+
+    while let Some(k) = q.pop_front() {
+        let Some(cur) = state[k] else { continue };
+        let i = &f.ins[k];
+        let is_rbp_from_rsp = (matches!(i.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && i.op0_register() == Register::RBP
+            && i.op1_kind() == OpKind::Register
+            && i.op1_register() == Register::RSP)
+            || (i.code() == Code::Lea_r64_m
+                && i.op0_register() == Register::RBP
+                && !i.is_ip_rel_memory_operand()
+                && i.memory_base() == Register::RSP
+                && i.memory_index() == Register::None);
+        let writes_rbp = facts.info(i).used_registers().iter().any(|u| {
+            matches!(
+                u.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            ) && u.register().full_register() == Register::RBP
+        });
+        let next_state = if is_rbp_from_rsp {
+            true
+        } else if writes_rbp {
+            false
+        } else {
+            cur
+        };
+
+        let fc = i.flow_control();
+        if !matches!(fc, FC::UnconditionalBranch | FC::IndirectBranch | FC::Return | FC::Interrupt)
+            && k + 1 < f.ins.len()
+        {
+            push(&mut state, &mut q, k + 1, next_state);
+        }
+        if matches!(fc, FC::ConditionalBranch | FC::UnconditionalBranch) && i.op0_kind() == OpKind::NearBranch64 {
+            if let Some(&t) = at.get(&i.near_branch_target()) {
+                push(&mut state, &mut q, t, next_state);
+            }
+        } else if fc == FC::IndirectBranch
+            && let Some(ts) = f.tables.get(&i.ip())
+        {
+            for &t_ip in ts {
+                if let Some(&t) = at.get(&t_ip) {
+                    push(&mut state, &mut q, t, next_state);
+                }
+            }
+        }
+    }
+
+    for (k, i) in f.ins.iter().enumerate() {
+        if state[k] == Some(true) {
+            out.insert(i.ip());
+        }
+    }
+    out
 }
 
 type R<T> = Result<T, String>;
@@ -239,7 +330,7 @@ fn spin_reads(ins: &[Instruction]) -> std::collections::HashSet<u64> {
         if polls {
             out.extend(
                 body.iter()
-                    .filter(|i| i.memory_base() == Register::RSP && i.memory_index() == Register::None)
+                    .filter(|i| matches!(i.memory_base(), Register::RSP | Register::RBP) && i.memory_index() == Register::None)
                     .filter(|i| (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory))
                     .map(|i| i.ip()),
             );
@@ -803,13 +894,17 @@ impl L<'_> {
             && is_ro(i.ip_rel_memory_address())
     }
 
-    /// Lifts one instruction. Memory accesses that are not provably thread-local (not based on rsp, not
-    /// `gs:`) or read-only `[rip + disp]` in an immutable section are emitted as `sld*`/`sst*`, which the C header
-    /// turns into acquire/release accesses under `-DRT_TSO`; the rest stay plain `ld*`/`st*`.
+    /// Lifts one instruction. Memory accesses that are not provably thread-local (not based on `rsp` or
+    /// proven frame-pointer `rbp`, not `gs:`) or read-only `[rip + disp]` in an immutable section are emitted
+    /// as `sld*`/`sst*`, which the C header turns into acquire/release accesses under `-DRT_TSO`; the rest stay
+    /// plain `ld*`/`st*`.
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = ((i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP)
+        let stack_rbp = i.memory_base() == Register::RBP && self.frame_rbp.contains(&i.ip());
+        let local = (i.segment_prefix() == Register::GS
+            || i.memory_base() == Register::RSP
+            || stack_rbp
             || self.is_readonly_rip(i))
             && !self.spin.contains(&i.ip());
         if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
@@ -1323,6 +1418,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         y,
         ips: f.ins.iter().map(|i| i.ip()).collect(),
         spin: spin_reads(f.ins),
+        frame_rbp: frame_rbp_ips(f, !pads.is_empty()),
         jt: BTreeSet::new(),
     };
     let mut errs = vec![];
@@ -1671,5 +1767,86 @@ mod tests {
         assert!(c.contains(&format!("case {ext:#x}ull:")), "{c}");
         assert!(c.contains(&format!("f_{:x}(c); return;", ext - BASE)), "{c}");
         assert!(!c.contains("rt_dispatch"), "{c}");
+    }
+
+    #[test]
+    fn frame_pointer_rbp_is_local_until_clobbered_and_scratch_rbp_stays_shared() {
+        use iced_x86::{Decoder, DecoderOptions, code_asm::*};
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+
+        // Win64 frame pointer via `mov rbp, rsp` and epilog `pop rbp`:
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.push(rbp).unwrap();
+        a.mov(rbp, rsp).unwrap();
+        a.mov(dword_ptr(rbp - 8), ecx).unwrap();
+        a.mov(eax, dword_ptr(rbp - 8)).unwrap();
+        a.pop(rbp).unwrap();
+        a.mov(edx, dword_ptr(rbp)).unwrap(); // after pop rbp: caller's rbp -> must be shared!
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro: None };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        let lines: Vec<&str> = c.lines().collect();
+        assert_eq!(lines.iter().filter(|l| l.contains("st32(") && !l.contains("sst32(")).count(), 1, "{c}");
+        assert_eq!(lines.iter().filter(|l| l.contains("ld32(") && !l.contains("sld32(")).count(), 1, "{c}");
+        assert_eq!(lines.iter().filter(|l| l.contains("sld32(")).count(), 1, "{c}");
+
+        // `lea rbp, [rsp - 0x20]` frame setup + wait loop polling `[rbp - 4]`:
+        let mut a2 = CodeAssembler::new(64).unwrap();
+        let mut spin_lbl = a2.create_label();
+        a2.lea(rbp, ptr(rsp - 0x20)).unwrap();
+        a2.mov(eax, dword_ptr(rbp + 0x10)).unwrap(); // plain ld32
+        a2.set_label(&mut spin_lbl).unwrap();
+        a2.mov(ecx, dword_ptr(rbp - 4)).unwrap(); // spin read -> sld32!
+        a2.cmp(ecx, 1).unwrap();
+        a2.jne(spin_lbl).unwrap();
+        a2.ret().unwrap();
+        let bytes2 = a2.assemble(at).unwrap();
+        let ins2: Vec<Instruction> = Decoder::with_ip(64, &bytes2, at, DecoderOptions::NONE).iter().collect();
+        let f2 = FuncIn {
+            begin_va: at,
+            end_va: at + bytes2.len() as u64,
+            ins: &ins2,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c2 = lift_function(&ctx, &f2).unwrap();
+        let lines2: Vec<&str> = c2.lines().collect();
+        assert_eq!(lines2.iter().filter(|l| l.contains("ld32(") && !l.contains("sld32(")).count(), 1, "{c2}");
+        assert_eq!(lines2.iter().filter(|l| l.contains("sld32(")).count(), 1, "{c2}");
+
+        // Non-frame scratch `mov rbp, rcx` must stay shared:
+        let mut a3 = CodeAssembler::new(64).unwrap();
+        a3.mov(rbp, rcx).unwrap();
+        a3.mov(eax, dword_ptr(rbp + 8)).unwrap();
+        a3.ret().unwrap();
+        let bytes3 = a3.assemble(at).unwrap();
+        let ins3: Vec<Instruction> = Decoder::with_ip(64, &bytes3, at, DecoderOptions::NONE).iter().collect();
+        let f3 = FuncIn {
+            begin_va: at,
+            end_va: at + bytes3.len() as u64,
+            ins: &ins3,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c3 = lift_function(&ctx, &f3).unwrap();
+        let lines3: Vec<&str> = c3.lines().collect();
+        assert_eq!(lines3.iter().filter(|l| l.contains("sld32(")).count(), 1, "{c3}");
     }
 }

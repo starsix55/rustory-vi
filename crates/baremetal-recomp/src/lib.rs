@@ -36,11 +36,12 @@ pub fn group_chained(img: &Image, all: Vec<Func>) -> Vec<(Func, Vec<Func>)> {
     let by_begin: std::collections::HashMap<u32, Func> = all.iter().map(|f| (f.begin, *f)).collect();
     for f in all.iter().filter(|f| f.chained) {
         let mut root = *f;
-        for _ in 0..8 {
-            match img.chain_parent(&root).and_then(|p| by_begin.get(&p)) {
-                Some(p) => root = *p,
-                None => break,
+        let mut seen = std::collections::HashSet::from([root.begin]);
+        while let Some(p) = img.chain_parent(&root).and_then(|p| by_begin.get(&p)) {
+            if !seen.insert(p.begin) {
+                break;
             }
+            root = *p;
             if !root.chained {
                 break;
             }
