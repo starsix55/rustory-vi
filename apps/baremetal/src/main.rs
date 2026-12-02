@@ -13,6 +13,8 @@ mod inspect;
 mod native_arch;
 #[cfg(target_os = "macos")]
 mod native_run;
+#[cfg(target_os = "macos")]
+mod open_files;
 #[cfg(windows)]
 mod prebuild;
 mod run;
@@ -338,6 +340,8 @@ fn old_switch_names() {
 fn main() -> Result<()> {
     old_switch_names();
     baremetal_core::logging::init("info");
+    #[cfg(target_os = "macos")]
+    open_files::raise();
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
     #[cfg(target_os = "macos")]
