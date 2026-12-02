@@ -1,8 +1,8 @@
 //! Synthetic compute boundaries from the buffer-hazard tracker (#681).
 
-use super::compute_barriers::{ComputeBarriers, DependencyMode, exact_hazard_mode};
+use super::compute_barriers::{ComputeBarriers, DependencyMode, exact_hazard_mode, resolve_dispatch_buffer_spans};
 use super::pass_heaps::{EncoderHeaps, SealedHeaps};
-use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
+use crate::backend::{BarrierBefore, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use objc2_metal::MTLBuffer;
@@ -105,7 +105,7 @@ impl Wave {
         command_index: usize,
     ) {
         let access = d.heap_access;
-        if !d.resources.is_empty() {
+        if access.root_title_buffers && !d.resources.is_empty() {
             self.unknown |= WHOLE_BUFFER;
         }
         if access.all_writes {
@@ -114,64 +114,18 @@ impl Wave {
         if access.all_stages != 0 {
             self.unknown |= RAW_BINDLESS;
         }
-        if self.add_bound_views::<SEALED>(metal, sealed, d, command_index).is_none() {
-            self.unknown |= HEAP_UNKNOWN;
-        }
-    }
-
-    fn add_bound_views<const SEALED: bool>(
-        &mut self,
-        metal: &Metal,
-        sealed: &[SealedHeaps],
-        d: &Dispatch<'_, Metal>,
-        command_index: usize,
-    ) -> Option<()> {
-        let access = d.heap_access;
-        if !access.ranges_complete
-            || !access.buffer_only
-            || !d.pipeline.2
-            || access.ranges.iter().any(|r| r.start > r.end)
-        {
-            return None;
-        }
-        let roots = d.root_heap_views.as_deref()?;
-        let slots = access
-            .ranges
-            .iter()
-            .filter(|r| !r.pool_pairs)
-            .flat_map(|r| (r.start..r.end).map(|index| (index, r.writes)));
-        let mut add = |gpu, len, writes| {
-            let span = metal.compute_pool_ranges.resolve(gpu, len)?;
+        if resolve_dispatch_buffer_spans::<SEALED>(metal, sealed, d, command_index, |start, end, writes| {
             self.spans.push(Access {
-                start: span.start,
-                end: span.end,
+                start,
+                end,
                 writes,
                 pool_pairs: false,
             });
-            Some(())
-        };
-        for (index, writes) in slots.chain(roots.iter().copied()) {
-            let heap = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, command_index)
-                .0[0]
-                .filter(|h| index < h.count())?;
-            let [gpu, texture, size] = heap.argument_words(index);
-            if texture != 0 || size > u64::from(u32::MAX) {
-                return None;
-            }
-            if size != 0 {
-                add(gpu, size, writes)?;
-            }
-        }
-        // Joining waves can move the next wave's gate reads before earlier dispatches.
-        for (buffer, at, len) in d
-            .indirect
-            .map(|(b, at)| (b, at, 12))
-            .into_iter()
-            .chain(d.count.map(|(b, at, _)| (b, at, 4)))
+        })
+        .is_none()
         {
-            add(metal.gpu_address(buffer, at), len, false)?;
+            self.unknown |= HEAP_UNKNOWN;
         }
-        Some(())
     }
 
     fn can_join(&self, next: &Self) -> bool {

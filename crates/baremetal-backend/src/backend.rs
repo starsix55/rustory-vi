@@ -100,6 +100,8 @@ pub struct HeapAccess<'a> {
     pub ranges_complete: bool,
     /// The compute shader is known to use only buffers and samplers, even at dynamic heap indices.
     pub buffer_only: bool,
+    /// Whether `Dispatch::resources` may carry title buffers beyond `ranges` and `root_heap_views`.
+    pub root_title_buffers: bool,
 }
 
 impl Default for HeapAccess<'_> {
@@ -110,6 +112,7 @@ impl Default for HeapAccess<'_> {
             ranges: &[],
             ranges_complete: false,
             buffer_only: false,
+            root_title_buffers: true,
         }
     }
 }

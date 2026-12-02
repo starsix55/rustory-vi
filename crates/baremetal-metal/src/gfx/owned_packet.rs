@@ -341,6 +341,7 @@ struct Access {
     ranges: Vec<HeapRange>,
     ranges_complete: bool,
     buffer_only: bool,
+    root_title_buffers: bool,
 }
 
 impl From<HeapAccess<'_>> for Access {
@@ -351,6 +352,7 @@ impl From<HeapAccess<'_>> for Access {
             ranges: access.ranges.to_vec(),
             ranges_complete: access.ranges_complete,
             buffer_only: access.buffer_only,
+            root_title_buffers: access.root_title_buffers,
         }
     }
 }
@@ -363,6 +365,7 @@ impl Access {
             ranges: &self.ranges,
             ranges_complete: self.ranges_complete,
             buffer_only: self.buffer_only,
+            root_title_buffers: self.root_title_buffers,
         }
     }
 }

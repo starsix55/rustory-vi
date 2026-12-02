@@ -1,7 +1,7 @@
 //! Sampled linear textures backed by the same physical pages as title memory.
 
 use super::{
-    Dimension, Format, PoolTable, ResourceBackend, TexDim, TextureDesc, TextureInfo, Title, upload,
+    Dimension, Format, PoolTable, ResourceBackend, TexDim, TextureDesc, TextureInfo, Title,
 };
 use baremetal_formats::texture::Swizzle;
 use baremetal_metal::frame_time::{Metric, count};
@@ -48,35 +48,38 @@ pub(in crate::native) fn with_test_mode<T>(mode: Mode, f: impl FnOnce() -> T) ->
 
 #[derive(Clone, Copy)]
 pub(super) struct Mapping {
+    offset: usize,
     version: u64,
     len: usize,
 }
 
 impl Mapping {
     fn current(self, pools: &PoolTable, info: &TextureInfo) -> bool {
-        pools.with_linear_mapping(info.memory as u64, self.len as u64, |_, _, version| {
+        let Some(at) = (info.memory as u64).checked_add(self.offset as u64) else {
+            return false;
+        };
+        pools.with_linear_mapping(at, self.len as u64, |_, _, version| {
             version == self.version
         }) == Some(true)
     }
 }
 
-// Any uncompressed 2D single-mip linear color format whose texel layout matches Metal's
-// row-major linear buffer layout (`blocks == 1`, non-depth/stencil) can back title pages directly.
-fn row_pitch(info: &TextureInfo, desc: &TextureDesc) -> Option<usize> {
+// Any uncompressed 2D single-realized-mip linear color format whose texel layout matches Metal's
+// row-major linear buffer layout (`blocks == 1`, non-depth/stencil) can back title pages directly,
+// including multi-mip linear textures whose leading mips collapsed down to the one realized mip.
+fn row_pitch(info: &TextureInfo, desc: &TextureDesc, dropped: usize) -> Option<(usize, usize)> {
     if info.dimension != Dimension::Tex2d
         || info.depth_or_layers != 1
         || info.layout.desc.swizzle != Swizzle::LINEAR
         || info.layout.desc.dimension != Dimension::Tex2d
         || info.layout.desc.depth != 1
-        || info.layout.desc.mips != 1
         || info.layout.desc.samples != 1
         || info.layout.slices != 1
-        || info.layout.mips.len() != 1
+        || info.layout.mips.len() != info.layout.desc.mips.max(1) as usize
+        || dropped + 1 != info.layout.mips.len()
         || desc.dim != TexDim::D2
         || desc.depth_or_layers != 1
         || desc.mips != 1
-        || desc.width != info.width as usize
-        || desc.height != info.height.max(1) as usize
         || info.flags & (super::RENDER_TARGET | super::DEPTH_STENCIL | super::UNORDERED_ACCESS) != 0
         || desc.format.is_depth()
         || desc.format == Format::X32Stencil8
@@ -84,12 +87,12 @@ fn row_pitch(info: &TextureInfo, desc: &TextureDesc) -> Option<usize> {
         return None;
     }
     let (blocks, bytes_per_block) = desc.format.block();
-    let mip = &info.layout.mips[0];
+    let mip = info.layout.mips.get(dropped)?;
+    let mip_offset = usize::try_from(mip.offset).ok()?;
     let bytes_per_element = info.layout.desc.element_bytes as usize;
     if blocks != 1
         || bytes_per_block != bytes_per_element
         || info.layout.desc.block != 1
-        || mip.offset != 0
         || mip.tail.is_some()
         || mip.depth != 1
         || mip.width as usize != desc.width
@@ -98,8 +101,9 @@ fn row_pitch(info: &TextureInfo, desc: &TextureDesc) -> Option<usize> {
         return None;
     }
     let pitch = (mip.pitch as usize).checked_mul(bytes_per_element)?;
-    (pitch >= desc.format.row_bytes(desc.width) && pitch.checked_mul(desc.height)? <= info.size)
-        .then_some(pitch)
+    let len = pitch.checked_mul(desc.height)?;
+    (pitch >= desc.format.row_bytes(desc.width) && mip_offset.checked_add(len)? <= info.size)
+        .then_some((pitch, mip_offset))
 }
 
 struct Candidate<T> {
@@ -113,14 +117,16 @@ fn candidate<B: ResourceBackend>(
     pools: &PoolTable,
     info: &TextureInfo,
     desc: &TextureDesc,
+    dropped: usize,
 ) -> Option<Candidate<B::Texture>> {
-    let pitch = row_pitch(info, desc)?;
+    let (pitch, mip_offset) = row_pitch(info, desc, dropped)?;
     let alignment = backend.linear_alignment(desc.format);
     if alignment == 0 || !pitch.is_multiple_of(alignment) {
         return None;
     }
     let len = pitch.checked_mul(desc.height)?;
-    pools.with_linear_mapping(info.memory as u64, len as u64, |pool, ptr, version| {
+    let base_addr = (info.memory as u64).checked_add(mip_offset as u64)?;
+    pools.with_linear_mapping(base_addr, len as u64, |pool, ptr, version| {
         let page = baremetal_metal::mem::kernel_page_size();
         let offset = ptr as usize % page;
         let start = (ptr as usize).checked_sub(offset)?;
@@ -143,7 +149,7 @@ fn candidate<B: ResourceBackend>(
         Some(Candidate {
             texture,
             at,
-            mapping: Mapping { version, len },
+            mapping: Mapping { offset: mip_offset, version, len },
         })
     })?
 }
@@ -159,16 +165,19 @@ fn compare<B: ResourceBackend>(
     direct: &Candidate<B::Texture>,
     info: &TextureInfo,
     desc: &TextureDesc,
+    dropped: usize,
 ) -> Option<Check> {
     // The source may be written by the title during the comparison. Compare only a stable
-    // snapshot and skip a candidate if the source changed while Metal read it.
+    // snapshot of the realized mip and skip if the source changed while Metal read it.
     let mut source = vec![0; info.size];
     let mut after = vec![0; direct.mapping.len];
-    if !crate::native::safe_read(direct.at, &mut source[..direct.mapping.len]) {
+    let start = direct.mapping.offset;
+    let end = start.checked_add(direct.mapping.len)?;
+    if !crate::native::safe_read(direct.at, &mut source[start..end]) {
         return None;
     }
     let reference = backend.create_texture(desc).ok()?;
-    upload(backend, &reference, info, &source).ok()?;
+    super::upload_from(backend, &reference, info, &source, dropped).ok()?;
     let pitch = desc.format.row_bytes(desc.width);
     let mut got = vec![0; pitch * desc.height];
     let mut expected = got.clone();
@@ -177,7 +186,7 @@ fn compare<B: ResourceBackend>(
     if !crate::native::safe_read(direct.at, &mut after) {
         return None;
     }
-    if source[..after.len()] != after {
+    if source[start..end] != after {
         return Some(Check::Changed);
     }
     let differences = got.iter().zip(expected).filter(|&(a, b)| *a != b).count() as u64;
@@ -189,6 +198,7 @@ pub(super) fn realize<B: ResourceBackend>(
     pools: &PoolTable,
     info: &TextureInfo,
     desc: &TextureDesc,
+    dropped: usize,
 ) -> Option<(Rc<B::Texture>, Mapping)> {
     if !B::TEXTURE_OVER_MEMORY {
         return None;
@@ -197,9 +207,9 @@ pub(super) fn realize<B: ResourceBackend>(
     if mode == Mode::Off {
         return None;
     }
-    let direct = candidate(backend, pools, info, desc)?;
+    let direct = candidate(backend, pools, info, desc, dropped)?;
     if mode == Mode::Check {
-        match compare(backend, &direct, info, desc) {
+        match compare(backend, &direct, info, desc, dropped) {
             Some(Check::Compared(differences)) => {
                 count(Metric::ZeroCopyChecked, 1);
                 count(Metric::ZeroCopyDifferences, differences);
@@ -226,9 +236,9 @@ pub(in crate::native) fn compared_bytes(
     info: &TextureInfo,
 ) -> u64 {
     let desc = info.desc().unwrap();
-    let direct = candidate(backend, pools, info, &desc)
+    let direct = candidate(backend, pools, info, &desc, 0)
         .unwrap_or_else(|| panic!("eligible test texture for {desc:?}"));
-    let Some(Check::Compared(differences)) = compare(backend, &direct, info, &desc) else {
+    let Some(Check::Compared(differences)) = compare(backend, &direct, info, &desc, 0) else {
         panic!("test texture must remain stable for the check");
     };
     differences
@@ -319,11 +329,46 @@ mod tests {
             memory: std::ptr::null(),
         };
         let desc = info.desc().unwrap();
-        assert_eq!(row_pitch(&info, &desc), Some(256));
+        assert_eq!(row_pitch(&info, &desc, 0), Some((256, 0)));
         info.size -= 1;
-        assert_eq!(row_pitch(&info, &desc), None);
+        assert_eq!(row_pitch(&info, &desc, 0), None);
         info.size += 1;
         info.layout.mips[0].offset = 4;
-        assert_eq!(row_pitch(&info, &desc), None);
+        assert_eq!(row_pitch(&info, &desc, 0), None);
+    }
+
+    #[test]
+    fn zero_copy_supports_single_remaining_linear_mip_when_leading_mips_dropped() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 128,
+            height: 64,
+            depth: 1,
+            mips: 2,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 128,
+            height: 64,
+            depth_or_layers: 1,
+            flags: 0,
+            size: layout.size as usize,
+            layout,
+            memory: std::ptr::null(),
+        };
+        let multi = info.desc().unwrap();
+        assert_eq!(multi.mips, 2);
+        assert_eq!(row_pitch(&info, &multi, 0), None);
+        let dropped_desc = info.host_desc_without(1).unwrap();
+        assert_eq!(dropped_desc.mips, 1);
+        let expected_offset = info.layout.mips[1].offset as usize;
+        let expected_pitch = info.layout.mips[1].pitch as usize * 4;
+        assert_eq!(row_pitch(&info, &dropped_desc, 1), Some((expected_pitch, expected_offset)));
     }
 }

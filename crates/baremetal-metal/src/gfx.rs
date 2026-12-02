@@ -2510,7 +2510,8 @@ impl ResourceBackend for Metal {
         d: &TextureDesc,
         row_pitch: usize,
     ) -> Result<Texture, String> {
-        // SAFETY: plain sizes; Metal validates them at creation.
+        // SAFETY: plain single-mip 2D sizes; Metal's `_mtlValidateStrideTextureParameters` aborts if
+        // `mipmapLevelCount > 1` or non-linear tiling is passed to buffer-backed texture creation.
         let td = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 pixel_format(d.format),
@@ -7134,7 +7135,7 @@ mod render_target_tests {
         metal.write_texture(&heap, 0, &color, 0.0);
         let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true, pool_pairs: false }];
         draw.draws[0].heaps.resource = Some(&heap);
-        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges, ranges_complete: false, buffer_only: false };
+        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges, ranges_complete: false, buffer_only: false, root_title_buffers: false };
         assert!(clear_fold::loads(&clear, &draw).is_none(), "a shader can read the cleared attachment");
         draw.draws[0].heaps.resource = None;
         draw.draws[0].heap_access = HeapAccess::default();

@@ -1,8 +1,8 @@
 //! Elide a title barrier only when two waves can run together (#681).
 
-use super::compute_barriers::{DependencyMode, dependency_mode, track_compute_hazards};
-use super::pass_heaps::{EncoderHeaps, SealedHeaps};
-use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
+use super::compute_barriers::{DependencyMode, dependency_mode, resolve_dispatch_buffer_spans, track_compute_hazards};
+use super::pass_heaps::SealedHeaps;
+use crate::backend::{BarrierBefore, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use objc2::runtime::ProtocolObject;
@@ -85,47 +85,16 @@ impl Wave {
         command_index: usize,
     ) -> Option<()> {
         let access = d.heap_access;
-        // Root buffers carry residency, with no read/write classification or view lengths.
         if access.all_writes
             || access.all_stages != 0
-            || !access.ranges_complete
-            || !access.buffer_only
-            || !d.resources.is_empty()
+            || (access.root_title_buffers && !d.resources.is_empty())
         {
             return None;
         }
-        for range in access.ranges {
-            let heap = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, command_index).0[0]?;
-            if range.start > range.end || range.end > heap.count() || !d.pipeline.2 {
-                return None;
-            }
-            let out = if range.writes {
-                &mut self.writes
-            } else {
-                &mut self.reads
-            };
-            for index in range.start..range.end {
-                let [gpu, texture, size] = heap.argument_words(index);
-                if texture != 0 || size > u64::from(u32::MAX) {
-                    return None;
-                }
-                if size != 0 {
-                    out.push(metal.compute_pool_ranges.resolve(gpu, size)?);
-                }
-            }
-        }
-        // Batched gates read the full wave's records and count words at its start.
-        for (buffer, at, len) in d
-            .indirect
-            .map(|(b, at)| (b, at, 12))
-            .into_iter()
-            .chain(d.count.map(|(b, at, _)| (b, at, 4)))
-        {
-            let gpu = metal.gpu_address(buffer, at);
-            self.reads
-                .push(metal.compute_pool_ranges.resolve(gpu, len)?);
-        }
-        Some(())
+        resolve_dispatch_buffer_spans::<SEALED>(metal, sealed, d, command_index, |start, end, writes| {
+            let out = if writes { &mut self.writes } else { &mut self.reads };
+            out.push(start..end);
+        })
     }
 
     /// A write can conflict in either direction. Read-only spans can overlap.

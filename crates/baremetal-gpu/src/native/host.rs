@@ -6384,6 +6384,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         else {
                             unreachable!()
                         };
+                        let root_title_buffers = pso.binding.as_ref().is_none_or(|b| {
+                            b.views.iter().any(|&(slot, _)| slot != baremetal_shader::emit::VIEW_STRIDES)
+                        });
                         let root_heap_views = pso
                             .binding
                             .as_ref()
@@ -6406,6 +6409,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
                                 ranges_complete: preps[k].heap_ranges_complete,
                                 buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
+                                root_title_buffers,
                             },
                             root_heap_views,
                             groups: *groups,
@@ -6643,6 +6647,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
                                         ranges_complete: preps[k].heap_ranges_complete,
                                         buffer_only: false,
+                                        root_title_buffers: true,
                                     },
                                     resources: preps[k].bufs.iter().map(|b| &**b).collect(),
                                     vertex_buffers: preps[k]

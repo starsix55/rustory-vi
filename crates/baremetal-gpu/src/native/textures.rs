@@ -2274,8 +2274,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let in_title = over.as_ref().map(|(_, pitch)| *pitch);
         #[cfg(target_os = "macos")]
-        let (direct, over_memory) = if over.is_none() && !owned && dropped == 0 && pool_origin.is_some() && !is_placed_key(key) {
-            over_memory::realize(&self.host.backend, &pools, &info, &desc)
+        let (direct, over_memory) = if over.is_none() && !owned && !is_placed_key(key) {
+            over_memory::realize(&self.host.backend, &pools, &info, &desc, dropped)
                 .map_or((None, None), |(texture, mapping)| (Some(texture), Some(mapping)))
         } else {
             (None, None)

@@ -1,7 +1,8 @@
 //! Scope selection and frame counts for barriers emitted by the pass encoder.
 
 use super::Order;
-use crate::backend::{BarrierBefore, Dispatch};
+use super::pass_heaps::{EncoderHeaps, SealedHeaps};
+use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use crate::resources::Pass;
@@ -36,7 +37,58 @@ pub(super) fn exact_hazard_mode() -> DependencyMode {
 }
 
 pub fn track_compute_hazards() -> bool {
-    frame_time::enabled() || exact_hazard_mode() != DependencyMode::Off
+    frame_time::enabled()
+        || exact_hazard_mode() != DependencyMode::Off
+        || dependency_mode() != DependencyMode::Off
+}
+
+/// Resolves all bounded buffer-view accesses (`ranges`, `root_heap_views`, and `indirect`/`count`
+/// arguments) of `d` to canonical backing spans, returning `None` if any access cannot be proven.
+pub(super) fn resolve_dispatch_buffer_spans<const SEALED: bool>(
+    metal: &Metal,
+    sealed: &[SealedHeaps],
+    d: &Dispatch<'_, Metal>,
+    command_index: usize,
+    mut record: impl FnMut(u64, u64, bool),
+) -> Option<()> {
+    let access = d.heap_access;
+    if !access.ranges_complete
+        || !access.buffer_only
+        || !d.pipeline.2
+        || access.ranges.iter().any(|r| r.start > r.end)
+    {
+        return None;
+    }
+    let roots = d.root_heap_views.as_deref()?;
+    let slots = access
+        .ranges
+        .iter()
+        .filter(|r| !r.pool_pairs)
+        .flat_map(|r| (r.start..r.end).map(|index| (index, r.writes)));
+    let heap = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, command_index).0[0];
+    for (index, writes) in slots.chain(roots.iter().copied()) {
+        let heap = heap.filter(|h| index < h.count())?;
+        let [gpu, texture, size] = heap.argument_words(index);
+        if texture != 0 || size > u64::from(u32::MAX) {
+            return None;
+        }
+        if size != 0 {
+            let span = metal.compute_pool_ranges.resolve(gpu, size)?;
+            record(span.start, span.end, writes);
+        }
+    }
+    for (buffer, at, len) in d
+        .indirect
+        .map(|(b, at)| (b, at, 12))
+        .into_iter()
+        .chain(d.count.map(|(b, at, _)| (b, at, 4)))
+    {
+        let span = metal
+            .compute_pool_ranges
+            .resolve(metal.gpu_address(buffer, at), len)?;
+        record(span.start, span.end, false);
+    }
+    Some(())
 }
 
 #[derive(Clone, Copy)]
