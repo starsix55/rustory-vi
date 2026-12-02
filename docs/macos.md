@@ -1,6 +1,6 @@
 # macOS port status
 
-This file tracks the work to run baremetal on Apple Silicon Macs. No game files are used or needed for any step that is marked as done.
+This file tracks the initial macOS bring-up work to run baremetal on Apple Silicon Macs (for live progress, milestones, and release status see [README.md](../README.md#progress), [ROADMAP.md](ROADMAP.md), and [release-checklist.md](release-checklist.md); supports `--max-fps`, `--low-memory`, and arm64 `--lifted` via `tools/macos/run-native.sh`). No game files are used or needed for any step that is marked as done.
 
 The Wine route below (Route A) is retired: the game now runs natively (`tools/macos/native-setup.sh`, `tools/macos/run-native.sh`, `docs/native-host.md`). Its setup and run scripts (`setup.sh`, `tools/macos/baremetal.sh`, `build-crossover-wine.sh`, `build-deps.sh`, `native-build-tools.sh`) and the test fleet (`tools/fleet`) were removed; this file keeps what was learned. `tools/macos/test-wine.sh` still runs the Windows tests under a Wine you supply.
 

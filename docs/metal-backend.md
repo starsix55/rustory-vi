@@ -574,7 +574,9 @@ and static-sampler table used for the mesh stage (`mesh_tests::a_mesh_shader_rea
 | `list.rs` draws, clears, barriers | `RenderPass` (clears are load actions; a mid-pass clear splits the pass), `Draw`; barriers are implicit between passes and encoders |
 | `queue.rs` `ExecuteCommandLists` | `submit_passes` |
 
-## Next steps
+## Next steps (historical prototype notes)
+
+> **Current status note (2026-12-02):** Steps 1–7 below were written for the original standalone `crates/baremetal-metal` prototype before `baremetal-gpu/src/native` wired graphics pipelines, compute detile, render targets, readbacks, and `CAMetalLayer`. For current progress and remaining M4 items (such as shrinking 24-byte `IRDescriptorTableEntry` slots to 8-byte `gpuResourceID` after `#280` Stage 1 `BAREMETAL_HEAP_VIEW_INDEX`, `#500` multi-mip/tiled texture caps, and M3 BVH stabilization), see [ROADMAP.md](ROADMAP.md) and [release-checklist.md](release-checklist.md).
 
 1. Wave64 compute shaders: decide how the translator serves a wave32 host (528 of 3 549 compute shaders,
    IRError 6). Mesh output sizes (28 shaders).
@@ -726,7 +728,9 @@ and raises fence values.
   (`BAREMETAL_CONCURRENT_COMPUTE`, `BAREMETAL_COMPUTE_BATCH_GATES`) with `memoryBarrierWithScope(Buffers | Textures)`
   only where the title ordered two waves (#129).
 
-### What is left
+### What is left (prototype bring-up notes)
+
+> **Current status note (2026-12-02):** Most items below (`baremetal-gpu` graphics pipelines, compute detile, readbacks, `View::Sampler`, present) are now wired in `crates/baremetal-gpu/src/native` and tracked in [ROADMAP.md](ROADMAP.md) / [release-checklist.md](release-checklist.md). What still remains structurally in the Metal descriptor layout is shrinking 24-byte `IRDescriptorTableEntry` heap entries to 8-byte `gpuResourceID`s (`#280`, with Stage 1 `BAREMETAL_HEAP_VIEW_INDEX` landed in `33065623`).
 
 1. **The translated-shader contract on Metal.** Compute shaders now run end to end, with title memory at
    computed addresses (above), user data in root constants and root views. Not done: graphics pipelines

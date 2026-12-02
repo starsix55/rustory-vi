@@ -38,7 +38,7 @@ The percentages are our own estimates, not measurements. We update them when som
 | Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
 | Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
 | Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
-| Frame rate in the world | `█████░░░░░` | 45% | Major host/Metal speedups landed (off-lock recording/encoding/bake prep, `BAREMETAL_DESC_SITES` & table-clean scans, zero-copy linear 2D single-mip textures across all uncompressed color formats + trims, clear folding, CB coalescing, barrier cuts, `#487` zero-alloc rect probe, `#815`/`#821` pipeline/retry caching, `BAREMETAL_AMBIENT_SKY_ONCE`, Temporal MetalFX `BAREMETAL_UPSCALER=9`); wired behind `--max-fps`, awaiting live `bench.sh` baseline (`#19` cold-start cache persistence, `#280` 8-byte `gpuResourceID` ABI after Stage 1 `view_heap`, multi-mip/tiled texture caps, and M3 BVH cost remain open) |
+| Frame rate in the world | `██████░░░░` | 55% | Major host/Metal speedups landed (off-lock recording/encoding/bake prep, `BAREMETAL_DESC_SITES` & table-clean scans, zero-copy linear 2D single-mip textures across all uncompressed color formats + trims, clear folding, CB coalescing, barrier cuts, `#487` zero-alloc rect probe, `#815`/`#821` pipeline/retry caching, `BAREMETAL_AMBIENT_SKY_ONCE`, Temporal MetalFX `BAREMETAL_UPSCALER=9`); wired behind `--max-fps`, awaiting live `bench.sh` baseline (`#19` cold-start cache persistence, `#280` 8-byte `gpuResourceID` ABI after Stage 1 `view_heap`, multi-mip/tiled texture caps, and M3 BVH cost remain open) |
 | Running without Rosetta (arm64 recompile) | `███████░░░` | 70% | Runs the world; added lock-free L1 dispatch cache, chained `.pdata` merge (`group_chained`), 8/16-bit & pre-shifted jump-table recovery with direct switch tail calls, RCpc `ldapr`, and plain `rsp`/frame-pointer `rbp`/RO section loads under `RT_TSO` (`lift-all.sh` rebuild needed for existing lifts); remaining parity/crashes/mutable `RT_TSO` tracked in #196 |
 | **Overall, toward a playable first hour** | `███████░░░` | **~70%** | |
 
@@ -50,7 +50,7 @@ The percentages are our own estimates, not measurements. We update them when som
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time, with L1 indirect-jump caching and plain immutable data reads); making it the default is tracked in #196.
+- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time with L1 indirect-jump caching, chained `.pdata` merge, 8/16-bit & pre-shifted switch-table recovery, and plain `rsp`/frame-pointer `rbp`/immutable data reads under `RT_TSO`); making it the default is tracked in #196.
 
 ### What is broken
 
@@ -70,8 +70,9 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 | Layer | What we do | Code |
 | --- | --- | --- |
 | Title code (x86-64) | Loaded and run in our own process under Rosetta | `crates/baremetal-loader` |
+| Static arm64 recompiler | Ahead-of-time x86-64 -> C/arm64 lifter and runtime (`--lifted`) | `crates/baremetal-recomp`, `crates/baremetal-rt` |
 | System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
-| Graphics commands (D3D12-style) | Decoded and executed on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
+| Graphics commands (D3D12-style) | Decoded and executed natively on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
 | Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
 | App, window, input | The `baremetal` binary | `apps/baremetal` |
 
@@ -114,6 +115,13 @@ To enable the verified frame-rate optimizations and memory caps (`--max-fps` / `
 
 ```bash
 BAREMETAL_UPSCALER=9 tools/macos/run-native.sh --max-fps --low-memory /path/to/your/title/folder
+```
+
+To run natively on Apple Silicon without Rosetta (see [docs/recompiler.md](docs/recompiler.md)):
+
+```bash
+tools/macos/lift-all.sh /path/to/your/title/folder /path/to/lift-dir
+tools/macos/run-native.sh --lifted /path/to/lift-dir --max-fps --low-memory /path/to/your/title/folder
 ```
 
 Expect a black or slow window for the first minutes while shaders compile.

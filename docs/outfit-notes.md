@@ -3,7 +3,7 @@
 See [the opening cutscene's outfit](native-host-textures.md#the-opening-cutscenes-outfit-placed-copies-that-are-nulled-or-late-27-november-2026) for the earlier investigation. The fault: in the diner cutscene
 the player character wears the prison top (same garment, only the albedo differs), a waitress's head is black
 with its outlines visible, some materials come out exactly black from run to run. NOT FIXED: the
-switches below are off by default and no game run has judged them yet.
+switches below are off by default and no game run has judged them yet. Tracked under M1 (`#230`, `#465`, `#489`) in [ROADMAP.md](ROADMAP.md) and [release-checklist.md](release-checklist.md); note that `BAREMETAL_TEXTURE_UPLOAD_RING=1` and expanded single-mip zero-copy linear formats (`BAREMETAL_TEXTURE_OVER_MEMORY`, `eaa7e383`, `b992bb79`) have since landed in `--max-fps`, while multi-mip/tiled eviction and live outfit validation remain open.
 
 ## What the title does (run logs, `BAREMETAL_TRACE_TARGETS` pipeline binds and copy kinds)
 

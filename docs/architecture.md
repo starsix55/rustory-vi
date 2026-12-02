@@ -34,18 +34,24 @@ title's), so a run finds them under the names it gives them itself.
 
 | Crate | Role |
 |-------|------|
-| `baremetal-core` | config, asset-policy guard, logging |
+| `baremetal-core` | config, typed switch registry (`switches`), asset-policy guard, logging |
 | `baremetal-pe` | read-only PE32+ and import-library analysis |
-| `baremetal-loader` | prepare, map, bind and start the title image |
-| `baremetal-hle` | console API implementations, host pass-through policy |
-| `baremetal-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
-| `baremetal-shader` | Xbox shader containers → host shaders |
+| `baremetal-loader` | prepare, map, bind and start the title image (Rosetta / Win64 / arm64) |
+| `baremetal-hle` | console API implementations, POSIX/macOS host layer, host pass-through policy |
+| `baremetal-backend` | backend trait boundary shared between D3D12 (Windows) and Metal (macOS) |
+| `baremetal-metal` | native Metal backend (`MTLDevice`, heaps, compute/render encoders, MetalFX, `CAMetalLayer`) |
+| `baremetal-gpu` | D3D12.X objects, command lists and native host submission (`native/`) |
+| `baremetal-shader` | Xbox RDNA2 shader translation -> DXIL / Metal via MSC |
+| `baremetal-recomp` | static x86-64 -> C/arm64 lifter, jump-table recovery and differential tests |
+| `baremetal-rt` | arm64 runtime dispatch (`rt_l1`), exceptions and multi-image glue |
 | `baremetal-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `baremetal-pipeline` | converter trait, content-addressed cache |
 | `baremetal-game` | title-specific formats, build identities, hooks |
-| `apps/baremetal` | command-line front end |
-| `xtask` | asset-policy check, git hooks |
+| `apps/baremetal` | command-line front end and macOS window/HUD app |
+| `xtask` | asset-policy check, switch registry validation, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
+
+See [metal-backend.md](metal-backend.md), [recompiler.md](recompiler.md), [ROADMAP.md](ROADMAP.md), and [release-checklist.md](release-checklist.md) for current macOS Metal and arm64 details.
 
 Everything except `baremetal-game` is platform-level and can be tested with
 any Xbox Series title.

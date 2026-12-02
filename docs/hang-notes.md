@@ -1,6 +1,6 @@
 # GPU hangs as the opening cutscene starts (notes, 2026-11-28)
 
-Status: open. This file collects current findings alongside the [frozen native host notes](native-host.md).
+Status: open (tracked under M2 `#529` / `#227` and M3 `#54` / `#329` in [ROADMAP.md](ROADMAP.md) and [release-checklist.md](release-checklist.md)). Coherent BVH builder memory (`BAREMETAL_BUILDER_COHERENT`, opt-in `#227` prep) landed in `e16c90c5`, while the builder remains off by default and cutscene/world hangs await live testing. This file collects the initial findings alongside the [frozen native host notes](native-host.md).
 
 ## The symptom
 
