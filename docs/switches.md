@@ -338,7 +338,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_METAL_ENCODE_WORKER` | bool | off | only 1 | experimental | Encodes ready pass packets and their sealed heap generations on a dedicated worker thread (#745) |
 | `BAREMETAL_METAL_FOLD_RENDER_CLEARS` | bool | off | only 1 | experimental | Folds a full clear into the next draw pass when the attachments and order match (#23, review by 2026-12-15) |
 | `BAREMETAL_METAL_REQUEST_RESIDENCY` | bool | off | number | experimental | Each heap's residency set calls requestResidency after each commit instead of being made resident again |
-| `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0 useResource per encoder; heap: a set per heap; other: also pool sets. Unset: heap sets from 24 GiB, pool from 48 GiB |
+| `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0: per encoder; heap: heap sets; other: +pool &gt;16 GiB. Unset: heap 24 GiB+, pool 48 GiB+ |
 | `BAREMETAL_MSC_DYLIB` | string | /usr/local/lib/libmetalirconverter.dylib | value | stable | Path to the Metal Shader Converter library; unset or empty uses the installed default |
 | `BAREMETAL_MSC_GPU_FAMILY` | enum | off | value | experimental | 1: shader converter targets this GPU's family and macOS. check compares each library (#745, expires 2026-12-15) |
 | `BAREMETAL_MSC_UNALIGNED_TYPED` | bool | on | unless 0 | kill switch | 0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path) |

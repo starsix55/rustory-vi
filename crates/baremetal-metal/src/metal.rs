@@ -648,7 +648,10 @@ pub fn physical_memory() -> u64 {
 /// `kIOGPUCommandBufferCallbackErrorTimeout` and `...OutOfMemory`.
 ///
 /// On Rustory VI, the heaps' sets default on from 24 GiB (verified alongside `--low-memory`
-/// budgets); 16–18 GiB Macs keep `useResource` unless `heap` asks for the sets.
+/// encoders that use them on Macs with at most 16 GiB (#8), even when sets are forced.
+/// Adding a pool set to each queue pins title memory alongside the descriptor heaps.
+///
+/// 16–18 GiB Macs keep `useResource` unless `heap` asks for the sets.
 ///
 /// From 48 GiB the pool's queue set is the default too (#530): named per encoder, the pool's
 /// no-copy buffers over title memory are wired again for each command buffer, and once the
@@ -661,7 +664,7 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
-        Some(_) => (supported, supported),
+        Some(_) => (supported, supported && memory > 16 << 30),
         None => (supported && memory >= 24 << 30, supported && memory >= 48 << 30),
     }
 }
@@ -682,7 +685,7 @@ impl Metal {
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
-        let asked = std::env::var("BAREMETAL_METAL_RESIDENCY_SETS").ok();
+        let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1800,7 +1803,7 @@ mod tests {
 
     /// The heaps' sets are the default from 24 GiB and the pool's queue set only from 48 GiB,
     /// `heap` forces the heaps' sets alone on any Mac, `0` names everything per encoder and `1`
-    /// adds the pool's queue set.
+    /// adds the pool's queue set above 16 GiB.
     #[test]
     fn the_default_residency_mode_follows_the_macs_memory() {
         const GIB: u64 = 1 << 30;
@@ -1812,7 +1815,8 @@ mod tests {
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
-        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, true));
+        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
+        assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);
     }
 
