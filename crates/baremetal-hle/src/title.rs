@@ -131,6 +131,15 @@ pub mod arm64 {
         baremetal_rt::call_guest(f as u64, args, 0).0
     }
 
+    /// Returns the bulk-copy `BAREMETAL_DESC_SITES` wrappers paired with their Win64 ABI signatures.
+    fn bulk_copy_sigs() -> [(usize, &'static str); 3] {
+        [
+            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as *const () as usize, "iii>i"),
+            (baremetal_loader::native::descriptor_sites::memmove_wrapped as *const () as usize, "iii>i"),
+            (baremetal_loader::native::descriptor_sites::memset_wrapped as *const () as usize, "iii>i"),
+        ]
+    }
+
     /// Lets the loader (thread starts, TLS callbacks, `DllMain`) enter recompiled code. Call once, after the
     /// runtime is loaded.
     pub fn install() {
@@ -141,11 +150,7 @@ pub mod arm64 {
         // `BAREMETAL_DESC_SITES` (#536): the bulk-copy wrappers the import resolver serves when the
         // instrument is on (`descriptor_sites::interposed`). Lifted code calls them through thunks,
         // which marshal by the signature recorded here.
-        for (f, sig) in [
-            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as *const () as usize, "iip>i"),
-            (baremetal_loader::native::descriptor_sites::memmove_wrapped as *const () as usize, "iip>i"),
-            (baremetal_loader::native::descriptor_sites::memset_wrapped as *const () as usize, "iii>i"),
-        ] {
+        for (f, sig) in bulk_copy_sigs() {
             abi::record(f, sig);
         }
     }
@@ -735,8 +740,16 @@ pub mod arm64 {
             let sigs = baremetal_gpu::object::method_sigs();
             assert!(!sigs.is_empty());
             for (address, sig) in sigs {
+                baremetal_rt::check_sig(sig).expect(sig);
                 let name = abi::symbol_at(address);
                 assert_eq!(Some(sig), abi::declared_at(address), "{name:?}");
+            }
+        }
+
+        #[test]
+        fn bulk_copy_wrapper_signatures_are_valid_thunks() {
+            for (_, sig) in bulk_copy_sigs() {
+                baremetal_rt::check_sig(sig).expect(sig);
             }
         }
 

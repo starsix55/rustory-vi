@@ -111,6 +111,11 @@ fn parse_sig(sig: &str) -> Result<(u8, u16, u16, u8, u16, u16)> {
     Ok((args.len() as u8, fmask, smask, ret, bmask, hmask))
 }
 
+/// Validates a Win64-to-AAPCS64 typed binding signature string without requiring a loaded runtime.
+pub fn check_sig(sig: &str) -> Result<()> {
+    parse_sig(sig).map(|_| ())
+}
+
 /// Entry points of the runtime inside the dylib.
 #[derive(Clone, Copy)]
 struct Rt {
