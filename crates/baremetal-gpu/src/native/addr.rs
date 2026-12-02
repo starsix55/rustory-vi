@@ -386,6 +386,16 @@ impl<B: ComputeBackend> Pages<B> {
         }
     }
 
+    /// Whether the table starts with exactly `words` (a rebuild that would write them again).
+    pub fn holds(&self, words: &[u32]) -> bool {
+        if words.len() * 4 > self.len {
+            return false;
+        }
+        // SAFETY: inside the buffer `buf` keeps, which is dword aligned; only the host writes it.
+        let current = unsafe { std::slice::from_raw_parts(self.ptr.cast::<u32>(), words.len()) };
+        current == words
+    }
+
     /// Writes `words` from the start.
     pub fn write(&self, words: &[u32]) {
         assert!(words.len() * 4 <= self.len);
@@ -433,6 +443,10 @@ impl<B: ComputeBackend> TableCache<B> {
     /// Retires `current`, publishes the current `words` into either a retired GPU-idle buffer or a
     /// new buffer of `words.len() * 4` rounded up to [`TABLE_ALLOC_ALIGN`], and returns it.
     pub fn publish(&mut self, backend: &B) -> Result<Rc<Pages<B>>, String> {
+        // Keep the current table buffer whenever a generation or patch leaves every word unchanged (#889).
+        if self.current.holds(&self.words) {
+            return Ok(self.current.clone());
+        }
         let bytes = self.words.len() * 4;
         let Some(cur_mark) = backend.work_mark() else {
             self.retired.clear();
