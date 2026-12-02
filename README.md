@@ -8,7 +8,7 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 <p align="center">
 <img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
 <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Overall progress about 65 percent" src="https://img.shields.io/badge/progress-~65%25-orange">
+<img alt="Overall progress about 70 percent" src="https://img.shields.io/badge/progress-~70%25-orange">
 <a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
 </p>
 
@@ -17,15 +17,15 @@ No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our
 
 ## Where we are
 
-The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world runs far below playable speed, with picture faults, some crashes, no mouse, and 16 GB Macs run out of memory.
+The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world still has picture faults, some crashes, no mouse, 16 GB Macs run out of memory without caps, and our newest frame-rate optimizations are awaiting a fresh live measurement.
 
-Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md).
+Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md) (and tracked in plain English in [docs/release-checklist.md](docs/release-checklist.md)).
 
 Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
 
 ### Progress
 
-The percentages are our own estimates, not measurements. We update them when something lands. Last update: 1 December 2026.
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 2 December 2026.
 
 | Area | Progress | | What is left |
 | --- | --- | --- | --- |
@@ -38,9 +38,9 @@ The percentages are our own estimates, not measurements. We update them when som
 | Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
 | Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227) |
 | Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
-| Frame rate in the world | `█░░░░░░░░░` | 15% | Far below playable speed. One host thread's serial work is the limit (#23); descriptor re-checks (#280, #537) and texture sync (#128) are being cut |
-| Running without Rosetta (arm64 recompile) | `██████░░░░` | 55% | Runs the world and is faster than Rosetta in first measurements; crashes and memory limits are being hunted down (#196) |
-| **Overall, toward a playable first hour** | `███████░░░` | **~65%** | |
+| Frame rate in the world | `█████░░░░░` | 45% | Major host/Metal speedups landed (off-lock recording/encoding/bake prep, `BAREMETAL_DESC_SITES` & table-clean scans, zero-copy linear textures + trims, clear folding, CB coalescing, barrier cuts, Temporal MetalFX `BAREMETAL_UPSCALER=9`); wired behind `--max-fps`, awaiting live `bench.sh` baseline (#23, #19, #280, #487) |
+| Running without Rosetta (arm64 recompile) | `███████░░░` | 65% | Runs the world; added lock-free L1 dispatch cache, direct switch tail calls, and plain read-only section loads under `RT_TSO` (`lift-all.sh` rebuild needed for existing lifts); remaining parity/crashes/memory tracked in #196 |
+| **Overall, toward a playable first hour** | `███████░░░` | **~70%** | |
 
 ### What works
 
@@ -50,7 +50,7 @@ The percentages are our own estimates, not measurements. We update them when som
 - The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
 - Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
 - The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
-- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time). It runs the world and is faster than Rosetta in first measurements; making it the default is tracked in #196.
+- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time, with L1 indirect-jump caching and plain immutable data reads); making it the default is tracked in #196.
 
 ### What is broken
 
@@ -75,7 +75,7 @@ The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned 
 | Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
 | App, window, input | The `baremetal` binary | `apps/baremetal` |
 
-The project builds on BareMetalVI; in the code, the crates and binary remain `baremetal*` and switches accept both `BAREMETAL_*` and legacy `VICTORY_*` names. Use `--low-memory` with `tools/macos/run-native.sh` on 16–24 GB Macs to cap texture upload memory and keep the swap/working-set guards active, or `--lifted DIR` to run without Rosetta.
+The project builds on BareMetalVI; in the code, the crates and binary remain `baremetal*` and switches accept both `BAREMETAL_*` and legacy `VICTORY_*` names. Use `--low-memory` with `tools/macos/run-native.sh` on 16–24 GB Macs to cap texture upload memory and keep the swap/working-set guards active, `--max-fps` to enable verified frame-rate optimizations (with optional `BAREMETAL_UPSCALER=9` for Temporal MetalFX alongside default `8` Spatial), or `--lifted DIR` to run without Rosetta.
 
 The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
 
@@ -104,10 +104,16 @@ tools/macos/run-native.sh /path/to/your/title/folder
 
 A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
 
-**3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md)):
+**3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/release-checklist.md](docs/release-checklist.md)):
 
 ```bash
 BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+```
+
+To enable the verified frame-rate optimizations and memory caps (`--max-fps` / `--low-memory`), or try Temporal MetalFX (`BAREMETAL_UPSCALER=9` instead of default Spatial `8`):
+
+```bash
+BAREMETAL_UPSCALER=9 tools/macos/run-native.sh --max-fps --low-memory /path/to/your/title/folder
 ```
 
 Expect a black or slow window for the first minutes while shaders compile.

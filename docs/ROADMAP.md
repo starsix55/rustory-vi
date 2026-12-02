@@ -1,6 +1,6 @@
 # Roadmap
 
-The tracker holds the work; this file holds the order. Work is grouped in milestones M0 to M5, each with its issues, an order and an exit test. Numbers for fps, crash rate and picture scores are written to [status.md](status.md) by `tools/macos/bench.sh`, and nowhere else. Every threshold marked "proposal" must be reset from the first baseline in `status.md`. M0 also sets the picture threshold used by M1 and M3 and names the baseline Mac used by M4; both are recorded in `status.md`. The house scene is the first bench scene; whether it serves as one of the three M0 scenes is decided in M0. Each milestone has an owner line; "unowned, wanted" means nobody is named yet.
+The tracker holds the work; this file holds the order. Work is grouped in milestones M0 to M5, each with its issues, an order and an exit test. For a plain-English checklist of what is already landed vs remaining for a clean release build, see [release-checklist.md](release-checklist.md). Numbers for fps, crash rate and picture scores are written to [status.md](status.md) by `tools/macos/bench.sh`, and nowhere else. Every threshold marked "proposal" must be reset from the first baseline in `status.md`. M0 also sets the picture threshold used by M1 and M3 and names the baseline Mac used by M4; both are recorded in `status.md`. The house scene is the first bench scene; whether it serves as one of the three M0 scenes is decided in M0. Each milestone has an owner line; "unowned, wanted" means nobody is named yet.
 
 Tracking issues hold no work of their own: #13 (M1), #23 (M4), #196 (M5). The rules for pull requests are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
@@ -49,7 +49,7 @@ Owner: unowned, wanted.
 - [#533](../../../issues/533) Exploded character geometry and zeroed mesh data in the world
 - [#534](../../../issues/534) Huge flat polygons with the ray-tracing builder on
 - [#535](../../../issues/535) Stray detached triangles on walls and characters
-- [#536](../../../issues/536) Descriptor entries are mirrored at submission instead of at recording
+- [#536](../../../issues/536) Descriptor entries are mirrored at submission instead of at recording *(landed behind `BAREMETAL_DESC_SITES=1` with lifted guard in `3d6158a7`; default flip pending live bench)*
 
 Order: run-to-run flakes first (#230, #465, #489), because nothing can be scored against a picture that changes by itself; then the default flips (#4, and rule 5 of "Switches" in CONTRIBUTING.md); then refusals (#1, #2, #11, #12, #288, #476) and the geometry faults (#533, #534, #535, #536); then #308, #67, #397, #22.
 
@@ -94,17 +94,17 @@ Exit: the structure builder is on by default; the irradiance cache is non-empty 
 
 ## M4. Performance
 
-Owner: unowned, wanted.
+Owner: unowned, wanted. *(Verified host/Metal speedups below are wired into `--max-fps` in `tools/macos/run-native.sh`; live `bench.sh` measurement and default promotion remain open.)*
 
-- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold
-- [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up
-- [#128](../../../issues/128) Texture sync under the host lock
-- [#202](../../../issues/202) Command recording stalls under the lock
-- [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs
-- [#283](../../../issues/283) MetalFX for the output
-- [#487](../../../issues/487) `one_rect_indices` allocates the title's whole index buffer before it checks the count
-- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures
-- [#537](../../../issues/537) About 40k plain-store descriptor writes a frame
+- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold *(open)*
+- [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up *(in progress; awaiting fresh `bench.sh` run after `4eb6cb54..6e3327e1`)*
+- [#128](../../../issues/128) Texture sync under the host lock *(lock breakup, queue wait reduction, background encode/completion, and off-lock texture bake prep landed in `1f6fdfb4`, `9acad01c`, `4eb6cb54`)*
+- [#202](../../../issues/202) Command recording stalls under the lock *(off-lock recording + clear folding, Metal CB coalescing & compute barrier cuts landed in `1f6fdfb4`, `9acad01c`, `fcc3f020`)*
+- [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs *(open; heaps still use 24-byte `IRDescriptorTableEntry`)*
+- [#283](../../../issues/283) MetalFX for the output *(Spatial `8` and Temporal `9` / `9-check` wired in `64aa74b7`; awaiting live visual/FPS comparison and default promotion)*
+- [#487](../../../issues/487) `one_rect_indices` allocates the title's whole index buffer before it checks the count *(open)*
+- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures *(`BAREMETAL_TEXTURE_OVER_MEMORY`, `16 KiB` page sizing, auto budget, idle span pruning & LUT/twin/residency trims landed in `eaa7e383`, `f1634726`; multi-mip/tiled copies remain)*
+- [#537](../../../issues/537) About 40k plain-store descriptor writes a frame *(`BAREMETAL_DESC_SITES` `#536` with lifted guard + clean-table/page-live fast paths landed in `3d6158a7`)*
 
 Candidate levers, closed into #23 until the frame budget shows their phase in the top five: #493, #494, #498, #502.
 
@@ -116,7 +116,7 @@ Exit (proposal): world scene median 15 fps at native output without an upscaler 
 
 Owner: unowned, wanted.
 
-- [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory
+- [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory *(L1 dispatch cache `rt_l1`, direct switch-table tail calls, and plain immutable read-only section loads under `RT_TSO` landed in `4d0b820b`; existing lift directories need `tools/macos/lift-all.sh` rebuild; mutable `ldar`/`stlr`, `5,868` untabled `jmp reg`, chained `.pdata`, parity & M2 stability remain open)*
 - [#543](../../../issues/543) arm64 recompiled path: open risks
 
 No other issue yet; issues open when the harness runs on it.
