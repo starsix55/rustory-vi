@@ -5741,9 +5741,35 @@ fn trace_rect_drop(l: &MetalList, first: u32, how: &str) {
 pub(super) fn one_rect_indices(l: &MetalList) -> bool {
     let Some((at, size, wide)) = l.list.index_buffer() else { return false };
     let width = if wide { 4 } else { 2 };
-    let count = size / width;
-    let mut bytes = vec![0u8; size as usize];
-    (3..=5).contains(&count) && super::safe_read(at as *const u8, &mut bytes) && super::state::one_rect(&bytes, wide)
+    if !(3..=5).contains(&(size / width)) {
+        return false;
+    }
+    // Keep reading the advertised range, including a possible partial final index.
+    // Five 32-bit indices and up to three trailing bytes are the largest accepted range.
+    let mut storage = [0u8; 5 * 4 + 3];
+    let bytes = &mut storage[..size as usize];
+    super::safe_read(at as *const u8, bytes) && super::state::one_rect(bytes, wide)
+}
+
+#[cfg(test)]
+#[test]
+fn rectangle_index_probe_accepts_only_a_small_sequential_buffer() {
+    let mut list = MetalList::default();
+    assert!(!one_rect_indices(&list));
+
+    let narrow = [0u8, 0, 1, 0, 2, 0];
+    list.list.set_index_buffer_sized(narrow.as_ptr() as u64, narrow.len() as u32, false);
+    assert!(one_rect_indices(&list));
+
+    // Preserve the behavior for a readable but incomplete trailing index.
+    let wide = [0u8, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 9, 9, 9];
+    list.list.set_index_buffer_sized(wide.as_ptr() as u64, wide.len() as u32, true);
+    assert!(one_rect_indices(&list));
+
+    list.list.set_index_buffer_sized(wide.as_ptr() as u64, 24, true);
+    assert!(!one_rect_indices(&list));
+    list.list.set_index_buffer_sized(u64::MAX, 12, true);
+    assert!(!one_rect_indices(&list));
 }
 
 
