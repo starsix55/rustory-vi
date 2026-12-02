@@ -309,8 +309,8 @@ super::switches! {
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion";
-    METAL_TEXTURE_BUDGET_MB: Int = "unset", Gpu, Experimental, Value,
-        "MiB of host texture copies to keep before evicting the least recently used; unset, 0 or not a number: no limit";
+    METAL_TEXTURE_BUDGET_MB: String = "auto", Gpu, Stable, Value,
+        "MiB of cached Metal textures; 0 disables the limit, auto or an invalid value uses physical RAM (#745)";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 mirrors each descriptor of a range one at a time instead of as a batch";
     MIRROR_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -403,6 +403,8 @@ super::switches! {
         "Drops the SKIP_DRAWS draws only in frames after an even number of presents", requires SKIP_DRAWS;
     SKIP_PIPELINES: List = "unset", Gpu, Diagnostic, Value,
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
+    SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
     SUBMIT_THREAD: Bool = "off", Gpu, Experimental, Number,
         "Runs submissions, queue signals and waits, and presents on a \"baremetal submit\" thread behind a bounded queue (macOS)";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
@@ -431,6 +433,8 @@ super::switches! {
         "Texture reads and off-lock probes run on kept helper threads instead of per-batch thread spawns";
     TEXTURE_KEEP_PLACED_SRV: Bool = "off", Gpu, Experimental, OnlyOne,
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
+    TEXTURE_OVER_MEMORY: String = "off", Gpu, Experimental, Value,
+        "1 samples aligned linear textures. check compares Metal texels with the copied path (#745, expires 2026-12-16)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
     TEXTURE_SWEEP_PER_FRAME: Bool = "off", Gpu, Experimental, OnlyOne,

@@ -43,6 +43,7 @@ pub fn enabled() -> bool {
 enum Unit {
     Ms,
     Count,
+    GiB,
 }
 
 macro_rules! metrics {
@@ -253,6 +254,15 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    ZeroCopyTextures => ("zero_copy_textures", Count),
+    ZeroCopyBytes => ("zero_copy_bytes", Count),
+    ZeroCopyChecked => ("zero_copy_checked", Count),
+    ZeroCopyDifferences => ("zero_copy_differences", Count),
+    ZeroCopyCheckSkipped => ("zero_copy_check_skipped", Count),
+    TextureCache => ("texture_cache_gib", GiB),
+    TextureEvictions => ("texture_evictions", Count),
+    TextureReuploads => ("texture_reuploads", Count),
+    TextureReuploadBytes => ("texture_reupload_bytes", Count),
 }
 
 impl Metric {
@@ -327,6 +337,7 @@ impl fmt::Display for Snapshot {
             match unit {
                 Unit::Ms => write!(f, " {name}={:.1}", value as f64 / 1_000_000.0)?,
                 Unit::Count => write!(f, " {name}={value}")?,
+                Unit::GiB => write!(f, " {name}={:.3}", value as f64 / (1u64 << 30) as f64)?,
             }
         }
         write!(f, " gpu_span={:.1}", self.gpu_span as f64 / 1_000_000.0)
@@ -337,6 +348,21 @@ impl fmt::Display for Snapshot {
 pub fn count(metric: Metric, n: u64) {
     if enabled() {
         TOTAL.add(metric, n);
+    }
+}
+
+/// Cache size at the present boundary, before the frame line drains its counters.
+pub fn texture_cache_bytes(bytes: u64) {
+    if enabled() {
+        TOTAL.values[Metric::TextureCache as usize].store(bytes, Relaxed);
+    }
+}
+
+/// Count the first upload into a rebuilt cache entry and its payload bytes.
+pub fn texture_reupload(bytes: u64) {
+    if enabled() {
+        TOTAL.add(Metric::TextureReuploads, 1);
+        TOTAL.add(Metric::TextureReuploadBytes, bytes);
     }
 }
 

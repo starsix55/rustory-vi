@@ -42,6 +42,8 @@ pub(crate) mod bake;
 pub(crate) mod helpers;
 #[cfg(target_os = "macos")]
 mod memory_trace;
+#[cfg(target_os = "macos")]
+pub(super) mod over_memory;
 pub(super) mod shared_views;
 mod staging;
 pub(super) mod sweep;
@@ -1358,6 +1360,8 @@ pub struct Tracked<B: ResourceBackend> {
     #[cfg(target_os = "macos")]
     write_watch: write_watch::TextureState,
     pub texture: Rc<B::Texture>,
+    #[cfg(target_os = "macos")]
+    over_memory: Option<over_memory::Mapping>,
     info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
@@ -1412,6 +1416,8 @@ pub struct Tracked<B: ResourceBackend> {
     pub(super) host_bytes: u64,
     /// Contiguous physical `(pool_id, pool_offset)` start if the texture lies in one pool chunk.
     pool_origin: Option<(usize, u64)>,
+    /// The first upload after rebuilding an evicted copy is still pending.
+    rebuilding: bool,
     /// Last `gpu_epoch` at which this texture was named by a submission or `keep_heap_draw_sources`.
     pub(super) last_named_epoch: u64,
 }
@@ -1452,11 +1458,17 @@ impl<B: ResourceBackend> Tracked<B> {
         keep
     }
 
-    /// Whether the host texture is no longer filled from title memory: the GPU wrote it
-    /// ([`Title::gpu_written`]) or an enhanced barrier took ownership (`barrier_owned`).
-    /// Otherwise one never uploaded and not a render target takes its first upload.
+    /// Whether the texture skips CPU uploads. A direct view already shows title memory.
+    /// A GPU-written or barrier-owned texture keeps its GPU contents.
     fn kept_from_memory(&self) -> bool {
-        self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
+        self.is_over_memory() || self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
+    }
+
+    fn is_over_memory(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.over_memory.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 }
 
@@ -2186,14 +2198,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return false;
         };
+        let rebuilding = self.budget.evicted.remove(&key);
         if self.host.is_evicted(key) {
             BUDGET_TRACE[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let pool_origin = info.pool_origin(&pools);
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
-        if !owned
-            && let Some(owner) = self.identical_copy(&info, pool_origin)
-        {
+        let owner = if owned { None } else { self.identical_copy(&info, pool_origin) };
+        #[cfg(target_os = "macos")]
+        let owner = owner.filter(|&owner| self.detach_over_memory(owner));
+        if let Some(owner) = owner {
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
             self.host.register_depth(key, &tex, &desc);
@@ -2210,16 +2224,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
+        #[cfg(target_os = "macos")]
+        let (direct, over_memory) = if !owned && dropped == 0 && pool_origin.is_some() && !is_placed_key(key) {
+            over_memory::realize(&self.host.backend, &pools, &info, &desc)
+                .map_or((None, None), |(texture, mapping)| (Some(texture), Some(mapping)))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let direct: Option<Rc<B::Texture>> = None;
+        let is_direct = direct.is_some();
+        let tex = match direct.map_or_else(|| self.host.texture(&desc), Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
                 return false;
             }
         };
-        let host_bytes = match self.host.backend.texture_bytes(&tex) {
-            0 => host_texture_bytes(&desc),
-            b => b,
+        let host_bytes = if is_direct {
+            0
+        } else {
+            match self.host.backend.texture_bytes(&tex) {
+                0 => host_texture_bytes(&desc),
+                b => b,
+            }
         };
         self.at_memory.entry(info.memory as usize).or_default().push(key);
         if let Some(origin) = pool_origin {
@@ -2240,7 +2268,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
-        if !desc.format.is_depth() && !owned {
+        if !desc.format.is_depth() && !owned && !is_direct {
             start_scanner();
             if info.render_target() {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
@@ -2279,6 +2307,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 #[cfg(target_os = "macos")]
                 write_watch: Default::default(),
                 texture: tex,
+                #[cfg(target_os = "macos")]
+                over_memory,
                 info,
                 serial,
                 last: None,
@@ -2300,6 +2330,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 dropped,
                 host_bytes,
                 pool_origin,
+                rebuilding,
                 last_named_epoch: 0,
             },
         );
@@ -2385,11 +2416,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_of(&mut self, key: usize) -> Option<Rc<B::Texture>> {
         self.realize(key);
         let key = self.owner_of(key);
+        #[cfg(target_os = "macos")]
+        if self.textures.get(&key).is_some_and(Tracked::is_over_memory) {
+            self.refresh_pool_aliases();
+        }
         let serial = self.budget.serial;
         self.textures.get_mut(&key).map(|t| {
             t.used = serial;
             t.texture.clone()
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepare_texture_copy_destination(&mut self, key: usize) -> bool {
+        self.detach_over_memory(self.owner_of(key))
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
@@ -2456,9 +2496,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// with `DISCARD` (`BAREMETAL_BARRIER_OWNERSHIP=1`). Even an `rt=false` texture with
     /// `uploads == 0` stays out of `unloaded` and `Watch` unless the CPU writes it later.
     pub fn gpu_owned_by_barrier(&mut self, key: usize) {
+        let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
+        #[cfg(target_os = "macos")]
+        self.detach_over_memory(target);
         self.barrier_owned.insert(key);
         self.barrier_mapped.remove(&key);
-        let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
         self.barrier_mapped.remove(&target);
         self.unloaded.remove(&key);
         self.unloaded.remove(&target);
@@ -2786,6 +2828,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_released(&mut self, key: usize) {
         #[cfg(target_os = "macos")]
         super::list_local::forget_texture(key);
+        self.budget.evicted.remove(&key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
@@ -3499,7 +3542,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let owner_keys: Vec<usize> = self
             .textures
             .iter()
-            .filter_map(|(&k, t)| (t.pool_origin.is_some() && touched(&t.info)).then_some(k))
+            .filter_map(|(&k, t)| ((t.pool_origin.is_some() || t.is_over_memory()) && touched(&t.info)).then_some(k))
             .collect();
         for &key in &owner_keys {
             let (old_origin, new_origin) = {
@@ -3520,6 +3563,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 self.textures.get_mut(&key).expect("listed").pool_origin = new_origin;
             }
+            #[cfg(target_os = "macos")]
+            self.refresh_over_memory(key, &pools);
         }
         // A share is checked again when its own range or its owner's changed.
         let owners_touched: HashSet<usize> = owner_keys.into_iter().collect();
@@ -3993,6 +4038,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 levels.iter().map(|level| level.texels.len() as u64).sum(),
             );
             upload(&host.backend, t, &levels);
+            if t.rebuilding && !levels.is_empty() {
+                t.rebuilding = false;
+                #[cfg(target_os = "macos")]
+                baremetal_metal::frame_time::texture_reupload(
+                    levels.iter().map(|level| level.texels.len() as u64).sum(),
+                );
+            }
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
@@ -4513,7 +4565,7 @@ pub(super) const COVERED_CHECKS: usize = 512;
 pub struct Budget {
     /// Bytes allowed (0: no budget).
     pub limit: u64,
-    /// Bytes of every host texture copy made from a title texture (its size in title memory).
+    /// Bytes of every tracked host texture copy, using its Metal allocation size where available.
     pub live: u64,
     /// Submissions so far: the clock [`Tracked::used`] is read on.
     pub(super) serial: u64,
@@ -4526,6 +4578,8 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: super::FxMap<usize, u32>,
+    /// Distinguishes budget re-uploads from replacements made by the overlap path.
+    evicted: super::FxSet<usize>,
 }
 
 impl Budget {
@@ -4535,18 +4589,28 @@ impl Budget {
     }
 }
 
-/// Submissions between checks while over budget with too little to give up.
+/// Submissions between working-set checks.
 pub(super) const RECHECK: u64 = 64;
+/// Retry sooner after a check that could not evict because the GPU was still busy.
+const BUSY_RECHECK: u64 = 8;
 
 /// The budget when Metal's working set leaves the title's memory too little (Series X on 16 GB).
 /// Guess: about what a world frame samples; a smaller one would give up and remake textures each
 /// frame.
 pub const MIN_TEXTURE_BUDGET: u64 = 1536 << 20;
 
-/// Bytes of host texture copies to allow: `BAREMETAL_METAL_TEXTURE_BUDGET_MB` MiB. Off (0) unless
-/// that is set to a number, until there are runs on more machines.
-pub fn texture_budget(var: Option<&str>) -> u64 {
-    var.and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb << 20)
+/// Host texture copy limit in bytes. Unset, `auto`, or an invalid override uses physical RAM.
+pub fn texture_budget(var: Option<&str>, physical_memory: u64) -> u64 {
+    let auto_gib = match physical_memory >> 30 {
+        64.. => 8,
+        36..=63 => 6,
+        32..=35 => 4,
+        24..=31 => 3,
+        _ => 2,
+    };
+    var.and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|mib| mib.checked_mul(1 << 20))
+        .unwrap_or(auto_gib << 30)
 }
 
 /// The budget to try on this Mac, logged at startup: what Metal's recommended working set leaves
@@ -4606,7 +4670,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+        !t.is_over_memory() && self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -4774,13 +4838,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// the trace logs at this submission or covered entries may be cleared, so a named copy stays
     /// protected even before the first eviction with the budget off.
     #[must_use = "the names stay kept until handed to `let_named_go`"]
-    /// Whether [`Self::keep_named`] has anything to do: over budget, a texture given up, or the
-    /// trace due, or covered entries that may be cleared. Checked before the lists' snapshots.
+    /// Whether [`Self::keep_named`] has anything to do. Scan when the budget check is due, even
+    /// below the limit: baking sources or syncing descriptors can put the cache over the limit.
     pub(super) fn names_wanted(&self) -> bool {
-        let over = self.budget.limit > 0
-            && self.budget.live > self.budget.limit
+        let budget_due = self.budget.limit > 0
             && self.budget.serial.saturating_add(1) >= self.budget.next_check;
-        over || self.host.any_evicted() || self.budget.trace_due()
+        budget_due || self.host.any_evicted() || self.budget.trace_due()
             || (self.covered_clear && self.covered_needs_names())
     }
 
@@ -4886,7 +4949,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
         let over = self.budget.live.saturating_sub(self.budget.limit);
-        let check = self.budget.limit > 0 && over > 0 && serial >= self.budget.next_check;
+        let due = self.budget.limit > 0 && serial >= self.budget.next_check;
+        // A descriptor may have been overwritten since a previous submission read it. Checking
+        // live heap and list references alone cannot establish that the GPU has finished with it.
+        let check = due && over > 0
+            && self.host.backend.work_mark().is_none_or(|mark| self.host.backend.work_done(mark));
+        if due && !check {
+            self.budget.next_check = serial + if over == 0 { RECHECK } else { BUSY_RECHECK };
+        }
         if !check && !trace {
             return;
         }
@@ -4908,7 +4978,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else if self.host.texture_in_use(key) {
                 shown += t.host_bytes;
                 if self.cold_heap_evict {
-                    if self.holds_only_memory(key, t)
+                    if !t.is_over_memory() && self.holds_only_memory(key, t)
                         && Rc::strong_count(&t.texture) <= 2
                         && !self.heap_read_lately(key)
                         && self.retired_epoch > 0
@@ -4926,7 +4996,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if check {
             // shortcut: evict down to a 90% low-water mark so subsequent frames do not thrash
             // right at the budget boundary.
-            let low_water = self.budget.limit * 9 / 10;
+            let low_water = self.budget.limit - self.budget.limit.div_ceil(10);
             let target_free = self.budget.live.saturating_sub(low_water).max(over);
             let mut to_evict = choose_evictions(candidates, target_free);
             let freed_unshown: u64 = to_evict
@@ -4936,17 +5006,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if freed_unshown < target_free && !cold_heap.is_empty() {
                 to_evict.extend(choose_evictions(cold_heap, target_free - freed_unshown));
             }
+            #[cfg(target_os = "macos")]
+            let evicted = to_evict.len() as u64;
             for key in to_evict {
                 let t = self.textures.get(&key).expect("a candidate");
                 let bytes = t.host_bytes;
                 let info = t.info.clone();
+                let full = self.full.contains(&key);
                 self.host.evict_texture(key);
                 self.texture_released(key);
+                if full {
+                    self.full.insert(key);
+                }
                 // Made again when a view names it next ([`Self::realize`]).
+                self.budget.evicted.insert(key);
                 self.pending.insert(key, info);
                 BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::TextureEvictions,
+                evicted,
+            );
             self.budget.next_check = serial + RECHECK;
         }
         if trace {
@@ -5851,12 +5933,15 @@ mod tests {
             skipped: 0,
             partial: false,
             blank: false,
+            #[cfg(target_os = "macos")]
+            over_memory: None,
             target_views: Vec::new(),
             gpu_written: false,
             barrier_owned: false,
             dropped: 0,
             host_bytes: 0,
             pool_origin: None,
+            rebuilding: false,
             last_named_epoch: 0,
         };
 
@@ -5989,6 +6074,8 @@ mod tests {
                     Tracked {
                         #[cfg(target_os = "macos")]
                         write_watch: Default::default(),
+                        #[cfg(target_os = "macos")]
+                        over_memory: None,
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
                         used: 0,
                         info: TextureInfo {
@@ -6020,6 +6107,7 @@ mod tests {
                         dropped: 0,
                         host_bytes: 0,
                         pool_origin: None,
+                        rebuilding: false,
                         last_named_epoch: 0,
                     },
                 )
@@ -6127,6 +6215,8 @@ mod offlock_probe_tests {
         Tracked {
             #[cfg(target_os = "macos")]
             write_watch: Default::default(),
+            #[cfg(target_os = "macos")]
+            over_memory: None,
             texture: Rc::new(key), info: TextureInfo {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
@@ -6137,7 +6227,7 @@ mod offlock_probe_tests {
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
             gpu_written: false, barrier_owned: false, used: 0,
-            dropped: 0, host_bytes: 0, pool_origin: None, last_named_epoch: 0,
+            dropped: 0, host_bytes: 0, pool_origin: None, rebuilding: false, last_named_epoch: 0,
         }
     }
 
@@ -6768,6 +6858,68 @@ mod barrier_ownership_tests {
         assert_eq!(promoted_origin, None, "the heir is unmapped at promotion");
         t.texture_released(2);
         t.texture_released(3);
+    }
+
+    #[test]
+    fn budget_waits_for_in_flight_work_and_reuploads_exact_bytes() {
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let mut title = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 2,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let bytes: Vec<_> = (0..layout.size).map(|i| (i % 251) as u8).collect();
+        title.texture_created(
+            1,
+            TextureInfo {
+                dimension: Dimension::Tex2d,
+                format: 28,
+                width: 64,
+                height: 64,
+                depth_or_layers: 1,
+                flags: 0,
+                layout,
+                memory: bytes.as_ptr(),
+                size: bytes.len(),
+            },
+        );
+        title.host.backend.upload_payloads.replace(Some(Vec::new()));
+        assert!(title.realize(1));
+        title.sync_textures();
+        let first = title.host.backend.upload_payloads.replace(Some(Vec::new())).unwrap();
+        assert_eq!(first.len(), 2);
+        let original = Rc::downgrade(&title.textures[&1].texture);
+
+        // The cache has no current descriptor or list reference. Submitted work can still
+        // read a previous descriptor, so the backend's retirement mark must also pass.
+        title.set_texture_budget(1);
+        title.host.backend.work.set(Some((8, 7)));
+        for _ in 0..RECHECK {
+            title.keep_to_budget();
+        }
+        assert!(title.host.knows(1));
+        assert!(original.upgrade().is_some());
+
+        title.host.backend.work.set(Some((8, 8)));
+        for _ in 0..RECHECK {
+            title.keep_to_budget();
+        }
+        assert!(title.host.is_evicted(1));
+        assert!(original.upgrade().is_none());
+        title.set_texture_budget(0);
+        assert!(title.realize(1));
+        title.sync_textures();
+        assert_eq!(title.host.backend.upload_payloads.take().unwrap(), first);
+        title.texture_released(1);
     }
 
     #[test]

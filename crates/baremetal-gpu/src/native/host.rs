@@ -256,6 +256,8 @@ mod desc_sites;
 mod raw_publish;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "span_pruning.rs"]
+pub(super) mod span_pruning;
 #[path = "note_written.rs"]
 mod note_written;
 #[path = "quick_run.rs"]
@@ -272,6 +274,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): see [`Self::drop_moved_snapshots`].
     cache_keep: bool,
     keep_placed_srv: bool,
+    span_prune: bool,
     fast_buffers: bool,
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
@@ -465,6 +468,7 @@ struct Span<B: GraphicsBackend> {
     /// Which buffer this is of those made for the range: a heap entry written for another one
     /// shows a buffer since replaced.
     version: u64,
+    used: u64,
 }
 
 /// How many submissions a replaced span buffer outlives the rewrite of the heap entries that
@@ -525,6 +529,7 @@ pub(super) type SpanRef = ((usize, usize), u64);
 
 /// The longest title range one span buffer covers.
 const SPAN_LIMIT: usize = 1 << 30;
+const IDLE_SPANS: usize = 64;
 
 struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
@@ -784,6 +789,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         NativeHost {
             backend,
             keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
+            span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
             cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
             cache_keep: mirror_cache::keep_untouched(),
             mirror_cache: RefCell::default(),
@@ -1397,6 +1403,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let generation = self.memory.generation();
         let since = self.span_generation.replace(generation);
         if since == generation {
+            if self.prune_idle_spans(now) > 0 {
+                self.forget_stale_spans();
+            }
             return;
         }
         self.drop_moved_snapshots(since, generation);
@@ -1515,6 +1524,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
             }
         }
+        drop(spans);
+        let pruned = self.prune_idle_spans(now);
+        if dropped > 0 || pruned > 0 {
+            self.forget_stale_spans();
+        }
     }
 
     /// The buffer and address of `[addr, addr + len)` where no single run of one pool shows it:
@@ -1548,9 +1562,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if size > SPAN_LIMIT {
             return Err(unmapped());
         }
-        if let Some(s) = spans.get(&(start, size))
+        if let Some(s) = spans.get_mut(&(start, size))
             && s.generation == generation
         {
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let layout = self.memory.covering(start, start + size);
@@ -1568,6 +1583,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && s.layout == layout
         {
             s.generation = generation;
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let pieces: Vec<(usize, *mut u8, usize)> =
@@ -1596,7 +1612,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 "a title range over several pool runs is shown through a buffer of its own"
             );
         }
-        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made }) {
+        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made, used: self.submissions.get() }) {
             self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
         }
         Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))

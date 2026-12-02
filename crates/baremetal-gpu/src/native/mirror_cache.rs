@@ -235,6 +235,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(*record, keep);
             keep
         });
+        self.forget_stale_spans();
+    }
+
+    pub(super) fn forget_stale_spans(&self) {
+        let spans = self.spans.borrow();
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let keep = !c.span.is_some_and(|(key, version)| {
+                spans.get(&key).is_none_or(|s| s.version != version)
+            });
+            self.note_cache_removal(*record, keep);
+            keep
+        });
     }
 
     /// Eviction/release must let cached allocations go too, even if the record is never read

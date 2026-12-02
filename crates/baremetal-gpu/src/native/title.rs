@@ -1212,6 +1212,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        baremetal_metal::frame_time::texture_cache_bytes(self.budget.live);
         self.sweep_frame.presented();
         self.pump();
         if self.surface.is_none() {
