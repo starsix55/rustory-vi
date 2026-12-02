@@ -607,8 +607,10 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
   "${BAREMETAL_MUTE-unset}" > "$RECORD"
 FIXTURE
   run_script run-native.sh --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,704,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1" ]] || fail "--max-fps --mute switches missing: $(cat "$RECORD")"
-  BAREMETAL_UPSCALER=6 BAREMETAL_MUTE=0 BAREMETAL_SHADER_OPT=64 run_script run-native.sh --max-fps --mute "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,unset,1,1,1,1,1,1,1,1,1,1,704,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,unset,1" ]] || fail "--max-fps --mute switches mismatch: $(cat "$RECORD")"
+  run_script run-native.sh --low-memory --max-fps --mute "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,unset,1,1,1,1,1,1,1,1,1,1,704,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,unset,1" ]] || fail "--low-memory --max-fps should keep BAREMETAL_SPAN_PRUNE unset: $(cat "$RECORD")"
+  BAREMETAL_UPSCALER=6 BAREMETAL_MUTE=0 BAREMETAL_SHADER_OPT=64 BAREMETAL_SPAN_PRUNE=1 BAREMETAL_METAL_ENCODE_WORKER=1 run_script run-native.sh --max-fps --mute "$input"
   [[ "$rc" == 0 && $(cat "$RECORD") == "6,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,64,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0" ]] || fail "explicit env overrides with --max-fps --mute failed"
 }
 

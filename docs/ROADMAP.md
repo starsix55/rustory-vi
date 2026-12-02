@@ -94,16 +94,16 @@ Exit: the structure builder is on by default; the irradiance cache is non-empty 
 
 ## M4. Performance
 
-Owner: unowned, wanted. *(Verified host/Metal speedups below are wired into `--max-fps` in `tools/macos/run-native.sh`; live `bench.sh` measurement and default promotion remain open.)*
+Owner: unowned, wanted. *(Verified host/Metal speedups below are wired into `--max-fps` in `tools/macos/run-native.sh`; live 150s M5 Pro 24 GB runs hit 6.8 median FPS on defaults vs 11.4 median / 10.9 p10 FPS tuned — catching `BAREMETAL_SPAN_PRUNE` and `BAREMETAL_METAL_ENCODE_WORKER` regressions — while default promotion remains open.)*
 
-- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold *(partially mitigated — dead-lanes retry caching `#815` and binding-only pipeline keys `#821` landed in `649d8a54`, plus startup pipeline warm memory cap; cross-version cold-start cache persistence remains open)*
-- [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up *(in progress; awaiting fresh `bench.sh` run after `4eb6cb54..6e3327e1`)*
+- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold *(partially mitigated — dead-lanes retry caching `#815` and binding-only pipeline keys `#821` landed in `649d8a54`, plus startup pipeline warm memory cap; cross-version cold-start cache persistence remains open; cold key `40ab4c242423cbc1` took 150s+ inline / 108.0s via `translate --cache --jobs 6`)*
+- [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up *(150s live M5 Pro readings: `cpu_union ~72–109 ms` dominates `gpu_union ~49–58 ms`; turning off `BAREMETAL_SPAN_PRUNE` cut `refresh_spans` 62–75 ms -> 0.5–1.0 ms and turning off `BAREMETAL_METAL_ENCODE_WORKER` cut `backend` 84–107 ms -> 8 ms)*
 - [#128](../../../issues/128) Texture sync under the host lock *(lock breakup, queue wait reduction, background encode/completion, and off-lock texture bake prep landed in `1f6fdfb4`, `9acad01c`, `4eb6cb54`)*
 - [#202](../../../issues/202) Command recording stalls under the lock *(off-lock recording + clear folding, Metal CB coalescing & compute barrier cuts landed in `1f6fdfb4`, `9acad01c`, `fcc3f020`)*
 - [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs *(Stage 1 view-indexed resource heap `BAREMETAL_HEAP_VIEW_INDEX=on|check` landed in `33065623`; shrinking `IRDescriptorTableEntry` from 24 bytes to 8 bytes in the shader ABI remains open)*
 - [#283](../../../issues/283) MetalFX for the output *(Spatial `8` and Temporal `9` / `9-check` wired in `64aa74b7`, plus constant-sky `BAREMETAL_AMBIENT_SKY_ONCE` in `d59ba398` under `--max-fps`; awaiting live visual/FPS comparison and default promotion)*
 - [#487](../../../issues/487) `one_rect_indices` checks index count against stack buffer before allocating *(landed in `8636e654`)*
-- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures *(`BAREMETAL_TEXTURE_OVER_MEMORY` expanded in `b992bb79` to all uncompressed linear single-mip 2D color formats — 18 tested formats — alongside `16 KiB` page sizing, auto budget, idle span pruning & twin/LUT trims; multi-mip and Xbox-tiled `_X`/`_T` textures still use `BAREMETAL_TEXTURE_UPLOAD_RING=1` staged blits and rely on `--low-memory` caps)*
+- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures *(`BAREMETAL_TEXTURE_OVER_MEMORY` expanded in `b992bb79` to all uncompressed linear single-mip 2D color formats — 18 tested formats — alongside `16 KiB` page sizing, auto budget & twin/LUT trims, plus opt-in `#720` `BAREMETAL_TARGETS_IN_TITLE` and `#886` `BAREMETAL_TEXTURE_VOLUME_MIPS`; multi-mip and Xbox-tiled `_X`/`_T` textures still use `BAREMETAL_TEXTURE_UPLOAD_RING=1` staged blits and rely on `--low-memory` caps)*
 - [#537](../../../issues/537) About 40k plain-store descriptor writes a frame *(`BAREMETAL_DESC_SITES` `#536` with lifted guard + clean-table/page-live fast paths landed in `3d6158a7`)*
 
 Candidate levers, closed into #23 until the frame budget shows their phase in the top five: #493, #494, #498, #502.
