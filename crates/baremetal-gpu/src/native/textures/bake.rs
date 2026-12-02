@@ -84,23 +84,23 @@ fn rescan_age() -> Option<(u64, bool)> {
     })
 }
 
-/// `BAREMETAL_BAKE_HELD_ONCE`: `1` or `verify` (cached segments are scanned anyway and misses counted); unset or `off` is off.
+/// `BAREMETAL_BAKE_HELD_ONCE`: `0` or `off` disables, `verify` checks misses, default on (`1`).
 fn held_once() -> Option<bool> {
     static ONCE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| match std::env::var("BAREMETAL_BAKE_HELD_ONCE").as_deref() {
-        Ok("1") => Some(false),
+        Ok("0") | Ok("off") | Ok("") => None,
         Ok("verify") => Some(true),
-        _ => None,
+        _ => Some(false),
     })
 }
 
-/// `BAREMETAL_ENSURE_MEMO`: `1` or `verify` (the full pass runs anyway and the misses are counted); unset or `off` is off.
+/// `BAREMETAL_ENSURE_MEMO`: `0` or `off` disables, `verify` runs full pass and counts misses, default on (`1`).
 fn ensure_memo_mode() -> Option<bool> {
     static MEMO: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *MEMO.get_or_init(|| match std::env::var("BAREMETAL_ENSURE_MEMO").as_deref() {
-        Ok("1") => Some(false),
+        Ok("0") | Ok("off") | Ok("") => None,
         Ok("verify") => Some(true),
-        _ => None,
+        _ => Some(false),
     })
 }
 
@@ -155,9 +155,9 @@ pub(crate) enum RecordMode {
 pub(crate) fn record_mode() -> RecordMode {
     static RECORD: std::sync::OnceLock<RecordMode> = std::sync::OnceLock::new();
     *RECORD.get_or_init(|| match baremetal_core::switches::TEXTURE_BAKE_RECORD.var().as_deref() {
-        Ok("1") => RecordMode::On,
+        Ok("0") | Ok("off") | Ok("") => RecordMode::Off,
         Ok("check") => RecordMode::Check,
-        _ => RecordMode::Off,
+        _ => RecordMode::On,
     })
 }
 

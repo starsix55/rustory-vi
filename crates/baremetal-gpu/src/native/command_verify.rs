@@ -12,8 +12,10 @@ pub(super) enum PrepMode {
 impl PrepMode {
     pub(super) fn read(switch: &baremetal_core::switches::Switch) -> Self {
         match switch.var().as_deref() {
+            Ok("0") | Ok("off") | Ok("") => Self::Off,
             Ok("1") => Self::On,
             Ok("verify") => Self::Verify,
+            _ if switch.default == "on" => Self::On,
             _ => Self::Off,
         }
     }

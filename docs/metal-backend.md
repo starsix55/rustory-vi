@@ -793,3 +793,10 @@ Verified: unit tests with synthetic programs (`emit/wave32_tests.rs`); the lower
 `metal-shaderconverter` (no IRError 6). Not measured: the 528 corpus shaders (the cache holds translated DXIL,
 not console shaders; re-translate with the option to count). Not run on the GPU: the compute backend has no
 descriptor heaps or root signatures for translator output yet.
+
+## Recent Metal constraints & architecture notes (#280, #500, #681, #878)
+
+- **Multi-mip & tiled zero-copy limits (`#500`, `over_memory.rs`, `gfx.rs`)**: Metal's `MTLBuffer::newTextureWithDescriptor:offset:bytesPerRow:` asserts (`_mtlValidateStrideTextureParameters`) when `mipmapLevelCount > 1`, and Xbox `_X`/`_T` swizzled textures require block detiling. Zero-copy buffer-backed textures (`BAREMETAL_TEXTURE_OVER_MEMORY`) therefore cover linear 2D single-realized-mip textures (including multi-mip linear textures whose leading fine mips were dropped down to 1 realized mip), while multi-mip and tiled textures stage uploads through `texture_upload.rs`.
+- **24-byte `IRDescriptorTableEntry` ABI (`#280`)**: Stage 1 (`BAREMETAL_HEAP_VIEW_INDEX`) indexes descriptor heaps cleanly, while Stage 2 8-byte `gpuResourceID` slots remain blocked on rewriting Apple Metal Shader Converter's 24-byte `IRDescriptorTableEntry` descriptor lowering inside `baremetal-shader`.
+- **Compute dependency barriers (`#681`, `compute_barriers.rs`, `compute_dependencies.rs`, `compute_hazards.rs`)**: Separating `root_title_buffers` from internal host argument buffers (`memory_table`, `view_addresses`, `view_strides`, `atomic_locks`) in `HeapAccess` and sharing `resolve_dispatch_buffer_spans` eliminates spurious `WHOLE_BUFFER`/`unknown` barrier fallbacks and `pool_pairs` out-of-range mismatches.
+- **BVH snapshots (`#878`, `bvh_metal.rs`)**: Supported BVH snapshots can rebuild into native Metal acceleration structures behind the M3 switch while `#227`/`#329` verification proceeds.

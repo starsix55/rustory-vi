@@ -23,9 +23,9 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         use baremetal_core::switches::RECORD_ROOT_ARGS;
         match RECORD_ROOT_ARGS.var().as_deref() {
-            Ok("1") => Mode::Replay,
+            Ok("0") | Ok("off") | Ok("") => Mode::Off,
             Ok("check") => Mode::Check,
-            _ => Mode::Off,
+            _ => Mode::Replay,
         }
     })
 }

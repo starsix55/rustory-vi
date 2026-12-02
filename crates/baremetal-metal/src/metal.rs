@@ -846,7 +846,7 @@ impl Metal {
             samplers_epoch: Default::default(),
             is_worker: false,
             default_depth,
-            texbuf_window: baremetal_core::env_on("BAREMETAL_TEXBUF_WINDOW"),
+            texbuf_window: baremetal_core::switches::TEXBUF_WINDOW.on(),
             texbuf_aligns: Default::default(),
             texture_use_generation: Default::default(),
             texture_readers: Default::default(),

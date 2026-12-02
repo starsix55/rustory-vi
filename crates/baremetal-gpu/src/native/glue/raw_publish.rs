@@ -14,9 +14,9 @@ fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(
         || match baremetal_core::switches::RAW_HEAP_PUBLISH.var().as_deref() {
-            Ok("1") => Mode::On,
+            Ok("0") | Ok("off") | Ok("") => Mode::Off,
             Ok("check") => Mode::Check,
-            _ => Mode::Off,
+            _ => Mode::On,
         },
     )
 }

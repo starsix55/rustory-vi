@@ -2904,7 +2904,7 @@ impl Metal {
         // before.
         static FENCE_ON_BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fence_on_barrier = *FENCE_ON_BARRIER.get_or_init(|| {
-            std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
+            baremetal_core::switches::FENCE_ON_BARRIER.on()
         });
         let set_on_queue = queue.1.load(std::sync::atomic::Ordering::Acquire);
         let order = set_on_queue.then(|| {
@@ -5726,9 +5726,9 @@ impl Metal {
         static NARROW_BARRIERS: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         let mode = *NARROW_BARRIERS.get_or_init(|| {
             match baremetal_core::switches::COMPUTE_NARROW_BARRIERS.var().as_deref() {
-                Ok("1") => Mode::Narrow,
+                Ok("0") | Ok("off") | Ok("") => Mode::Off,
                 Ok("verify") => Mode::Verify,
-                _ => Mode::Off,
+                _ => Mode::Narrow,
             }
         });
         if batch_gates || concurrent {

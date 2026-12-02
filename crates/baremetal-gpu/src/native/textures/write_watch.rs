@@ -46,9 +46,9 @@ pub(in crate::native) fn mode() -> Mode {
             .var()
             .as_deref()
         {
-            Ok("1") => Mode::On,
+            Ok("0") | Ok("off") | Ok("") => Mode::Off,
             Ok("check") => Mode::Check,
-            _ => Mode::Off,
+            _ => Mode::On,
         }
     })
 }

@@ -21,18 +21,18 @@ pub(super) enum DependencyMode {
 pub(super) fn dependency_mode() -> DependencyMode {
     static MODE: OnceLock<DependencyMode> = OnceLock::new();
     *MODE.get_or_init(|| match switches::COMPUTE_DEP_BARRIERS.var().as_deref() {
-        Ok("1") => DependencyMode::Elide,
+        Ok("0") | Ok("off") | Ok("") => DependencyMode::Off,
         Ok("verify") => DependencyMode::Verify,
-        _ => DependencyMode::Off,
+        _ => DependencyMode::Elide,
     })
 }
 
 pub(super) fn exact_hazard_mode() -> DependencyMode {
     static MODE: OnceLock<DependencyMode> = OnceLock::new();
     *MODE.get_or_init(|| match switches::COMPUTE_EXACT_HAZARDS.var().as_deref() {
-        Ok("1") => DependencyMode::Elide,
+        Ok("0") | Ok("off") | Ok("") => DependencyMode::Off,
         Ok("verify") => DependencyMode::Verify,
-        _ => DependencyMode::Off,
+        _ => DependencyMode::Elide,
     })
 }
 

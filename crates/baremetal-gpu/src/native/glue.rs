@@ -779,7 +779,7 @@ fn probe_worker() -> Option<&'static ProbeWorker> {
     static WORKER: OnceLock<Option<ProbeWorker>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            if cfg!(test) || std::env::var("BAREMETAL_PROBES_ASYNC").as_deref() != Ok("1") {
+            if cfg!(test) || !baremetal_core::switches::PROBES_ASYNC.on() {
                 return None;
             }
             ProbeWorker::spawn()
@@ -944,7 +944,7 @@ fn submit_worker() -> Option<&'static Fifo<Queued>> {
     static WORKER: OnceLock<Option<Fifo<Queued>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            if cfg!(test) || !baremetal_core::env_flag("BAREMETAL_SUBMIT_THREAD", false) {
+            if cfg!(test) || !baremetal_core::env_flag("BAREMETAL_SUBMIT_THREAD", true) {
                 return None;
             }
             Fifo::spawn("baremetal submit", SUBMIT_QUEUE, |Queued(job)| {
@@ -1318,7 +1318,7 @@ fn submit_now(
             segments(t, packets.as_deref_mut())
         };
         for (list, _) in &mut segments {
-            list.frame_leases.extend_from_slice(&frame);
+            list.frame_leases.extend_from_slice(frame);
         }
         if unlocked {
             t.submit_synced(queue as usize, segments);

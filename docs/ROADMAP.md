@@ -86,7 +86,7 @@ Exit: 10 of 10 scripted 30-minute world runs on a 16 GB Mac end without a crash,
 
 Owner: unowned, wanted.
 
-- [#54](../../../issues/54) Interiors get no indirect light: the structure builder is off and the irradiance cache stays empty *(coherent BVH builder title memory [`BAREMETAL_BUILDER_COHERENT`](switches.md) landed in `e16c90c5` for `#227` testing; builder stays off by default until `#329` white-screen and live M3 GPU cost are verified)*
+- [#54](../../../issues/54) Interiors get no indirect light: the structure builder is off and the irradiance cache stays empty *(coherent BVH builder title memory [`BAREMETAL_BUILDER_COHERENT`](switches.md) landed in `e16c90c5` plus Metal acceleration-structure snapshot rebuild `bvh_metal.rs` `#878`; builder stays off by default until `#329` white-screen and live M3 GPU cost are verified)*
 - [#329](../../../issues/329) The house scene can still turn white with the builder enabled
 - [#496](../../../issues/496) Check the compacted-size read-back for overflows into title memory
 
@@ -94,18 +94,18 @@ Exit: the structure builder is on by default; the irradiance cache is non-empty 
 
 ## M4. Performance
 
-Owner: unowned, wanted. *(Verified host/Metal speedups below are wired into `--max-fps` in `tools/macos/run-native.sh`; live 150s M5 Pro 24 GB runs hit 6.8 median FPS on defaults vs 11.4 median / 10.9 p10 FPS tuned — catching `BAREMETAL_SPAN_PRUNE` and `BAREMETAL_METAL_ENCODE_WORKER` regressions — while default promotion remains open.)*
+Owner: unowned, wanted. *(36 verified host/Metal/HLE speedups are now baked ON by default in Rust with `=0`/`=off` kill switches; `--max-fps` in `tools/macos/run-native.sh` adds `UPSCALER=8`, `SHADER_OPT=704`, `F16_DENORMAL_ADD`, `GRAPHICS_BUDGET_MS=25`, `DESC_SITES`, `PLAIN_READS`, `TEXTURE_OVER_MEMORY`, `QUICK_RUN`, `RENDER_FOLD_CLEARS`, `NATIVE_NO_APPNAP`, `AMBIENT_*`, keeping `SPAN_PRUNE` and `METAL_ENCODE_WORKER` off.)*
 
-- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold *(partially mitigated — dead-lanes retry caching `#815` and binding-only pipeline keys `#821` landed in `649d8a54`, plus startup pipeline warm memory cap; cross-version cold-start cache persistence remains open; cold key `40ab4c242423cbc1` took 150s+ inline / 108.0s via `translate --cache --jobs 6`)*
-- [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up *(150s live M5 Pro readings: `cpu_union ~72–109 ms` dominates `gpu_union ~49–58 ms`; turning off `BAREMETAL_SPAN_PRUNE` cut `refresh_spans` 62–75 ms -> 0.5–1.0 ms and turning off `BAREMETAL_METAL_ENCODE_WORKER` cut `backend` 84–107 ms -> 8 ms)*
-- [#128](../../../issues/128) Texture sync under the host lock *(lock breakup, queue wait reduction, background encode/completion, and off-lock texture bake prep landed in `1f6fdfb4`, `9acad01c`, `4eb6cb54`)*
-- [#202](../../../issues/202) Command recording stalls under the lock *(off-lock recording + clear folding, Metal CB coalescing & compute barrier cuts landed in `1f6fdfb4`, `9acad01c`, `fcc3f020`)*
-- [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs *(Stage 1 view-indexed resource heap `BAREMETAL_HEAP_VIEW_INDEX=on|check` landed in `33065623`; shrinking `IRDescriptorTableEntry` from 24 bytes to 8 bytes in the shader ABI remains open)*
-- [#283](../../../issues/283) MetalFX for the output *(Spatial `8` and Temporal `9` / `9-check` wired in `64aa74b7`, plus constant-sky `BAREMETAL_AMBIENT_SKY_ONCE` in `d59ba398` under `--max-fps`; awaiting live visual/FPS comparison and default promotion)*
+- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold *(dead-lanes retry caching `#815`, binding-only pipeline keys `#821`, build-hash / warm-cache reuse, and `#605` priority pipeline compile queue landed; semantic translator DXIL changes still trigger clean rebuilds)*
+- [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up *(150s live M5 Pro readings: `cpu_union ~72–109 ms` dominates `gpu_union ~49–58 ms`; turning off `BAREMETAL_SPAN_PRUNE` cut `refresh_spans` 62–75 ms -> 0.5–1.0 ms and turning off `BAREMETAL_METAL_ENCODE_WORKER` cut `backend` 84–107 ms -> 8 ms; `A4.1`, `A5.1`, `pass_trace`, `MEMWATCH`, and compute `root_title_buffers`/`root_heap_views` unknown-barrier fixes landed)*
+- [#128](../../../issues/128) Texture sync under the host lock *(lock breakup, queue wait reduction, background encode/completion, off-lock texture bake prep, and baked-in default host speedups landed)*
+- [#202](../../../issues/202) Command recording stalls under the lock *(off-lock recording, `A4.1`/`A5.1`, CB coalescing & compute barrier cuts landed)*
+- [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs *(Stage 1 view-indexed resource heap `BAREMETAL_HEAP_VIEW_INDEX=on|check` landed; Stage 2 shrinking `IRDescriptorTableEntry` from 24 bytes to 8 bytes remains blocked cleanly on Apple Metal Shader Converter lowering)*
+- [#283](../../../issues/283) MetalFX for the output *(Spatial `8`, Temporal `9` / `9-check`, and `#877` frame-interpolation scaffold `BAREMETAL_METALFX_FRAME_INTERPOLATION` landed)*
 - [#487](../../../issues/487) `one_rect_indices` checks index count against stack buffer before allocating *(landed in `8636e654`)*
-- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures *(`BAREMETAL_TEXTURE_OVER_MEMORY` expanded in `b992bb79` to all uncompressed linear single-mip 2D color formats — 18 tested formats — alongside `16 KiB` page sizing, auto budget & twin/LUT trims, plus opt-in `#720` `BAREMETAL_TARGETS_IN_TITLE` and `#886` `BAREMETAL_TEXTURE_VOLUME_MIPS`; multi-mip and Xbox-tiled `_X`/`_T` textures still use `BAREMETAL_TEXTURE_UPLOAD_RING=1` staged blits and rely on `--low-memory` caps)*
-- [#537](../../../issues/537) About 40k plain-store descriptor writes a frame *(`BAREMETAL_DESC_SITES` `#536` with lifted guard + clean-table/page-live fast paths landed in `3d6158a7`, but `--lifted` still prints `"desc sites off"` and scans ~62.4k descriptors/frame until ARM64 store-site instrumentation `#794` lands)*
-- [#745](../../../issues/745) Performance backlog tracks newly measured on M5 Pro *(150s `syhRDw` median: `sync_named 15.8 ms`, `prep_sync_tables 18.4 ms`, `compute_barriers_full_pct 56.9%` / `gpu_union 46.0 ms` / `cbs_coalesced 0`, plus fixing `BAREMETAL_SPAN_PRUNE` `IDLE_SPANS=64` thrash & `BAREMETAL_METAL_ENCODE_WORKER` re-sealing overhead; upstream `A4.1`/`A4.2`/`A5.1`, `C1.2`/`C3.1`/`C4.1`/`C5.1`, `#923`, `#877`, and `#830` address these)*
+- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures *(`BAREMETAL_TEXTURE_OVER_MEMORY` covers linear 2D single-realized-mip textures across all uncompressed color formats including leading-mip-dropped trims; multi-mip linear buffer textures hit Metal's `_mtlValidateStrideTextureParameters` assertion and Xbox `_X`/`_T` tiled textures require detiling/blits via `BAREMETAL_TEXTURE_UPLOAD_RING`)*
+- [#537](../../../issues/537) About 40k plain-store descriptor writes a frame *(`BAREMETAL_DESC_SITES` `#536`, `ENTRIES_PAGE_LIVE`, `POOL_MAP_SIGNATURE`, `NOTE_WRITTEN_MEMO`, `QUICK_BUFFER_CLEANUP`, `DESCRIPTOR_BATCH_SYNC`, `RAW_HEAP_PUBLISH` landed; `MIRROR_CACHE` bounded 2-way `named_cache` & fused span eviction landed)*
+- [#745](../../../issues/745) Performance backlog tracks newly measured on M5 Pro *(landed `A4.1` `BAREMETAL_PACKET_PREP`, `A5.1` `BAREMETAL_FRAME_GENERATION_OVERLAP`, `C1.2` `BAREMETAL_MERGE_SAME_TARGETS`, `C3.1` `BAREMETAL_WAVE32_SAFE`, `C4.1` `BAREMETAL_PRIVATE_TARGETS`, `C5.1` `BAREMETAL_SIDE_QUEUE`, `#896` `BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE`, `#830` `BAREMETAL_PRESENT_PACING`, `#890` `pass_trace`, `#918`/`#919`/`#925`, and 36 baked-in safe Rust defaults)*
 
 Candidate levers, closed into #23 until the frame budget shows their phase in the top five: #493, #494, #498, #502.
 
@@ -117,7 +117,7 @@ Exit (proposal): world scene median 15 fps at native output without an upscaler 
 
 Owner: unowned, wanted.
 
-- [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory *(L1 dispatch cache `rt_l1`, direct switch-table tail calls, arbitrary-depth `group_chained`, 8/16-bit & pre-shifted `scale == 1` jump tables + `cmp + jbe/jb` block bounds, RCpc `ldapr`, and plain `rsp`/frame-pointer `rbp`/`[rip+disp]` RO loads under `RT_TSO` landed through `2f7e9597`; existing lift directories need `tools/macos/lift-all.sh` rebuild; shared mutable `ldapr`/`stlr`, remaining untabled `jmp reg`, parity & M2 stability remain open)*
+- [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory *(L1 + per-site indirect inline cache `RT_IC`, extended stack-frame TSO cuts, `L2` `BAREMETAL_LIFT_HOST_LIB`, `L3` `BAREMETAL_LIFT_ABI_SPILL`, `L5` `BAREMETAL_LIFT_FPCR_AH`, `L7` `BAREMETAL_LIFT_FIXED_BASE`/`PGO`/`ORDER_FILE`, `#894` `BAREMETAL_LIFT_NEON_HELPERS`, `BAREMETAL_LIFT_HOST_CPU`, `D1.1` `BAREMETAL_LIFT_TSO`, lift store `#832`/`#895`, and `BAREMETAL_MEMWATCH` landed; existing lift directories need `tools/macos/lift-all.sh` rebuild; shared mutable `ldapr`/`stlr` stays ordered under `RT_TSO`)*
 - [#543](../../../issues/543) arm64 recompiled path: open risks
 
 No other issue yet; issues open when the harness runs on it.

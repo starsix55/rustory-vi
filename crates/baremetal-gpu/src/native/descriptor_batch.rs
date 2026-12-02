@@ -16,9 +16,9 @@ impl Mode {
             .var()
             .as_deref()
         {
-            Ok("1") => Self::On,
+            Ok("0") | Ok("off") | Ok("") => Self::Off,
             Ok("check") => Self::Check,
-            _ => Self::Off,
+            _ => Self::On,
         }
     }
 }
