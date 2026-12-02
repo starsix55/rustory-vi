@@ -372,6 +372,7 @@ pub fn prepare(
             image_base: BASE,
             is_func: &is_func,
             is_ro: None,
+            desc_sites: None,
         },
         &fins,
     );

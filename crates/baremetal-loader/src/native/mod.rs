@@ -21,7 +21,7 @@ pub use image::{NativeImage, TlsTemplate};
 mod bind;
 #[cfg(target_arch = "x86_64")]
 pub mod bridge;
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_os = "macos")]
 pub mod descriptor_sites;
 #[cfg(target_arch = "x86_64")]
 pub mod dump;
