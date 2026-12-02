@@ -299,6 +299,8 @@ super::switches! {
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 records binds under the title lock again instead of in the list-local path";
+    LIST_BOUNDARY_FREE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: no implicit full barrier between command lists of one submit; the title's barriers still order (#681)";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores list recording under the title lock instead of the list-local path";
     LOAD_BEFORE_WRITE: Bool = "on", Gpu, KillSwitch, Number,
@@ -381,6 +383,8 @@ super::switches! {
         "1 replays recorded fixed shader arguments. check compares with submit-time packing (#536, review by 2026-12-15)";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
+    RENDER_FOLD_CLEARS: Bool = "off", Gpu, Experimental, Number,
+        "Folds a whole-target clear into the next draw pass's load action (B2.1 #745, expires 14 days after merge)";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -571,10 +575,18 @@ super::switches! {
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
-    COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,
-        "Adds a compute wave boundary where known buffer ranges overlap and either dispatch writes", requires CONCURRENT_COMPUTE;
+    COMPUTE_BUFFER_BARRIERS: Bool = "on", Metal, Stable, UnlessZero,
+        "0 disables synthetic compute boundaries for overlapping buffer accesses (#526)", requires CONCURRENT_COMPUTE;
+    COMPUTE_DEP_BARRIERS: Enum = "off", Metal, Experimental, Value,
+        "1 elides independent compute barriers. verify counts candidates (#681, expires 14 days after merge)";
+    COMPUTE_EXACT_HAZARDS: Enum = "off", Metal, Experimental, Value,
+        "1 skips proven redundant synthetic barriers. verify counts skips (#681, expires 14 days after merge)", requires COMPUTE_BUFFER_BARRIERS;
     COMPUTE_GATE_OUTPUT_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Restricts each compute gate's output barrier to its indirect arguments buffer", requires CONCURRENT_COMPUTE;
+    COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "off", Metal, Diagnostic, OnlyOne,
+        "1: no buffer-hazard barrier between back-to-back dispatches of one pipeline; bisection aid (#329 #681)";
+    COMPUTE_NARROW_BARRIERS: Enum = "off", Metal, Experimental, Value,
+        "1 narrows barriers in buffer-only compute passes. verify counts candidates (#681, expires 14 days after merge)";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,
@@ -585,6 +597,8 @@ super::switches! {
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
+    METAL_COALESCE_CBS: Bool = "off", Metal, Experimental, OnlyOne,
+        "Coalesces settled signals and clear-only Metal pieces (#745, expires 2026-12-16)";
     METAL_COMPLETION_THREAD: Bool = "off", Metal, Experimental, OnlyOne,
         "Moves CPU fence recovery and Metal resource retirement to one thread (#745, expires 2026-12-16)";
     METAL_ENCODE_WORKER: Bool = "off", Metal, Experimental, OnlyOne,

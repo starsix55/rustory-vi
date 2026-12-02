@@ -38,11 +38,12 @@ fn srv_and_uav_through_a_descriptor_table() {
                 sampler: None,
             },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         }];
         run(&m, &w);
         let out: Vec<u32> = a.read(half, N);
@@ -123,6 +124,7 @@ impl Grid<'_> {
                 sampler: Some(&smp),
             },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [
                 self.g[0].div_ceil(4) as usize,
                 self.g[1].div_ceil(4) as usize,
@@ -131,7 +133,7 @@ impl Grid<'_> {
             threads_per_group: [4, 4, 1],
             indirect: None,
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         }];
         run(m, &w);
         let f: Vec<f32> = a.read(0, cells * 4);
@@ -684,11 +686,12 @@ fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
                 sampler: None,
             },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [0, 0, 0],
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(record) as *const u8)),
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         }];
         run(&m, &w);
         let out: Vec<u32> = a.read(dst, N);
@@ -713,11 +716,12 @@ fn indirect(m: &Metal, record: [u32; 3]) -> Vec<u32> {
         resources: vec![],
         heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
         heap_access: Default::default(),
+        root_heap_views: None,
         groups: [0, 0, 0],
         threads_per_group: [64, 1, 1],
         indirect: Some((&a.buf, a.at(at) as *const u8)),
         count: None,
-        barrier_before: false,
+        barrier_before: baremetal_backend::backend::BarrierBefore::None,
     }];
     run(m, &w);
     a.read(dst, N)
@@ -766,11 +770,12 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
                         sampler: None,
                     },
                     heap_access: Default::default(),
+                    root_heap_views: None,
                     groups: [0, 0, 0],
                     threads_per_group: [64, 1, 1],
                     indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
                     count: Some((&a.buf, a.at(counter) as *const u8, i)),
-                    barrier_before: false,
+                    barrier_before: baremetal_backend::backend::BarrierBefore::None,
                 })
                 .collect();
             run(&m, &w);
@@ -804,11 +809,12 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
                 sampler: None,
             },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [0, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         }];
         let blits = vec![
             BlitOp::Fill { dst: (&a.buf, a.at(0) as *const u8), len: 0, value: 0xaa },
@@ -925,11 +931,12 @@ fn fill(m: &Metal, dxil: &[u8], tex: &<Metal as ResourceBackend>::Texture, k: &[
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&res), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [w.div_ceil(g[0]), h.div_ceil(g[1]), 1],
             threads_per_group: g,
             indirect: None,
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         }],
     );
 }
@@ -1026,11 +1033,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [0, 0, 0],
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
             count: Some((&a.buf, a.at(counter) as *const u8, i)),
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         })
         .collect();
     run(&m, &w);
@@ -1058,11 +1066,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [0, 0, 0],
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(records) as *const u8)),
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         },
         Dispatch {
             pipeline: &p,
@@ -1070,11 +1079,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [0, 0, 0],
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(gen_rec) as *const u8)),
             count: None,
-            barrier_before: true,
+            barrier_before: baremetal_backend::backend::BarrierBefore::Required,
         },
     ];
     run(&m, &chained);
@@ -1093,11 +1103,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [0, 0, 0],
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(records) as *const u8)),
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         },
         Dispatch {
             pipeline: &p,
@@ -1105,11 +1116,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [N / 256, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         },
         Dispatch {
             pipeline: &p,
@@ -1117,11 +1129,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [0, 0, 0],
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(records + 24) as *const u8)),
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         },
     ];
     run(&m, &mixed);
@@ -1252,11 +1265,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [1, 1, 1],
             threads_per_group: [1, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: false,
+            barrier_before: baremetal_backend::backend::BarrierBefore::None,
         },
         Dispatch {
             pipeline: &p,
@@ -1264,11 +1278,12 @@ fn barrier_free_indirect_compute_dispatches_batch_into_one_gate_and_barriers_spl
             resources: vec![],
             heaps: baremetal_metal::backend::Heaps { resource: Some(&heap), sampler: None },
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [1, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: true,
+            barrier_before: baremetal_backend::backend::BarrierBefore::Required,
         },
     ];
     run(&m, &direct_dep);

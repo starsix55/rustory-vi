@@ -258,6 +258,7 @@ pub(crate) fn try_enqueue_mode(
         PENDING.fetch_sub(1, Ordering::Release);
         return Ok(false);
     }
+    queue.4.invalidate();
     Ok(true)
 }
 
@@ -359,6 +360,7 @@ mod tests {
                     )
                     .unwrap(),
                 None,
+                false,
             );
             let rpd = MTLRenderPipelineDescriptor::new();
             rpd.setVertexFunction(Some(&library.newFunctionWithName(&NSString::from_str("vs")).unwrap()));
@@ -398,20 +400,27 @@ mod tests {
             let gate = metal.create_fence(0).unwrap();
             let done = metal.create_fence(0).unwrap();
 
-            let range = [HeapRange { start: 0, end: 1, writes: true, fragment: false }];
-            let frag_range = [HeapRange { start: 0, end: 1, writes: false, fragment: true }];
+            let range = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
+            let frag_range = [HeapRange { start: 0, end: 1, writes: false, fragment: true, pool_pairs: false }];
             let heaps = || Heaps { resource: Some(&heap), sampler: None };
             let dispatches = [Dispatch {
                 pipeline: &compute,
                 root: RootArgs(64_u32.to_ne_bytes().to_vec()),
                 resources: vec![],
                 heaps: heaps(),
-                heap_access: HeapAccess { all_stages: STAGE_FIRST, all_writes: true, ranges: &range },
+                heap_access: HeapAccess {
+                    all_stages: STAGE_FIRST,
+                    all_writes: true,
+                    ranges: &range,
+                    ranges_complete: false,
+                    buffer_only: false,
+                },
+                root_heap_views: None,
                 groups: [1, 1, 1],
                 threads_per_group: [1, 1, 1],
                 indirect: None,
                 count: None,
-                barrier_before: false,
+                barrier_before: crate::backend::BarrierBefore::None,
             }];
             let passes = [
                 Pass::Compute(&dispatches),
@@ -426,7 +435,13 @@ mod tests {
                         fragment_root: None,
                         object_root: None,
                         heaps: heaps(),
-                        heap_access: HeapAccess { all_stages: 0, all_writes: false, ranges: &frag_range },
+                        heap_access: HeapAccess {
+                            all_stages: 0,
+                            all_writes: false,
+                            ranges: &frag_range,
+                            ranges_complete: false,
+                            buffer_only: false,
+                        },
                         resources: vec![],
                         vertex_buffers: vec![],
                         index_buffer: None,

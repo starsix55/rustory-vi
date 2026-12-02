@@ -9,7 +9,8 @@ containing `PLAIN_READS=0;60s` to that path. The next poll arms it within one
 second of presenting. The schedule loads once. Keep the scene and camera fixed.
 
 Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`,
-`BAREMETAL_TEXTURE_HELPERS`, and `BAREMETAL_DESCRIPTOR_BATCH_SYNC`.
+`BAREMETAL_TEXTURE_HELPERS`, `BAREMETAL_DESCRIPTOR_BATCH_SYNC`, and
+`BAREMETAL_RENDER_FOLD_CLEARS`.
 Started helpers wait idle while off. Descriptor check mode stays active for
 the whole run when selected at launch.
 

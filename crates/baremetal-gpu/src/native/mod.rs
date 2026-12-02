@@ -42,6 +42,7 @@ mod command_verify;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;
+pub(super) mod fold_clears;
 mod entries;
 pub(super) mod exposure;
 #[cfg(target_os = "macos")]

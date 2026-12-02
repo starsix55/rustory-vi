@@ -2199,7 +2199,7 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     let mut p = Prep {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
-        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0), heap_ranges_complete: true,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
@@ -2238,7 +2238,7 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
     let mut p = Prep {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
-        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
+        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0), heap_ranges_complete: true,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();

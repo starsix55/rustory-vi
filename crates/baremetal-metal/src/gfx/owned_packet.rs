@@ -313,6 +313,7 @@ impl Graph {
                 base: buffer.base,
                 pool: false,
                 packet_owned: buffer.packet_owned,
+                _compute_pool_range: None,
                 already_resident,
                 gpu,
                 resident: Default::default(),
@@ -338,6 +339,8 @@ struct Access {
     all_stages: u8,
     all_writes: bool,
     ranges: Vec<HeapRange>,
+    ranges_complete: bool,
+    buffer_only: bool,
 }
 
 impl From<HeapAccess<'_>> for Access {
@@ -346,6 +349,8 @@ impl From<HeapAccess<'_>> for Access {
             all_stages: access.all_stages,
             all_writes: access.all_writes,
             ranges: access.ranges.to_vec(),
+            ranges_complete: access.ranges_complete,
+            buffer_only: access.buffer_only,
         }
     }
 }
@@ -356,6 +361,8 @@ impl Access {
             all_stages: self.all_stages,
             all_writes: self.all_writes,
             ranges: &self.ranges,
+            ranges_complete: self.ranges_complete,
+            buffer_only: self.buffer_only,
         }
     }
 }
@@ -364,6 +371,7 @@ struct Arguments {
     root: RootArgs,
     resources: Vec<usize>,
     access: Access,
+    root_heap_views: Option<Vec<(usize, bool)>>,
     indirect: Option<BufferLocation>,
     count: Option<(BufferLocation, u32)>,
 }
@@ -374,6 +382,7 @@ impl Graph {
         root: &RootArgs,
         resources: &[&Buffer],
         access: HeapAccess<'_>,
+        root_heap_views: &Option<Vec<(usize, bool)>>,
         indirect: Option<(&Buffer, *const u8)>,
         count: Option<(&Buffer, *const u8, u32)>,
     ) -> Capture<Arguments> {
@@ -384,6 +393,7 @@ impl Graph {
                 .map(|buffer| self.buffer(buffer))
                 .collect::<Capture<_>>()?,
             access: access.into(),
+            root_heap_views: root_heap_views.clone(),
             indirect: indirect
                 .map(|(buffer, address)| self.location(buffer, address))
                 .transpose()?,
@@ -421,7 +431,7 @@ struct OwnedDispatch {
     arguments: Arguments,
     groups: [usize; 3],
     threads_per_group: [usize; 3],
-    barrier_before: bool,
+    barrier_before: crate::backend::BarrierBefore,
 }
 
 impl OwnedDispatch {
@@ -433,6 +443,7 @@ impl OwnedDispatch {
             resources: args.resources(objects),
             heaps: Default::default(),
             heap_access: args.access.borrow(),
+            root_heap_views: args.root_heap_views.clone(),
             groups: self.groups,
             threads_per_group: self.threads_per_group,
             indirect: args.indirect(objects),
@@ -539,6 +550,7 @@ impl Graph {
                                 &d.root,
                                 &d.resources,
                                 d.heap_access,
+                                &d.root_heap_views,
                                 d.indirect,
                                 d.count,
                             )?,
@@ -582,6 +594,7 @@ impl Graph {
                                 &d.root,
                                 &d.resources,
                                 d.heap_access,
+                                &None,
                                 d.indirect,
                                 d.count,
                             )?,

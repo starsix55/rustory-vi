@@ -71,6 +71,18 @@ impl<'a> EncoderHeap<'a> {
         }
     }
 
+    pub(super) fn argument_words(self, index: usize) -> [u64; 3] {
+        match self {
+            Self::Ordered(heap) => heap.argument_words(index),
+            Self::Sealed(heap) => {
+                assert!(index < heap.buffer_slots());
+                let entries = heap.buffer().contents().as_ptr().cast::<[u64; 3]>();
+                // SAFETY: the slot is in bounds of the immutable sealed heap buffer.
+                unsafe { entries.add(index).read() }
+            }
+        }
+    }
+
     pub(super) fn named_resources(self) -> (u64, u64) {
         let (slots, allocations) = match self {
             Self::Ordered(heap) => (heap.named_entries(), heap.named_allocations()),
@@ -264,6 +276,7 @@ mod tests {
                 )
                 .unwrap(),
             None,
+            false,
         );
         let rpd = MTLRenderPipelineDescriptor::new();
         rpd.setVertexFunction(Some(
@@ -303,12 +316,14 @@ mod tests {
             end: 1,
             writes: true,
             fragment: false,
+            pool_pairs: false,
         }];
         let fragment_range = [HeapRange {
             start: 0,
             end: 1,
             writes: false,
             fragment: true,
+            pool_pairs: false,
         }];
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
@@ -331,12 +346,15 @@ mod tests {
                 all_stages: STAGE_FIRST,
                 all_writes: true,
                 ranges: &range,
+                ranges_complete: false,
+                buffer_only: false,
             },
+            root_heap_views: None,
             groups,
             threads_per_group: [1, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: false,
+            barrier_before: crate::backend::BarrierBefore::None,
         };
         let dispatches = [
             dispatch([0, 1, 1], Heaps::default()),
@@ -362,6 +380,8 @@ mod tests {
                         all_stages: 0,
                         all_writes: false,
                         ranges: &fragment_range,
+                        ranges_complete: false,
+                        buffer_only: false,
                     },
                     resources: vec![],
                     vertex_buffers: vec![],

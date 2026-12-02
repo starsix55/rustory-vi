@@ -229,11 +229,40 @@ metrics! {
     Resident => ("resident", Ms),
     Build => ("build", Ms),
     Cbs => ("cbs", Count),
+    GraphicsCbs => ("graphics_cbs", Count),
+    CbsCoalesced => ("cbs_coalesced", Count),
     PassesCompute => ("passes_compute", Count),
     PassesRender => ("passes_render", Count),
     PassesBlit => ("passes_blit", Count),
     PassesClear => ("passes_clear", Count),
     Dispatches => ("dispatches", Count),
+    BarrierMarkersRecorded => ("barrier_markers_recorded", Count),
+    BarrierMarkersSubmitted => ("barrier_markers_submitted", Count),
+    ComputeDispatches => ("compute_dispatches", Count),
+    ComputeBarriersTitle => ("compute_barriers_title", Count),
+    ComputeBarriersList => ("compute_barriers_list", Count),
+    ComputeBarriersSynthetic => ("compute_barriers_synthetic", Count),
+    ComputeHazardRaw => ("compute_hazard_barriers_raw", Count),
+    ComputeHazardWaw => ("compute_hazard_barriers_waw", Count),
+    ComputeHazardWar => ("compute_hazard_barriers_war", Count),
+    ComputeHazardExact => ("compute_hazard_barriers_exact", Count),
+    ComputeHazardConservative => ("compute_hazard_barriers_conservative", Count),
+    ComputeHazardWholeBuffer => ("compute_hazard_barriers_whole_buffer", Count),
+    ComputeHazardHeapUnknown => ("compute_hazard_barriers_heap_unknown", Count),
+    ComputeHazardAllWrites => ("compute_hazard_barriers_all_writes", Count),
+    ComputeHazardRawBindless => ("compute_hazard_barriers_raw_bindless", Count),
+    ComputeHazardCoveredSynthetic => ("compute_hazard_barriers_covered_synthetic", Count),
+    ComputeHazardCoveredTitle => ("compute_hazard_barriers_covered_title", Count),
+    ComputeHazardSamePipeline => ("compute_hazard_barriers_same_pipeline", Count),
+    ComputeHazardIdentical => ("compute_hazard_barriers_identical", Count),
+    ComputeHazardPartial => ("compute_hazard_barriers_partial", Count),
+    ComputeHazardBarriersDropped => ("compute_hazard_barriers_dropped", Count),
+    ComputeBarriersSkippable => ("compute_barriers_skippable", Count),
+    ComputeBarriersFull => ("compute_barriers_full", Count),
+    ComputeBarriersBuffers => ("compute_barriers_buffers", Count),
+    ComputeBarriersVerifyDiff => ("compute_barriers_verify_diff", Count),
+    ComputeBarrierPassBoundaries => ("compute_barrier_pass_boundaries", Count),
+    RenderBarrierPassBoundaries => ("render_barrier_pass_boundaries", Count),
     Draws => ("draws", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),
@@ -339,6 +368,11 @@ impl fmt::Display for Snapshot {
                 Unit::Count => write!(f, " {name}={value}")?,
                 Unit::GiB => write!(f, " {name}={:.3}", value as f64 / (1u64 << 30) as f64)?,
             }
+        }
+        let full = self.values[Metric::ComputeBarriersFull as usize];
+        let dispatches = self.values[Metric::Dispatches as usize];
+        if dispatches > 0 {
+            write!(f, " compute_barriers_full_pct={:.2}", 100.0 * full as f64 / dispatches as f64)?;
         }
         write!(f, " gpu_span={:.1}", self.gpu_span as f64 / 1_000_000.0)
     }
@@ -588,6 +622,16 @@ pub fn report(phase: Option<Phase>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_compute_barrier_fraction_uses_the_existing_dispatch_count() {
+        let counters = Counters::new();
+        counters.add(Metric::Dispatches, 8);
+        counters.add(Metric::ComputeDispatches, 4);
+        counters.add(Metric::ComputeBarriersFull, 1);
+        counters.add(Metric::ComputeBarriersBuffers, 2);
+        assert!(counters.snapshot().to_string().contains(" compute_barriers_full_pct=12.50 "));
+    }
 
     #[test]
     fn report_tags_the_completed_phase_and_excludes_intervals_that_overlap_warmup() {

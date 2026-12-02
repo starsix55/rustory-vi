@@ -149,11 +149,12 @@ fn float_shortcuts_preserve_gpu_output_bits() {
                         sampler: None,
                     },
                     heap_access: Default::default(),
+                    root_heap_views: None,
                     groups: [1, 1, 1],
                     threads_per_group: [1, 1, 1],
                     indirect: None,
                     count: None,
-                    barrier_before: false,
+                    barrier_before: baremetal_backend::backend::BarrierBefore::None,
                 }],
             );
             let value = arena.read::<u32>(0, 1)[0];

@@ -34,7 +34,7 @@ pub(super) struct Capture {
     pub(super) views: RefCell<Vec<ViewDesc>>,
     // For each draw, the (slot, pool base, resolved address) bindings received.
     draws: RefCell<Vec<Vec<(usize, usize, usize)>>>,
-    compute_barriers: RefCell<Vec<Vec<bool>>>,
+    compute_barriers: RefCell<Vec<Vec<baremetal_backend::backend::BarrierBefore>>>,
     render_barriers: RefCell<Vec<bool>>,
     host_buffers: RefCell<Vec<Box<[u8]>>>,
     // (heap index, pool base, resolved address, size) for each buffer descriptor write.
@@ -384,13 +384,17 @@ fn barriers_propagate_to_dispatches_and_render_passes_without_splitting_multi_re
     list3.dispatch(2, 1, 1).unwrap();
 
     host.execute(&(), &[&list, &list2, &list3], &[], &[]).unwrap();
+    let expected = {
+        use baremetal_backend::backend::BarrierBefore::{None, Required, Title};
+        vec![
+            vec![None, None, Title, None, None],
+            vec![Required, Required],
+        ]
+    };
     assert_eq!(
         *host.backend.compute_barriers.borrow(),
-        vec![
-            vec![false, false, true, false, false],
-            vec![true, true],
-        ],
-        "only the first record after a barrier or list boundary has barrier_before=true"
+        expected,
+        "only the first record after a barrier or list boundary has barrier_before set"
     );
     assert_eq!(
         *host.backend.render_barriers.borrow(),

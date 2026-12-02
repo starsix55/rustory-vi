@@ -7,6 +7,7 @@
 
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
+use super::fold_clears;
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
 };
@@ -17,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use baremetal_backend::backend::{
-    Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
+    BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
 
@@ -380,6 +381,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     unset_roots: std::cell::Cell<u64>,
     /// Draws and clears dropped because none of their targets has a host texture.
     no_targets: std::cell::Cell<u64>,
+    /// Whole-target clears folded into the next render pass's load action (`fold_clears`).
+    folded_clears: std::cell::Cell<u64>,
     /// Commands dropped because they name title memory outside every mapped pool.
     unmapped: std::cell::Cell<u64>,
     /// With `BAREMETAL_TRACE_TARGETS`: those commands by kind and error text (at most 512 kinds).
@@ -568,6 +571,7 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
             heap_all_stages: self.heap_all_stages,
             heap_all_writes: self.heap_all_writes,
             heap_ranges: self.heap_ranges,
+            heap_ranges_complete: self.heap_ranges_complete,
         }
     }
 }
@@ -602,6 +606,7 @@ struct Prep<B: GraphicsBackend> {
     heap_all_stages: u8,
     heap_all_writes: bool,
     heap_ranges: (usize, usize),
+    heap_ranges_complete: bool,
 }
 
 fn push_stage_heap_ranges<B: GraphicsBackend>(
@@ -621,7 +626,7 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
         }
     }
     let max_idx = baremetal_shader::emit::HEAP_VIEWS as usize - 1;
-    let mut push = |start: usize, end: usize, writes: bool| {
+    let mut push = |start: usize, end: usize, writes: bool, pool_pairs: bool| {
         if start >= end || (stage.unbounded && !writes) {
             return;
         }
@@ -630,6 +635,7 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
             && last.end == start
             && last.writes == writes
             && last.fragment == fragment
+            && last.pool_pairs == pool_pairs
         {
             last.end = end;
         } else {
@@ -638,28 +644,44 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
                 end,
                 writes,
                 fragment,
+                pool_pairs,
             });
         }
     };
+    let mut included_pairs = false;
     for &elem in &stage.bounded {
         match elem {
             StageHeapElem::Table { slot, offset, writes } => {
                 if let Some(Some(Root::Table(h, at))) = root.get(usize::from(slot))
                     && h.kind == HeapKind::Resource
                 {
-                    let idx = (*at + offset as usize).min(max_idx);
-                    push(idx, idx + 1, writes);
+                    let idx = *at + offset as usize;
+                    p.heap_ranges_complete &= idx <= max_idx;
+                    let idx = idx.min(max_idx);
+                    push(idx, idx + 1, writes, false);
+                } else {
+                    p.heap_ranges_complete = false;
                 }
             }
-            StageHeapElem::Pairs { writes } => {
+            StageHeapElem::Pairs { .. } | StageHeapElem::RootPair { .. } => {
+                if std::mem::replace(&mut included_pairs, true) {
+                    continue;
+                }
+                let writes = stage.bounded.iter().any(|e| {
+                    matches!(e, StageHeapElem::Pairs { writes: true } | StageHeapElem::RootPair { writes: true, .. })
+                });
                 if let Some(bh) = bound_heap {
                     let pairs = bh.pairs.get().1;
-                    push(bh.count, bh.count + 2 * pairs, writes);
+                    p.heap_ranges_complete &= pairs > 0;
+                    push(bh.count, bh.count + 2 * pairs, writes, true);
+                } else {
+                    p.heap_ranges_complete = false;
                 }
             }
             StageHeapElem::Fixed { index, writes } => {
                 let idx = (index as usize).min(max_idx);
-                push(idx, idx + 1, writes);
+                p.heap_ranges_complete &= idx == index as usize;
+                push(idx, idx + 1, writes, false);
             }
         }
     }
@@ -674,13 +696,17 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     }
 }
 
-enum Group {
+#[derive(Clone)]
+pub(super) enum Group {
     #[cfg(target_os = "macos")]
     Ambient(usize),
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
     Clear(usize),
+    /// A draw pass that clears whole targets in its load actions instead of in passes of their
+    /// own ([`fold_clears::fold`], `BAREMETAL_RENDER_FOLD_CLEARS`).
+    ClearedRender { clears: Vec<usize>, a: usize, b: usize },
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -857,6 +883,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             submissions: std::cell::Cell::new(0),
             unset_roots: std::cell::Cell::new(0),
             no_targets: std::cell::Cell::new(0),
+            folded_clears: std::cell::Cell::new(0),
             unmapped: std::cell::Cell::new(0),
             unmapped_kinds: RefCell::default(),
             cleared: std::cell::Cell::new(0),
@@ -1167,6 +1194,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Draws and clears dropped so far because none of their targets has a host texture.
     pub fn no_targets(&self) -> u64 {
         self.no_targets.get()
+    }
+
+    /// Whole-target clears folded into the next render pass's load action so far.
+    pub fn folded_clears(&self) -> u64 {
+        self.folded_clears.get()
     }
 
     /// Draws and dispatches dropped so far because they read a root parameter never set.
@@ -5590,6 +5622,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_all_stages: 0,
             heap_all_writes: false,
             heap_ranges: (range_start, range_start),
+            heap_ranges_complete: true,
         };
         self.forget_released();
         match cmd {
@@ -5939,8 +5972,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
-        let mut cmd_barriers: Vec<bool> = Vec::new();
-        let mut pending_barrier = false;
+        let mut cmd_barriers = Vec::new();
+        let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
@@ -5966,12 +5999,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         for (li, l) in lists.iter().enumerate() {
-            if li > 0 {
-                pending_barrier = true;
+            static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
+                pending_barrier = BarrierBefore::Required;
             }
             for (ci, c) in l.cmds.iter().enumerate() {
-            if matches!(c, Cmd::Barrier) {
-                pending_barrier = true;
+            if c.submit_barrier() {
+                pending_barrier = pending_barrier.max(BarrierBefore::Title);
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -6035,7 +6069,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         match q {
                             Ok(q) => {
                                 cut.push(false);
-                                cmd_barriers.push(false);
+                                cmd_barriers.push(BarrierBefore::None);
                                 cmds.push(c);
                                 preps.push(q);
                             }
@@ -6152,6 +6186,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
+        // Fold any whole-target clear directly before a render pass on the same targets.
+        if fold_clears::on() {
+            let (folded, n) = fold_clears::fold(&cmds, &cut, groups);
+            groups = folded;
+            self.folded_clears.set(self.folded_clears.get() + n);
+        }
+
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
         let mut buffers: Vec<&B::Buffer> = Vec::new();
         for p in &preps {
@@ -6175,6 +6216,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .map(|p| (std::mem::take(&mut p.root), p.ps_root.take()))
             .collect();
 
+        #[cfg(target_os = "macos")]
+        let track_hazards = baremetal_metal::gfx::track_compute_hazards();
+        #[cfg(not(target_os = "macos"))]
+        let track_hazards = false;
         let compute: Vec<Vec<Dispatch<'_, B>>> = groups
             .iter()
             .map(|g| match g {
@@ -6189,6 +6234,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         else {
                             unreachable!()
                         };
+                        let root_heap_views = pso
+                            .binding
+                            .as_ref()
+                            .filter(|_| track_hazards)
+                            .and_then(|b| b.heap_access.bound_root_pairs(&prep_roots[k].0));
                         Dispatch {
                             pipeline: &pso.pso,
                             root: std::mem::take(&mut prep_roots[k].0),
@@ -6204,7 +6254,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 all_stages: preps[k].heap_all_stages,
                                 all_writes: preps[k].heap_all_writes,
                                 ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
+                                ranges_complete: preps[k].heap_ranges_complete,
+                                buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
                             },
+                            root_heap_views,
                             groups: *groups,
                             threads_per_group: pso.threads,
                             indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
@@ -6239,7 +6292,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let first = match g {
                 #[cfg(target_os = "macos")]
                 Group::Ambient(a) => *a,
-                Group::Compute(a, _) | Group::Blit(a, _) | Group::Render(a, _) | Group::Clear(a) => *a,
+                Group::Compute(a, _)
+                | Group::Blit(a, _)
+                | Group::Render(a, _)
+                | Group::ClearedRender { a, .. }
+                | Group::Clear(a) => *a,
             };
             if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
                 passes.push(Pass::Blit(copies.iter().flat_map(|(t, to_depth)| t.copy(*to_depth)).collect()));
@@ -6367,11 +6424,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             clear_stencil: *s,
                         }),
                         draws: vec![],
-                        barrier_before: cmd_barriers[*k],
+                        barrier_before: cmd_barriers[*k].is_set(),
                     }),
                     _ => unreachable!(),
                 },
-                Group::Render(a, b) => {
+                Group::Render(a, b) | Group::ClearedRender { a, b, .. } => {
                     let Cmd::Draw {
                         targets: Targets { color, depth },
                         ..
@@ -6379,7 +6436,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     else {
                         unreachable!()
                     };
-                    Pass::Render(RenderPass {
+                    let mut pass = RenderPass {
                         color: color
                             .iter()
                             .map(|t| ColorTarget {
@@ -6423,6 +6480,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         all_stages: preps[k].heap_all_stages,
                                         all_writes: preps[k].heap_all_writes,
                                         ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
+                                        ranges_complete: preps[k].heap_ranges_complete,
+                                        buffer_only: false,
                                     },
                                     resources: preps[k].bufs.iter().map(|b| &**b).collect(),
                                     vertex_buffers: preps[k]
@@ -6437,8 +6496,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 }
                             })
                             .collect(),
-                        barrier_before: cmd_barriers[*a],
-                    })
+                        barrier_before: cmd_barriers[*a].is_set(),
+                    };
+                    if let Group::ClearedRender { clears, .. } = g {
+                        fold_clears::patch(&mut pass, clears, &cmds, &cmd_barriers);
+                    }
+                    Pass::Render(pass)
                 }
             });
         }
@@ -6947,6 +7010,7 @@ mod tests {
             heap_all_stages: 0,
             heap_all_writes: false,
             heap_ranges: (0, 0),
+            heap_ranges_complete: true,
         };
         ROOT_VIEWS.with(|n| n.set(0));
         h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
@@ -7016,6 +7080,7 @@ mod tests {
                 heap_all_stages: 0,
                 heap_all_writes: false,
                 heap_ranges: (0, 0),
+                heap_ranges_complete: true,
             };
             ROOT_VIEWS.with(|n| n.set(0));
             h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], None, &mut p, super::super::recorded_root::Replay::Legacy).unwrap();

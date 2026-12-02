@@ -277,11 +277,12 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
             sampler: Some(&s.smp),
         },
         heap_access: Default::default(),
+        root_heap_views: None,
         groups: [W / 4, W / 4, 1],
         threads_per_group: [4, 4, 1],
         indirect: None,
         count: None,
-        barrier_before: false,
+        barrier_before: baremetal_backend::backend::BarrierBefore::None,
     }];
     s.submit(&[
         s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0]),

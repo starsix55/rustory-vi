@@ -15,7 +15,12 @@ use crate::resources::*;
 pub(crate) mod ambient;
 mod buffer_batch;
 mod clear_fold;
+pub(crate) mod command_buffer_cuts;
 mod completion;
+mod compute_barriers;
+pub use compute_barriers::track_compute_hazards;
+pub(crate) mod compute_dependencies;
+mod compute_hazards;
 pub(crate) mod encode_worker;
 mod owned_packet;
 mod pass_heaps;
@@ -69,68 +74,6 @@ fn render_stages(bits: u8) -> MTLRenderStages {
     s
 }
 
-#[derive(Clone, Copy)]
-struct ComputeBufferAccess {
-    start: u64,
-    end: u64,
-    writes: bool,
-}
-
-impl ComputeBufferAccess {
-    fn conflicts(self, other: Self) -> bool {
-        (self.writes || other.writes) && self.start < other.end && other.start < self.end
-    }
-}
-
-/// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
-/// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(heap: Option<EncoderHeap<'_>>, access: HeapAccess<'_>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = heap else { return };
-    let entries = heap.buffer().contents().as_ptr().cast::<[u64; 3]>();
-    for range in access.ranges {
-        for index in range.start..range.end.min(heap.count()) {
-            // SAFETY: the entry lies in the heap. TITLE or the generation lease excludes writes.
-            let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
-            let size = u64::from(metadata as u32);
-            if start != 0 && size != 0 {
-                out.push(ComputeBufferAccess { start, end: start.saturating_add(size), writes: range.writes });
-            }
-        }
-    }
-}
-
-/// A conflict starts a new compute wave. An explicit title barrier already
-/// orders all earlier accesses, so only the new dispatch belongs to that wave.
-fn order_compute_buffers(
-    wave: &mut Vec<ComputeBufferAccess>,
-    next: &[ComputeBufferAccess],
-    barrier_before: bool,
-) -> bool {
-    let barrier = barrier_before
-        || next.iter().any(|access| wave.iter().any(|prior| access.conflicts(*prior)));
-    if barrier {
-        wave.clear();
-    }
-    wave.extend_from_slice(next);
-    barrier
-}
-
-#[test]
-fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
-    let clear = ComputeBufferAccess { start: 0x1000, end: 0x1400, writes: true };
-    let atomic_alias = ComputeBufferAccess { start: 0x1100, end: 0x1400, writes: true };
-    let adjacent = ComputeBufferAccess { start: 0x1400, end: 0x1800, writes: true };
-    let read = ComputeBufferAccess { writes: false, ..clear };
-    let mut wave = Vec::new();
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-    assert!(!order_compute_buffers(&mut wave, &[adjacent], false));
-    assert!(order_compute_buffers(&mut wave, &[atomic_alias], false));
-    assert!(order_compute_buffers(&mut wave, &[read], false));
-    assert!(!order_compute_buffers(&mut wave, &[read], false));
-    assert!(order_compute_buffers(&mut wave, &[], true));
-    assert!(!order_compute_buffers(&mut wave, &[clear], false));
-}
-
 type MtlFence = Retained<ProtocolObject<dyn MTLFence>>;
 
 /// Fences ordering the encoders of one command buffer when the queue's buffers are made resident
@@ -153,15 +96,18 @@ impl<'a> Order<'a> {
         }
     }
 
-    fn barrier(&self) {
+    fn barrier(&self) -> bool {
         if self.single.is_some() {
-            return;
+            return false;
         }
         let mut curr = self.curr_wave.borrow_mut();
         if !curr.is_empty() {
             let mut prev = self.prev_wave.borrow_mut();
             prev.clear();
             std::mem::swap(&mut *prev, &mut *curr);
+            true
+        } else {
+            false
         }
     }
 
@@ -2725,13 +2671,17 @@ impl Metal {
             self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
         }
+        if command_buffer_cuts::signal_after_completed(self, queue, work)? {
+            return Ok(());
+        }
+        let signal_tail = queue.4.begin();
         // The piece event of a split submission (see below) is made before anything else: its
         // failure is then a submission that never committed with no queue or fence state touched
         // (the title queues a signal again; the host pays the fills). Made after the queue's order
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
-        let per = self.passes_per_buffer;
-        let pieces = if per > 0 && work.passes.len() > per {
+        let mut cuts = command_buffer_cuts::Cuts::new(work.passes, self.passes_per_buffer);
+        let pieces = if cuts.splits() {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
             #[cfg(not(test))]
@@ -2842,7 +2792,7 @@ impl Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
-        let fold_clears = self.fold_render_clears && per == 0 && !fence_on_barrier
+        let fold_clears = self.fold_render_clears && !cuts.splits() && !fence_on_barrier
             && order.is_none_or(|o| o.single.is_some());
         let mut skip_folded_draw = false;
         for (n, pass) in work.passes.iter().enumerate() {
@@ -2850,20 +2800,7 @@ impl Metal {
                 continue;
             }
             let sealed = if SEALED { generations[n] } else { &[] };
-            // D3D12 keeps draws to the same render target in order without a barrier, so
-            // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
-            let isolated = isolates_encoder_wave(pass);
-            let barrier_before = isolated || match pass {
-                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before),
-                Pass::Render(rp) => rp.barrier_before || wave_has_render,
-                _ => false,
-            };
-            if let Some(o) = order
-                && barrier_before
-            {
-                o.barrier();
-                wave_has_render = false;
-            }
+            let isolated = compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -2929,10 +2866,8 @@ impl Metal {
                 }
             }
             if let Some(event) = &pieces
-                && (n + 1) % per == 0
-                && n + 1 < work.passes.len()
+                && let Some(piece) = cuts.after(n)
             {
-                let piece = ((n + 1) / per) as u64;
                 // This piece's refused fills first, then its piece event (#80, GPU order); fills
                 // Metal will not re-encode hold it for the piece's completion (#478).
                 let held = !refused_fills.is_empty()
@@ -3176,6 +3111,9 @@ impl Metal {
                     }
                 }
             }
+            if !held && done.status() == MTLCommandBufferStatus::Completed {
+                command_buffer_cuts::Tail::complete(&signal_tail);
+            }
             completion::finish(&owed, serial, queue_id, error.is_some());
         });
         // SAFETY: the block is retained by Metal until it has run.
@@ -3183,6 +3121,7 @@ impl Metal {
         if let Some(lease) = lease {
             lease.keep(&cb);
         }
+        frame_time::count(Metric::GraphicsCbs, 1);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
@@ -3481,6 +3420,7 @@ impl Metal {
         };
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        frame_time::count(Metric::GraphicsCbs, 1);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
@@ -5395,7 +5335,7 @@ impl Metal {
             std::env::var("BAREMETAL_CONCURRENT_COMPUTE").as_deref() != Ok("0")
         });
         let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
-            std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() != Ok("0")
+            baremetal_core::switch_on!(baremetal_core::switches::COMPUTE_BUFFER_BARRIERS)
         });
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
@@ -5405,27 +5345,29 @@ impl Metal {
         let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
-        let mut active = Vec::with_capacity(dispatches.len());
-        let mut carry_barrier = false;
-        let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
-        let mut dispatch_buffers = Vec::new();
-        for (index, d) in dispatches.iter().enumerate() {
-            carry_barrier |= d.barrier_before;
-            if runs(d) {
-                let mut barrier = carry_barrier;
-                if buffer_barriers {
-                    dispatch_buffers.clear();
-                    let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index);
-                    compute_buffer_accesses(heaps.0[0], d.heap_access, &mut dispatch_buffers);
-                    barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
-                }
-                carry_barrier = false;
-                active.push((d, barrier && !active.is_empty(), index));
-            }
-        }
+        let mut active = compute_hazards::plan::<SEALED>(
+            self,
+            dispatches,
+            sealed,
+            buffer_barriers,
+            batch_gates || concurrent,
+        );
         if active.is_empty() {
             return Ok(());
         }
+        use compute_barriers::{ComputeBarriers, Mode};
+        static NARROW_BARRIERS: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        let mode = *NARROW_BARRIERS.get_or_init(|| {
+            match baremetal_core::switches::COMPUTE_NARROW_BARRIERS.var().as_deref() {
+                Ok("1") => Mode::Narrow,
+                Ok("verify") => Mode::Verify,
+                _ => Mode::Off,
+            }
+        });
+        if batch_gates || concurrent {
+            compute_dependencies::plan::<SEALED>(self, sealed, &mut active);
+        }
+        let barriers = ComputeBarriers::new(mode, &active, batch_gates || concurrent);
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let ids = crate::pass_timing::tally(active.iter().map(|(d, _, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
@@ -5463,16 +5405,15 @@ impl Metal {
         let mut bound_pso: Option<usize> = None;
         let mut sent = SentCompute { heaps: [None; 2], statics: None, root: RootReplay::new() };
         let mut last_heaps = None;
-        for (idx, &(d, barrier_before, command_index)) in active.iter().enumerate() {
+        for (idx, &(d, before, command_index)) in active.iter().enumerate() {
+            let barrier_before = before.is_set();
+            barriers.encode(&e, barrier_before);
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
                 if idx >= wave_end {
                     let mut end = idx + 1;
-                    while end < active.len() && !active[end].1 {
+                    while end < active.len() && !active[end].1.is_set() {
                         end += 1;
-                    }
-                    if idx > 0 {
-                        e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
                     }
                     if let Some(out) = &gate_out {
                         batch_records.clear();
@@ -5498,9 +5439,6 @@ impl Metal {
                     _ => None,
                 }
             } else {
-                if concurrent && barrier_before {
-                    e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
-                }
                 match (d.indirect, &gate_out) {
                     (Some(record), Some(out)) => {
                         let at = gates * GATE_STRIDE;
@@ -5552,7 +5490,7 @@ impl Metal {
                 },
                 None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
             }
-            frame_time::count(Metric::Dispatches, 1);
+            barriers.record_dispatch(barrier_before);
         }
         if let Some(o) = order {
             o.update_compute(&e);
@@ -6853,9 +6791,9 @@ mod render_target_tests {
         assert!(clear_fold::loads(&clear, &draw).is_some());
         let heap = metal.create_heap(HeapKind::Resource, 1).unwrap();
         metal.write_texture(&heap, 0, &color, 0.0);
-        let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true }];
+        let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true, pool_pairs: false }];
         draw.draws[0].heaps.resource = Some(&heap);
-        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges };
+        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges, ranges_complete: false, buffer_only: false };
         assert!(clear_fold::loads(&clear, &draw).is_none(), "a shader can read the cleared attachment");
         draw.draws[0].heaps.resource = None;
         draw.draws[0].heap_access = HeapAccess::default();

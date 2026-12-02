@@ -81,6 +81,7 @@ pub struct Metal {
     /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
     /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
     pub(crate) kept_until_done: crate::gfx::KeptQueue,
+    pub(crate) compute_pool_ranges: crate::gfx::compute_dependencies::PoolRanges,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -371,6 +372,7 @@ pub struct Queue(
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::sync::Arc<QueueOrder>,
+    pub(crate) crate::gfx::command_buffer_cuts::Tail,
 );
 #[derive(Clone)]
 pub struct Fence(
@@ -540,6 +542,8 @@ pub struct Pipeline(
     pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The shader's static samplers, which its argument buffer points at.
     pub(crate) Option<crate::gfx::StaticSamplers>,
+    /// Bounds-checked raw/structured buffers so zero-sized or out-of-bounds slots stay safe without barriers.
+    pub(crate) bool,
 );
 
 #[derive(Default)]
@@ -571,6 +575,7 @@ pub struct Buffer {
     /// Long-lived title pools can join the queue residency set. Host tables
     /// stay encoder-named so each command buffer retains their allocation.
     pub(crate) pool: bool,
+    pub(crate) _compute_pool_range: Option<crate::gfx::compute_dependencies::PoolRange>,
     /// The Metal retain keeps the underlying allocation or deallocator lease alive across
     /// threads without an external `work_done` host lease.
     pub(crate) packet_owned: bool,
@@ -754,6 +759,7 @@ impl Metal {
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
+            compute_pool_ranges: Default::default(),
             samplers: Default::default(),
             samplers_epoch: Default::default(),
             is_worker: false,
@@ -801,6 +807,7 @@ impl Metal {
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
+            compute_pool_ranges: Default::default(),
             samplers: Default::default(),
             samplers_epoch: Default::default(),
             is_worker: true,
@@ -1183,6 +1190,7 @@ impl ComputeBackend for Metal {
             std::sync::Arc::new(QueueFlag::new(ordered)),
             order,
             std::sync::Arc::new(QueueOrder::new(0)),
+            Default::default(),
         ))
     }
 
@@ -1234,10 +1242,12 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        let compute_pool_range = self.compute_pool_ranges.track(&buf, ptr, len);
         Ok(Buffer {
             buf,
             base: ptr,
             pool: true,
+            _compute_pool_range: compute_pool_range,
             packet_owned: false,
             already_resident: false,
             gpu: Default::default(),
@@ -1278,6 +1288,7 @@ impl ComputeBackend for Metal {
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
+            _compute_pool_range: None,
             packet_owned: true,
             already_resident: false,
             gpu: Default::default(),
@@ -1316,6 +1327,7 @@ impl ComputeBackend for Metal {
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
+                _compute_pool_range: None,
                 packet_owned: true,
                 already_resident: false,
                 gpu: Default::default(),
@@ -1345,6 +1357,7 @@ impl ComputeBackend for Metal {
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
+            _compute_pool_range: None,
             packet_owned: false,
             already_resident: false,
             gpu: Default::default(),
@@ -1365,6 +1378,7 @@ impl ComputeBackend for Metal {
             base,
             pool: false,
             packet_owned: true,
+            _compute_pool_range: None,
             already_resident: false,
             gpu: Default::default(),
             resident: Default::default(),
@@ -1439,7 +1453,7 @@ impl ComputeBackend for Metal {
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?))
+        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?, false))
     }
 
     fn create_compute_pipeline_with(
@@ -1447,7 +1461,7 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?))
+        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?, layout.bounds_checked))
     }
 
     /// Converted and compiled on a `pipeline-compile` thread, so pipelines put off past `wait`
@@ -1462,7 +1476,7 @@ impl ComputeBackend for Metal {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))
         })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?))).transpose()
+        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {
@@ -1674,11 +1688,12 @@ mod tests {
             resources: vec![&mem.buf],
             heaps: Default::default(),
             heap_access: Default::default(),
+            root_heap_views: None,
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
-            barrier_before: true,
+            barrier_before: crate::backend::BarrierBefore::Required,
         }
     }
 
