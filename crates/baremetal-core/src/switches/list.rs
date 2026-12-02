@@ -455,6 +455,8 @@ super::switches! {
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
     TEXTURE_UPLOAD_RING: String = "off", Gpu, Experimental, Value,
         "1 stages fresh uploads and fenced dirty rows. check compares bytes (#745, expires 14 days after merge)";
+    TEXTURE_VOLUME_MIPS: Enum = "off", Gpu, Experimental, Value,
+        "1 defers unmapped leading mips of linear sampled volumes. check logs candidates (#745 M1.3, until 2026-12-16)";
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1: tracks texture writes and uploads dirty row bands; check: compares event and probe overlap (#128, exp 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
