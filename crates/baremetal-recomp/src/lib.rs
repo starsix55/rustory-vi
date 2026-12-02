@@ -354,15 +354,21 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         })
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let is_ro = |va: u64| is_readonly_va(img, va);
     let mut unit = lift::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
+            is_ro: Some(&is_ro),
         },
         &fins,
     );
     unit.c.push_str(&image_id_of(img)?.c_definition());
     Ok(unit)
+}
+
+fn is_readonly_va(img: &Image, va: u64) -> bool {
+    u32::try_from(va.wrapping_sub(img.info.image_base)).is_ok_and(|rva| img.is_readonly(rva))
 }
 
 /// The id a lifted unit of `img` records (`rt_image_id`).
@@ -427,9 +433,11 @@ pub fn lift_image_split(
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let is_ro = |va: u64| is_readonly_va(img, va);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        is_ro: Some(&is_ro),
     };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
@@ -541,9 +549,11 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
+    let is_ro = |va: u64| is_readonly_va(img, va);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        is_ro: Some(&is_ro),
     };
     let threads = worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
@@ -762,7 +772,8 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
     for &t in extra.iter().filter(|&&t| !is_func(base + t as u64)) {
         r.hard.push((t, "runtime seed with no function or entry".into()));
     }
-    let ctx = lift::Ctx { image_base: base, is_func: &is_func };
+    let is_ro = |va: u64| is_readonly_va(img, va);
+    let ctx = lift::Ctx { image_base: base, is_func: &is_func, is_ro: Some(&is_ro) };
     let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
     extents.sort_unstable();
     for w in extents.windows(2) {

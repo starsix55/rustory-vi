@@ -7,6 +7,7 @@ use baremetal_pe::layout::{self, dir};
 use baremetal_pe::{ImageInfo, SectionInfo};
 
 pub const SCN_EXEC: u32 = 0x2000_0000;
+pub const SCN_DISCARDABLE: u32 = 0x0200_0000;
 pub const SCN_WRITE: u32 = 0x8000_0000;
 
 /// Which build of a PE image this is, from its headers: the COFF timestamp, `SizeOfImage`, and an FNV-1a hash of
@@ -100,6 +101,11 @@ impl<'a> Image<'a> {
     pub fn is_exec(&self, rva: u32) -> bool {
         self.section_of(rva)
             .is_some_and(|s| s.characteristics & SCN_EXEC != 0)
+    }
+
+    pub fn is_readonly(&self, rva: u32) -> bool {
+        self.section_of(rva)
+            .is_some_and(|s| s.characteristics & (SCN_WRITE | SCN_DISCARDABLE) == 0)
     }
 
     /// File-backed bytes at `rva`, up to `len` (clamped to the section's raw data).

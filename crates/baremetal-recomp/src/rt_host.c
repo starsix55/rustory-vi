@@ -87,12 +87,23 @@ void rt_init(u8 *img, u64 size) {
 }
 #endif
 
-static inline const RtEntry *lookup(const RtImg *m, u32 rva) {
+static inline u32 lookup_idx(const RtImg *m, u32 rva) {
   u32 mask = (1u << (32 - m->shift)) - 1;
   for (u32 h = hash_of(m, rva); m->hash[h]; h = (h + 1) & mask)
-    if (m->tab[m->hash[h] - 1].rva == rva) return &m->tab[m->hash[h] - 1];
+    if (m->tab[m->hash[h] - 1].rva == rva) return m->hash[h];
   return 0;
 }
+
+static inline const RtEntry *lookup(const RtImg *m, u32 rva) {
+  u32 k = lookup_idx(m, rva);
+  return k ? &m->tab[k - 1] : 0;
+}
+
+/* Direct-mapped lock-free L1 dispatch cache for images[0] (`((idx + 1) << 32) | rva`).
+ * Single-word relaxed atomics are tear-free on ARM64; images[0] is immutable once published. */
+#define RT_L1_N 4096u
+static u64 rt_l1[RT_L1_N];
+static inline u32 l1_hash(u32 rva) { return ((rva >> 4) ^ (rva >> 13)) & (RT_L1_N - 1); }
 
 /* The image holding the host instruction `pc`, by the dylib it is in: its base address, or 0. */
 u64 rt_image_of_pc(u64 pc) {
@@ -218,16 +229,36 @@ u64 rt_unresolved_caller(void) {
   return 0;
 }
 
-void rt_dispatch(Cpu *c, u64 target) {
-  for (unsigned i = 0, n = images_n(); i < n; i++) {
-    const RtImg *m = &images[i];
-    u64 rva = target - (u64)m->base;
-    if (__builtin_expect(rva < m->size, 1)) {
-      const RtEntry *e = lookup(m, (u32)rva);
-      if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+__attribute__((noinline))
+static void rt_dispatch_miss(Cpu *c, u64 target) {
+  unsigned n = images_n();
+  if (__builtin_expect(n > 0, 1)) {
+    const RtImg *m0 = &images[0];
+    u64 rva0 = target - (u64)m0->base;
+    if (__builtin_expect(rva0 < m0->size, 1)) {
+      u32 k = lookup_idx(m0, (u32)rva0);
+      if (__builtin_expect(k != 0, 1)) {
+        if (__builtin_expect(rva0 <= 0xffffffffull, 1)) {
+          u32 r32 = (u32)rva0;
+          __atomic_store_n(&rt_l1[l1_hash(r32)], ((u64)k << 32) | r32, __ATOMIC_RELAXED);
+        }
+        m0->tab[k - 1].fn(c);
+        return;
+      }
       rt_from = (u64)__builtin_return_address(0);
       rt_unresolved(c, target);
       return;
+    }
+    for (unsigned i = 1; i < n; i++) {
+      const RtImg *m = &images[i];
+      u64 rva = target - (u64)m->base;
+      if (rva < m->size) {
+        const RtEntry *e = lookup(m, (u32)rva);
+        if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+        rt_from = (u64)__builtin_return_address(0);
+        rt_unresolved(c, target);
+        return;
+      }
     }
   }
   if (target - (u64)imp_area < sizeof imp_area) {
@@ -236,6 +267,23 @@ void rt_dispatch(Cpu *c, u64 target) {
   }
   rt_from = (u64)__builtin_return_address(0);
   rt_unresolved(c, target);
+}
+
+void rt_dispatch(Cpu *c, u64 target) {
+  if (__builtin_expect(images_n() > 0, 1)) {
+    const RtImg *m0 = &images[0];
+    u64 rva = target - (u64)m0->base;
+    if (__builtin_expect(rva < m0->size && rva <= 0xffffffffull, 1)) {
+      u32 r32 = (u32)rva;
+      u64 pack = __atomic_load_n(&rt_l1[l1_hash(r32)], __ATOMIC_RELAXED);
+      u32 k = (u32)(pack >> 32);
+      if (__builtin_expect(k != 0 && (u32)pack == r32, 1)) {
+        m0->tab[k - 1].fn(c);
+        return;
+      }
+    }
+  }
+  rt_dispatch_miss(c, target);
 }
 
 /* ---- guest threads and callbacks ---- */

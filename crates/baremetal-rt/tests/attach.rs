@@ -242,3 +242,50 @@ fn imports_bound_from_several_threads_at_once_each_get_their_own_thunk() {
         assert_eq!(got, name, "the thunk at {thunk:#x}");
     }
 }
+
+#[test]
+fn l1_dispatch_cache_hits_and_misses_keep_all_images_and_callers() {
+    runtime();
+    // SAFETY: `rt_dispatch` and `rt_image_add` signatures match `rt.h`.
+    let (image_add, dispatch) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u8, u64, *const RtUnit)>(
+                rt_sym("rt_image_add"),
+            ),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Cpu, u64)>(rt_sym(
+                "rt_dispatch",
+            )),
+        )
+    };
+    baremetal_rt::set_fallback(missed).unwrap();
+    let base_a = 0x6000_0000_0000u64 as *mut u8;
+    let base_b = 0x6001_0000_0000u64 as *mut u8;
+    for base in [base_a, base_b] {
+        let tab: &'static [RtEntry] = Box::leak(Box::new([RtEntry {
+            rva: 0x20,
+            func: hit,
+            pad: 0,
+        }]));
+        let unit = Box::leak(Box::new(RtUnit {
+            img: Box::leak(Box::new(std::ptr::null_mut())),
+            tab: tab.as_ptr(),
+            n: Box::leak(Box::new(1u32)),
+        }));
+        // SAFETY: synthetic base range stays isolated; `unit` and `tab` live for the process.
+        unsafe { image_add(base, 0x1000, unit as *const RtUnit) };
+    }
+    for _ in 0..4 {
+        for base in [base_a, base_b] {
+            // SAFETY: zeroed Cpu is valid for test callbacks.
+            let mut c: Cpu = unsafe { std::mem::zeroed() };
+            // SAFETY: target matches registered `hit` entry.
+            unsafe { dispatch(&mut c, base as u64 + 0x20) };
+            assert_eq!(c.r[0], 1);
+        }
+        // SAFETY: zeroed Cpu is valid for fallback callback.
+        let mut miss_c: Cpu = unsafe { std::mem::zeroed() };
+        // SAFETY: unresolved target falls back cleanly.
+        unsafe { dispatch(&mut miss_c, base_a as u64 + 0x40) };
+        assert_eq!(miss_c.r[0], 2);
+    }
+}

@@ -42,6 +42,8 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// Optional predicate: is this VA in a non-writable, non-discardable section?
+    pub is_ro: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -774,13 +776,42 @@ impl L<'_> {
         Ok(true)
     }
 
+    /// Whether `i` only reads immutable section data via `[rip + disp]`.
+    fn is_readonly_rip(&self, i: &Instruction) -> bool {
+        let Some(is_ro) = self.ctx.is_ro else { return false };
+        let read_only_op = i.op0_kind() != OpKind::Memory
+            || matches!(
+                i.mnemonic(),
+                Mnemonic::Cmp
+                    | Mnemonic::Test
+                    | Mnemonic::Push
+                    | Mnemonic::Call
+                    | Mnemonic::Jmp
+                    | Mnemonic::Comiss
+                    | Mnemonic::Comisd
+                    | Mnemonic::Ucomiss
+                    | Mnemonic::Ucomisd
+                    | Mnemonic::Vcomiss
+                    | Mnemonic::Vcomisd
+                    | Mnemonic::Vucomiss
+                    | Mnemonic::Vucomisd
+            );
+        !i.has_lock_prefix()
+            && i.mnemonic() != Mnemonic::Xchg
+            && read_only_op
+            && i.is_ip_rel_memory_operand()
+            && is_ro(i.ip_rel_memory_address())
+    }
+
     /// Lifts one instruction. Memory accesses that are not provably thread-local (not based on rsp, not
-    /// `gs:`) are emitted as `sld*`/`sst*`, which the C header turns into acquire/release accesses under
-    /// `-DRT_TSO`; the rest stay plain `ld*`/`st*`.
+    /// `gs:`) or read-only `[rip + disp]` in an immutable section are emitted as `sld*`/`sst*`, which the C header
+    /// turns into acquire/release accesses under `-DRT_TSO`; the rest stay plain `ld*`/`st*`.
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
+        let local = ((i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP)
+            || self.is_readonly_rip(i))
+            && !self.spin.contains(&i.ip());
         if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
             let tail = shared_accesses(&self.o[start..]);
             self.o.truncate(start);
@@ -1046,6 +1077,9 @@ impl L<'_> {
                     for t in ts.iter().collect::<BTreeSet<_>>() {
                         if self.ips.contains(t) {
                             let _ = write!(sw, "case {t:#x}ull: goto L_{t:x}; ");
+                        } else if (self.ctx.is_func)(*t) {
+                            // Known function start outside the body: direct tail call without rt_dispatch.
+                            let _ = write!(sw, "case {t:#x}ull: {{ {}; {}(c); return; }} ", self.sp(), name(*t, self.ctx.image_base));
                         } else {
                             // A case that is another function: a tail call.
                             let _ = write!(sw, "case {t:#x}ull: {{ {}; rt_dispatch(c, {r}); return; }} ", self.sp());
@@ -1414,7 +1448,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1448,12 +1482,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with };
+        let ctx = Ctx { image_base: BASE, is_func: &with, is_ro: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without };
+        let ctx = Ctx { image_base: BASE, is_func: &without, is_ro: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1477,7 +1511,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1501,7 +1535,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1569,5 +1603,73 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn readonly_rip_loads_stay_plain_while_writable_rip_accesses_stay_shared() {
+        use iced_x86::{Decoder, DecoderOptions};
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        // mov eax, [rip+0x20000]; mov ecx, [rip+0x30000]; mov [rip+0x20000], edx; ret
+        let bytes: &[u8] = &[
+            0x8b, 0x05, 0x00, 0x00, 0x02, 0x00,
+            0x8b, 0x0d, 0x00, 0x00, 0x03, 0x00,
+            0x89, 0x15, 0x00, 0x00, 0x02, 0x00,
+            0xc3,
+        ];
+        let ins: Vec<Instruction> = Decoder::with_ip(64, bytes, at, DecoderOptions::NONE).iter().collect();
+        let ro_target = ins[0].ip_rel_memory_address();
+        let ro_write_target = ins[2].ip_rel_memory_address();
+        let is_func = |va: u64| va == at;
+        let is_ro = |va: u64| va == ro_target || va == ro_write_target;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro: Some(&is_ro) };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        let lines: Vec<&str> = c.lines().collect();
+        // Expect plain load for ro_target read, sld32 for rw_target read, sst32 for write even if address is marked ro.
+        assert_eq!(lines.iter().filter(|l| l.contains("ld32(") && !l.contains("sld32(")).count(), 1, "{c}");
+        assert_eq!(lines.iter().filter(|l| l.contains("sld32(")).count(), 1, "{c}");
+        assert_eq!(lines.iter().filter(|l| l.contains("sst32(")).count(), 1, "{c}");
+    }
+
+    #[test]
+    fn switch_table_known_function_case_calls_directly() {
+        use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions, code_asm::*};
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let ext = BASE + 0x9000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut inner = a.create_label();
+        a.jmp(rax).unwrap();
+        a.set_label(&mut inner).unwrap();
+        a.ret().unwrap();
+        let r = a.assemble_options(at, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+        let inner = r.label_ip(&inner).unwrap();
+        let bytes = r.inner.code_buffer;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let jmp = ins[0].ip();
+        let is_func = move |va: u64| va == at || va == ext;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, is_ro: None };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::from([(jmp, vec![inner, ext])]),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(c.contains(&format!("case {ext:#x}ull:")), "{c}");
+        assert!(c.contains(&format!("f_{:x}(c); return;", ext - BASE)), "{c}");
+        assert!(!c.contains("rt_dispatch"), "{c}");
     }
 }
