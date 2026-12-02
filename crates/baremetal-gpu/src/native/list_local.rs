@@ -154,9 +154,14 @@ impl<T, Metadata> Drop for TitleOwned<T, Metadata> {
     }
 }
 
+struct BindingMeta {
+    layout: Option<RootLayout>,
+    bake_source: bool,
+}
+
 type HeapHandle<B> = Arc<TitleOwned<NativeHeap<B>, u64>>;
 type ComputeHandle<B> = Arc<TitleOwned<ComputePso<B>, Option<RootLayout>>>;
-type BindingHandle = Arc<TitleOwned<Binding, Option<RootLayout>>>;
+type BindingHandle = Arc<TitleOwned<Binding, BindingMeta>>;
 
 struct PublishedHeap {
     start: u64,
@@ -314,7 +319,15 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>, ambient: Option<super::ambient:
                 mesh_split: pso.mesh_passes() > 1,
                 pso: TitleOwned::new(t, pso.clone(), retire_render, ()),
                 binding: binding.as_ref().map(|b| {
-                    TitleOwned::new(t, b.clone(), retire_binding, RootLayout::publish(b))
+                    TitleOwned::new(
+                        t,
+                        b.clone(),
+                        retire_binding,
+                        BindingMeta {
+                            layout: RootLayout::publish(b),
+                            bake_source: super::textures::bake::is_heap_draw(b),
+                        },
+                    )
                 }),
                 rect_strip,
                 ambient,
@@ -679,6 +692,7 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     current_targets: u32,
     /// Pending commands in recording order.
     cmds: Vec<FastRecording<B>>,
+    bake_draws: Vec<usize>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list takes the synchronous path.
     pub(super) taken: bool,
@@ -694,6 +708,7 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             target_sets: Vec::new(),
             current_targets: u32::MAX,
             cmds: Vec::new(),
+            bake_draws: Vec::new(),
             taken: false,
         }
     }
@@ -734,7 +749,7 @@ impl FastState<Metal> {
                 (pso.metadata.as_ref(), scalars.as_slice(), tables.as_slice(), *threads, None)
             }
             FastCmd::Draw { binding, scalars, tables, state, .. } => (
-                binding.as_ref().and_then(|b| b.metadata.as_ref()),
+                binding.as_ref().and_then(|b| b.metadata.layout.as_ref()),
                 scalars.as_slice(),
                 tables.as_slice(),
                 [u32::MAX; 3],
@@ -760,6 +775,11 @@ impl FastState<Metal> {
                 mask,
             )
         });
+        if super::textures::bake::record_sources()
+            && matches!(&cmd, FastCmd::Draw { binding: Some(b), heaps: (Some(_), _), .. } if b.metadata.bake_source)
+        {
+            self.bake_draws.push(self.cmds.len());
+        }
         self.cmds.push(FastRecording { segment, position, cmd, args });
     }
 
@@ -1016,12 +1036,13 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
+    let recorded = super::textures::bake::record_sources();
     lists.each(|l| {
         for (seg_list, _) in &l.done {
             scan.visit_native_list(t, seg_list);
         }
         scan.visit_native_list(t, &l.list);
-        for record in &l.fast.cmds {
+        let mut visit_fast = |record: &FastRecording<Metal>| {
             let (b, scalars, tables, h_slot, indirect, dispatch) = match &record.cmd {
                 FastCmd::Draw {
                     binding: Some(b_arc),
@@ -1032,13 +1053,13 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                     ..
                 } => (&**b_arc.get(t), scalars, tables, h_slot, indirect, false),
                 FastCmd::Dispatch { pso, scalars, tables, heaps: (Some(h_slot), _), indirect, .. } => {
-                    let Some(b) = &pso.get(t).binding else { continue };
+                    let Some(b) = &pso.get(t).binding else { return };
                     (b, scalars, tables, h_slot, indirect, true)
                 }
-                _ => continue,
+                _ => return,
             };
-            if !super::textures::bake::is_heap_draw(b) {
-                continue;
+            if !recorded && !super::textures::bake::is_heap_draw(b) {
+                return;
             }
             let heap = l.fast.heaps[*h_slot as usize].get(t);
             root_scratch.clear();
@@ -1060,6 +1081,16 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             } else {
                 scan.visit_draw(t, b, heap, roots, *indirect);
             }
+        };
+        if recorded {
+            let dispatches = super::textures::switch::on(super::textures::switch::BAKE_DISPATCH_SOURCES);
+            if dispatches {
+                l.fast.cmds.iter().for_each(visit_fast);
+            } else {
+                l.fast.bake_draws.iter().for_each(|&i| visit_fast(&l.fast.cmds[i]));
+            }
+        } else {
+            l.fast.cmds.iter().for_each(visit_fast);
         }
     });
     t.scan_held(&mut scan);
@@ -1150,6 +1181,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     if l.fast.cmds.is_empty() {
         return;
     }
+    l.fast.bake_draws.clear();
     let pending = std::mem::take(&mut l.fast.cmds);
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();

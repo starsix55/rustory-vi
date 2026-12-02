@@ -95,6 +95,9 @@ pub struct Metal {
     pub(crate) texbuf_window: bool,
     /// Cached `minimumTextureBufferAlignmentForPixelFormat` per raw `MTLPixelFormat`.
     pub(crate) texbuf_aligns: std::cell::RefCell<Vec<(usize, usize)>>,
+    pub(crate) texture_use_generation: std::cell::Cell<u64>,
+    pub(crate) texture_readers: crate::texture_upload::TextureReaders,
+    pub(crate) texture_upload_ring: std::cell::RefCell<Option<crate::texture_upload::Ring>>,
 }
 
 /// The most passes of a submission in one command buffer unless `BAREMETAL_PASSES_PER_BUFFER` says
@@ -616,6 +619,9 @@ impl Metal {
             default_depth,
             texbuf_window: baremetal_core::env_on("BAREMETAL_TEXBUF_WINDOW"),
             texbuf_aligns: Default::default(),
+            texture_use_generation: Default::default(),
+            texture_readers: Default::default(),
+            texture_upload_ring: Default::default(),
         })
     }
 

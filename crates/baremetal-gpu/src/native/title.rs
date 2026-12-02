@@ -378,6 +378,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    pub(super) sweep_frame: super::textures::sweep::SweepFrame,
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
     pub(super) ensure_memo: super::FxMap<(u64, usize), super::textures::bake::EnsureMemo>,
     /// Held segments by address: a weak handle (so the address cannot be reused while listed),
@@ -563,6 +564,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: super::FxSet::default(),
             barrier_mapped: super::FxSet::default(),
             sync_serial: 0,
+            sweep_frame: Default::default(),
             ensure_memo: super::FxMap::default(),
             held_scanned: super::FxMap::default(),
             hot_keys: Vec::new(),
@@ -942,7 +944,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
-        if self.held.is_empty() {
+        if !self.host.backend.texture_uploads_ready() || self.held.is_empty() {
             return;
         }
         if !self.unmade.signals.is_empty()
@@ -1204,6 +1206,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+        self.sweep_frame.presented();
         self.pump();
         if self.surface.is_none() {
             return Ok(false);

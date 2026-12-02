@@ -3710,14 +3710,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resources_named_from(&heaps, tables)
     }
 
-    pub(crate) fn resources_named_from(
-        &self,
-        heaps: &[Rc<NativeHeap<B>>],
-        mut tables: Vec<(usize, usize, usize)>,
-    ) -> super::FxSet<usize> {
-        use crate::descriptor::View;
+    fn merge_table_spans(tables: &mut Vec<(usize, usize, usize)>) {
         if tables.is_empty() {
-            return super::FxSet::default();
+            return;
         }
         tables.sort_unstable();
         let mut out = 0usize;
@@ -3734,6 +3729,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         tables.truncate(out);
+    }
+
+    pub(crate) fn resources_named_from(
+        &self,
+        heaps: &[Rc<NativeHeap<B>>],
+        mut tables: Vec<(usize, usize, usize)>,
+    ) -> super::FxSet<usize> {
+        use crate::descriptor::View;
+        Self::merge_table_spans(&mut tables);
+        if tables.is_empty() {
+            return super::FxSet::default();
+        }
         let mut named = super::FxSet::default();
         let mut records = Vec::new();
         let mut views = None;
@@ -6301,7 +6308,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let t_encode = t0.map(|_| std::time::Instant::now());
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         #[cfg(target_os = "macos")]
-        let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        let texture_writes = if !super::textures::bake::record_sources()
+            || lists.iter().any(|list| list.writes_texture_memory)
+        {
+            super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds)
+        } else {
+            Vec::new()
+        };
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {

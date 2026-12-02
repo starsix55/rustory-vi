@@ -33,3 +33,5 @@ mod pass_timing;
 pub mod present;
 #[cfg(target_os = "macos")]
 mod run_guard;
+#[cfg(target_os = "macos")]
+pub mod texture_upload;

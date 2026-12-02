@@ -44,6 +44,9 @@ pub(crate) mod helpers;
 mod memory_trace;
 pub(super) mod shared_views;
 mod staging;
+pub(super) mod sweep;
+#[cfg(target_os = "macos")]
+mod upload_ring;
 
 #[cfg(target_os = "macos")]
 pub(super) mod write_watch;
@@ -3624,8 +3627,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _budget = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBudget);
         self.keep_to_budget();
         let t = sync_phase(timed, 1, t);
-        self.give_up_covered();
-        self.trim_heap_reads();
+        let per_frame = sweep::sweeps_per_frame();
+        if self.sweep_frame.take(per_frame) {
+            #[cfg(target_os = "macos")]
+            let _sweep = baremetal_metal::frame_time::Timer::counted(
+                baremetal_metal::frame_time::Metric::TextureSweep,
+                baremetal_metal::frame_time::Metric::TextureSweeps,
+            );
+            self.give_up_covered();
+            self.trim_heap_reads(per_frame);
+        }
         sync_phase(timed, 2, t);
         #[cfg(target_os = "macos")]
         drop(_budget);
@@ -3840,6 +3851,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+        self.sync_apply_with(prepared, |backend, t, levels| upload_levels(backend, &t.texture, levels));
+    }
+
+    fn sync_apply_with(&mut self, prepared: Prepared, mut upload: impl FnMut(&B, &Tracked<B>, &[Level])) {
         let Title {
             host,
             textures,
@@ -3952,7 +3967,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            #[cfg(target_os = "macos")]
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::TextureUploadBytes,
+                levels.iter().map(|level| level.texels.len() as u64).sum(),
+            );
+            upload(&host.backend, t, &levels);
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
@@ -4774,12 +4794,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     where
         B: 'a,
     {
-        self.keep_named_with(|this| {
-            let held: Vec<Rc<NativeList<B>>> = this.held.segments().cloned().collect();
-            let mut all: Vec<&NativeList<B>> = lists.collect();
-            all.extend(held.iter().map(|l| &**l));
-            this.host.resources_named(all.into_iter())
-        })
+        if !self.names_wanted() {
+            return super::FxSet::default();
+        }
+        let mut heaps = Vec::new();
+        let mut tables = Vec::new();
+        for l in lists {
+            self.host.collect_list_tables(l, &mut heaps, &mut tables);
+        }
+        self.keep_named_tables(&heaps, tables)
     }
 
     pub(super) fn keep_named_tables(
@@ -5082,8 +5105,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Forgets heap reads older than [`HEAP_READ_KEEP`] submissions (now and then).
-    pub(crate) fn trim_heap_reads(&mut self) {
-        if self.sync_serial.is_multiple_of(HEAP_READ_KEEP) {
+    pub(crate) fn trim_heap_reads(&mut self, frame_sweep: bool) {
+        if self.sweep_frame.trim_due(self.sync_serial, frame_sweep) {
             let serial = self.sync_serial;
             self.heap_read.retain(|_, s| s.saturating_add(HEAP_READ_KEEP) >= serial);
         }
