@@ -843,6 +843,7 @@ unsafe fn event_loop(
     // SAFETY: AppKit owns the indicator as a subview of the game's window.
     let mut startup_loading = NonNull::new(unsafe { bm_startup_loading_attach(window) });
     let mut bar: Option<(Bar, std::time::Instant)> = None;
+    let mut idle_cursor = crate::idle_cursor::IdleCursor::new(now);
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -881,7 +882,8 @@ unsafe fn event_loop(
                     bm_stats_update(view.as_ptr(), sample.fps.unwrap_or(-1.0));
                 }
                 let key: Bool = msg_send![window, isKeyWindow];
-                if !key.as_bool() {
+                let active: Bool = msg_send![app, isActive];
+                if !(key.as_bool() && active.as_bool()) {
                     // A key-up or release sent to another window never reaches us.
                     baremetal_hle::modules::gameinput::release_live_keys();
                     baremetal_hle::modules::gameinput::release_live_pad();
@@ -890,6 +892,9 @@ unsafe fn event_loop(
                     if FULLSCREEN_PENDING.swap(false, Ordering::Relaxed) {
                         enter_full_screen(window);
                     }
+                }
+                if let Some(cursor) = idle_cursor.as_mut() {
+                    cursor.update(window, now, key.as_bool() && active.as_bool());
                 }
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];

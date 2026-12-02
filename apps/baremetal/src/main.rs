@@ -8,6 +8,8 @@
 #[path = "../build_git.rs"]
 mod build_git;
 mod census;
+#[cfg(target_os = "macos")]
+mod idle_cursor;
 mod inspect;
 #[cfg(target_os = "macos")]
 mod native_arch;
