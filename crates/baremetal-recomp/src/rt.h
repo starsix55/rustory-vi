@@ -38,10 +38,24 @@ extern u8 *IMG;      /* host address of RVA 0 */
 
 /* ---- Host runtime (rt_host.c) ---- */
 typedef void (*RtFn)(Cpu *);
+/* `pad`: a landing pad of some function (a jump to it resumes in that function's frame), not a function start. */
+typedef struct { u32 rva; RtFn fn; u32 pad; } RtEntry;
 /* rt_dispatch resolves a guest address to lifted code (hash over the generated rt_table), to an import
  * thunk (an IAT slot value from rt_import_bind), or to rt_unresolved, which logs the address and hands it
  * to the pluggable fallback (interpreter, JIT helper) or aborts. */
 void rt_dispatch(Cpu *c, u64 target);
+void rt_dispatch_ic(Cpu *c, u64 target, const u8 *img, const RtEntry **ic);
+/* Per-site 1-entry inline cache for indirect calls and untabled tail jumps into this unit's image.
+ * `RtEntry` is immutable, so relaxed single-pointer loads never observe a torn `(rva, fn)` pair. */
+#define RT_IC(c, t) do { \
+  static const RtEntry *rt_ic_e; \
+  const RtEntry *rt_ic_cur = __atomic_load_n(&rt_ic_e, __ATOMIC_RELAXED); \
+  if (__builtin_expect(rt_ic_cur && (u64)(IMG + rt_ic_cur->rva) == (t), 1)) { \
+    rt_ic_cur->fn(c); \
+  } else { \
+    rt_dispatch_ic((c), (t), IMG, &rt_ic_e); \
+  } \
+} while (0)
 void rt_unresolved(Cpu *c, u64 target);
 void rt_trap(const char *why);
 typedef void (*RtFallback)(Cpu *c, u64 target);
@@ -366,8 +380,6 @@ static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <=
        x8=c->x[8],x9=c->x[9],x10=c->x[10],x11=c->x[11],x12=c->x[12],x13=c->x[13],x14=c->x[14],x15=c->x[15]; \
   Fl F = {0}; (void)F
 
-/* `pad`: a landing pad of some function (a jump to it resumes in that function's frame), not a function start. */
-typedef struct { u32 rva; RtFn fn; u32 pad; } RtEntry;
 extern const RtEntry rt_table[];
 extern const unsigned rt_table_n;
 /* A lifted image built as a dylib of its own (rt_unit.c, beside the generated tables) hands the runtime this: the

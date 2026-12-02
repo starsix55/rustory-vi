@@ -213,32 +213,35 @@ struct L<'a> {
     ips: std::collections::HashSet<u64>,
     /// Stack reads that are shared accesses all the same ([`spin_reads`]).
     spin: std::collections::HashSet<u64>,
-    /// Instructions where `RBP` is provably a stack frame pointer alias of `RSP`.
-    frame_rbp: std::collections::HashSet<u64>,
+    /// GPRs provably derived from this thread's stack pointer (`RSP` plus frame/prologue aliases) at each IP.
+    stack_regs: std::collections::HashMap<u64, u16>,
     /// The cases of the function's tables of addresses, which its `JT` switch takes.
     jt: BTreeSet<u64>,
 }
 
-/// Instruction VAs where `RBP` is provably an alias of the thread's stack frame pointer (`mov rbp, rsp` or
-/// `lea rbp, [rsp + disp]` on every path from entry, with no intervening write to `RBP` such as `pop rbp`
-/// or scratch reuse). Functions with SEH `landing_pads` return empty conservatively.
-fn frame_rbp_ips(f: &FuncIn<'_>, has_pads: bool) -> std::collections::HashSet<u64> {
+/// Computes, for each instruction IP, the bitmask of 64-bit GPRs (bit `0..15`) that provably point into
+/// the current thread's stack (`RSP` bit 4 is always set). Preserves `RBP` across `call` per Windows x64 ABI
+/// (including `lea rbp, [rbp - disp]` / `add|sub rbp, imm`), and tracks intra-call stack aliases such as MSVC
+/// `mov r11, rsp` prologue frame pointers. Conservatively falls back to `RSP`-only with SEH landing pads.
+fn stack_base_masks(f: &FuncIn<'_>, has_pads: bool) -> std::collections::HashMap<u64, u16> {
     use iced_x86::{Code, FlowControl as FC, InstructionInfoFactory, OpAccess};
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, VecDeque};
 
-    let mut out = HashSet::new();
+    const RSP_BIT: u16 = 1 << 4;
+    const RBP_BIT: u16 = 1 << 5;
+    let mut out = HashMap::new();
     if has_pads || f.ins.is_empty() {
         return out;
     }
     let at: HashMap<u64, usize> = f.ins.iter().enumerate().map(|(k, i)| (i.ip(), k)).collect();
-    let mut state: Vec<Option<bool>> = vec![None; f.ins.len()];
+    let mut state: Vec<Option<u16>> = vec![None; f.ins.len()];
     let mut q: VecDeque<usize> = VecDeque::new();
     let mut facts = InstructionInfoFactory::new();
 
-    let push = |state: &mut [Option<bool>], q: &mut VecDeque<usize>, idx: usize, val: bool| {
+    let push = |state: &mut [Option<u16>], q: &mut VecDeque<usize>, idx: usize, val: u16| {
         let next = match state[idx] {
             None => Some(val),
-            Some(prev) => Some(prev && val),
+            Some(prev) => Some(prev & val),
         };
         if next != state[idx] {
             state[idx] = next;
@@ -246,63 +249,93 @@ fn frame_rbp_ips(f: &FuncIn<'_>, has_pads: bool) -> std::collections::HashSet<u6
         }
     };
 
-    push(&mut state, &mut q, 0, false);
+    push(&mut state, &mut q, 0, RSP_BIT);
     for &e in &f.entries {
         if let Some(&idx) = at.get(&e) {
-            push(&mut state, &mut q, idx, false);
+            push(&mut state, &mut q, idx, RSP_BIT);
         }
     }
 
     while let Some(k) = q.pop_front() {
         let Some(cur) = state[k] else { continue };
         let i = &f.ins[k];
-        let is_rbp_from_rsp = (matches!(i.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
-            && i.op0_register() == Register::RBP
+        let mut next = cur | RSP_BIT;
+        let fc = i.flow_control();
+
+        let reg_assign = if matches!(i.code(), Code::Mov_r64_rm64 | Code::Mov_rm64_r64)
+            && i.op0_kind() == OpKind::Register
             && i.op1_kind() == OpKind::Register
-            && i.op1_register() == Register::RSP)
-            || (i.code() == Code::Lea_r64_m
-                && i.op0_register() == Register::RBP
-                && !i.is_ip_rel_memory_operand()
-                && i.memory_base() == Register::RSP
-                && i.memory_index() == Register::None);
-        let writes_rbp = facts.info(i).used_registers().iter().any(|u| {
-            matches!(
-                u.access(),
-                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
-            ) && u.register().full_register() == Register::RBP
-        });
-        let next_state = if is_rbp_from_rsp {
-            true
-        } else if writes_rbp {
-            false
+        {
+            match (gpr(i.op0_register()), gpr(i.op1_register())) {
+                (Ok((d, _, _)), Ok((s, _, _))) => Some((d, (cur & (1 << s)) != 0)),
+                _ => None,
+            }
+        } else if i.code() == Code::Lea_r64_m
+            && !i.is_ip_rel_memory_operand()
+            && i.memory_index() == Register::None
+        {
+            if let (Ok((d, _, _)), Ok((b, _, _))) = (gpr(i.op0_register()), gpr(i.memory_base())) {
+                Some((d, (cur & (1 << b)) != 0))
+            } else if let Ok((d, _, _)) = gpr(i.op0_register()) {
+                Some((d, false))
+            } else {
+                None
+            }
+        } else if matches!(i.mnemonic(), Mnemonic::Add | Mnemonic::Sub | Mnemonic::And)
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().size() == 8
+            && !matches!(i.op1_kind(), OpKind::Register | OpKind::Memory)
+        {
+            gpr(i.op0_register()).ok().map(|(d, _, _)| (d, (cur & (1 << d)) != 0))
         } else {
-            cur
+            None
         };
 
-        let fc = i.flow_control();
+        for u in facts.info(i).used_registers() {
+            if matches!(
+                u.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            ) && let Ok((idx, _, _)) = gpr(u.register().full_register())
+                && reg_assign.is_none_or(|(d, _)| d != idx)
+            {
+                next &= !(1 << idx);
+            }
+        }
+        if let Some((d, is_stack)) = reg_assign {
+            if is_stack {
+                next |= 1 << d;
+            } else {
+                next &= !(1 << d);
+            }
+        }
+        if matches!(fc, FC::Call | FC::IndirectCall) {
+            next = (next & RBP_BIT) | RSP_BIT;
+        }
+        next |= RSP_BIT;
+
         if !matches!(fc, FC::UnconditionalBranch | FC::IndirectBranch | FC::Return | FC::Interrupt)
             && k + 1 < f.ins.len()
         {
-            push(&mut state, &mut q, k + 1, next_state);
+            push(&mut state, &mut q, k + 1, next);
         }
         if matches!(fc, FC::ConditionalBranch | FC::UnconditionalBranch) && i.op0_kind() == OpKind::NearBranch64 {
             if let Some(&t) = at.get(&i.near_branch_target()) {
-                push(&mut state, &mut q, t, next_state);
+                push(&mut state, &mut q, t, next);
             }
         } else if fc == FC::IndirectBranch
             && let Some(ts) = f.tables.get(&i.ip())
         {
             for &t_ip in ts {
                 if let Some(&t) = at.get(&t_ip) {
-                    push(&mut state, &mut q, t, next_state);
+                    push(&mut state, &mut q, t, next);
                 }
             }
         }
     }
 
     for (k, i) in f.ins.iter().enumerate() {
-        if state[k] == Some(true) {
-            out.insert(i.ip());
+        if let Some(m) = state[k] {
+            out.insert(i.ip(), m | RSP_BIT);
         }
     }
     out
@@ -340,7 +373,7 @@ fn spin_reads(ins: &[Instruction]) -> std::collections::HashSet<u64> {
         if polls {
             out.extend(
                 body.iter()
-                    .filter(|i| matches!(i.memory_base(), Register::RSP | Register::RBP) && i.memory_index() == Register::None)
+                    .filter(|i| !matches!(i.memory_base(), Register::None | Register::RIP) && i.memory_index() == Register::None)
                     .filter(|i| (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory))
                     .map(|i| i.ip()),
             );
@@ -609,7 +642,7 @@ impl L<'_> {
             }
             _ => {
                 let t = self.rd(i, 0, 64)?;
-                self.emit(&format!("{{ u64 t = {t}; {push} {sp}; rt_dispatch(c, t); {rl}; }}"));
+                self.emit(&format!("{{ u64 t = {t}; {push} {sp}; RT_IC(c, t); {rl}; }}"));
             }
         }
         Ok(())
@@ -957,10 +990,13 @@ impl L<'_> {
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let stack_rbp = i.memory_base() == Register::RBP && self.frame_rbp.contains(&i.ip());
+        let stack_reg = !i.is_ip_rel_memory_operand()
+            && gpr(i.memory_base()).is_ok_and(|(idx, _, _)| {
+                (self.stack_regs.get(&i.ip()).copied().unwrap_or(1 << 4) & (1 << idx)) != 0
+            });
         let local = (i.segment_prefix() == Register::GS
             || i.memory_base() == Register::RSP
-            || stack_rbp
+            || stack_reg
             || self.is_readonly_rip(i))
             && !self.spin.contains(&i.ip());
         if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
@@ -1221,7 +1257,7 @@ impl L<'_> {
                         ts.iter().copied().filter(|t| self.ips.contains(t) || !self.inside(*t)).collect()
                     });
                     let Some(ts) = usable.filter(|ts| !ts.is_empty()) else {
-                        self.emit(&format!("{{ u64 t = {r}; {}; rt_dispatch(c, t); return; }}", self.sp()));
+                        self.emit(&format!("{{ u64 t = {r}; {}; RT_IC(c, t); return; }}", self.sp()));
                         return Ok(());
                     };
                     let mut sw = format!("switch ({r} - (u64)IMG + IMAGE_BASE) {{ ");
@@ -1249,7 +1285,7 @@ impl L<'_> {
                         .unwrap_or_default();
                     if cases.is_empty() {
                         self.emit(&format!(
-                            "{{ u64 t = {t}; {}; rt_dispatch(c, t); return; }}",
+                            "{{ u64 t = {t}; {}; RT_IC(c, t); return; }}",
                             self.sp()
                         ));
                     } else {
@@ -1474,7 +1510,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         y,
         ips: f.ins.iter().map(|i| i.ip()).collect(),
         spin: spin_reads(f.ins),
-        frame_rbp: frame_rbp_ips(f, !pads.is_empty()),
+        stack_regs: stack_base_masks(f, !pads.is_empty()),
         jt: BTreeSet::new(),
     };
     let mut errs = vec![];
@@ -1554,7 +1590,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         for t in &l.jt {
             let _ = write!(sw, "case {t:#x}ull: goto L_{t:x}; ");
         }
-        let _ = writeln!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n}}", l.sp());
+        let _ = writeln!(sw, "default: {{ {}; RT_IC(c, jt); return; }} }}\n}}", l.sp());
         l.o.push_str(&sw);
     }
     if !entries.is_empty() {
@@ -2050,5 +2086,34 @@ mod tests {
         let c3 = lift_function(&ctx, &f3).unwrap();
         let lines3: Vec<&str> = c3.lines().collect();
         assert_eq!(lines3.iter().filter(|l| l.contains("sld32(")).count(), 1, "{c3}");
+
+        // `lea rbp, [rbp - 0x40]` keeps `rbp` local across `call`, whereas `mov r11, rsp` is local before `call` and shared after:
+        let mut a4 = CodeAssembler::new(64).unwrap();
+        a4.mov(rbp, rsp).unwrap();
+        a4.lea(rbp, ptr(rbp - 0x40)).unwrap();
+        a4.mov(r11, rsp).unwrap();
+        a4.mov(dword_ptr(r11 - 8), eax).unwrap(); // plain st32
+        a4.mov(dword_ptr(rbp + 8), ecx).unwrap(); // plain st32
+        a4.call(at + 0x100).unwrap();
+        a4.mov(dword_ptr(rbp + 8), edx).unwrap(); // still plain st32 across Win64 call
+        a4.mov(dword_ptr(r11 - 8), eax).unwrap(); // after call -> shared sst32
+        a4.jmp(rax).unwrap(); // untabled jmp reg -> RT_IC
+        let bytes4 = a4.assemble(at).unwrap();
+        let ins4: Vec<Instruction> = Decoder::with_ip(64, &bytes4, at, DecoderOptions::NONE).iter().collect();
+        let f4 = FuncIn {
+            begin_va: at,
+            end_va: at + bytes4.len() as u64,
+            ins: &ins4,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c4 = lift_function(&ctx, &f4).unwrap();
+        let lines4: Vec<&str> = c4.lines().collect();
+        // Two plain st32 (before call: [rbp+8] & [r11-8]), one plain st32 after call ([rbp+8]), one sst32 ([r11-8] after call); call pushes with st64.
+        assert_eq!(lines4.iter().filter(|l| l.contains("st32(") && !l.contains("sst32(")).count(), 3, "{c4}");
+        assert_eq!(lines4.iter().filter(|l| l.contains("sst32(")).count(), 1, "{c4}");
+        assert!(c4.contains("RT_IC(c, t);"), "{c4}");
     }
 }

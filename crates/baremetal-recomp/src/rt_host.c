@@ -272,7 +272,7 @@ u64 rt_unresolved_caller(void) {
 }
 
 __attribute__((noinline))
-static void rt_dispatch_miss(Cpu *c, u64 target) {
+static void rt_dispatch_miss(Cpu *c, u64 target, const u8 *ic_img, const RtEntry **ic) {
   unsigned n = images_n();
   if (__builtin_expect(n > 0, 1)) {
     const RtImg *m0 = &images[0];
@@ -280,11 +280,13 @@ static void rt_dispatch_miss(Cpu *c, u64 target) {
     if (__builtin_expect(rva0 < m0->size, 1)) {
       u32 k = lookup_idx(m0, (u32)rva0);
       if (__builtin_expect(k != 0, 1)) {
+        const RtEntry *e = &m0->tab[k - 1];
+        if (ic && m0->base == ic_img) __atomic_store_n(ic, e, __ATOMIC_RELAXED);
         if (__builtin_expect(rva0 <= 0xffffffffull, 1)) {
           u32 r32 = (u32)rva0;
           __atomic_store_n(&rt_l1[l1_hash(r32)], ((u64)k << 32) | r32, __ATOMIC_RELAXED);
         }
-        m0->tab[k - 1].fn(c);
+        e->fn(c);
         return;
       }
       rt_from = (u64)__builtin_return_address(0);
@@ -296,7 +298,11 @@ static void rt_dispatch_miss(Cpu *c, u64 target) {
       u64 rva = target - (u64)m->base;
       if (rva < m->size) {
         const RtEntry *e = lookup(m, (u32)rva);
-        if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+        if (__builtin_expect(e != 0, 1)) {
+          if (ic && m->base == ic_img) __atomic_store_n(ic, e, __ATOMIC_RELAXED);
+          e->fn(c);
+          return;
+        }
         rt_from = (u64)__builtin_return_address(0);
         rt_unresolved(c, target);
         return;
@@ -311,7 +317,7 @@ static void rt_dispatch_miss(Cpu *c, u64 target) {
   rt_unresolved(c, target);
 }
 
-void rt_dispatch(Cpu *c, u64 target) {
+static inline __attribute__((always_inline)) void rt_dispatch_fast(Cpu *c, u64 target, const u8 *ic_img, const RtEntry **ic) {
   if (__builtin_expect(images_n() > 0, 1)) {
     const RtImg *m0 = &images[0];
     u64 rva = target - (u64)m0->base;
@@ -320,13 +326,19 @@ void rt_dispatch(Cpu *c, u64 target) {
       u64 pack = __atomic_load_n(&rt_l1[l1_hash(r32)], __ATOMIC_RELAXED);
       u32 k = (u32)(pack >> 32);
       if (__builtin_expect(k != 0 && (u32)pack == r32, 1)) {
-        m0->tab[k - 1].fn(c);
+        const RtEntry *e = &m0->tab[k - 1];
+        if (ic && m0->base == ic_img) __atomic_store_n(ic, e, __ATOMIC_RELAXED);
+        e->fn(c);
         return;
       }
     }
   }
-  rt_dispatch_miss(c, target);
+  rt_dispatch_miss(c, target, ic_img, ic);
 }
+
+void rt_dispatch(Cpu *c, u64 target) { rt_dispatch_fast(c, target, 0, 0); }
+
+void rt_dispatch_ic(Cpu *c, u64 target, const u8 *img, const RtEntry **ic) { rt_dispatch_fast(c, target, img, ic); }
 
 /* ---- guest threads and callbacks ---- */
 
