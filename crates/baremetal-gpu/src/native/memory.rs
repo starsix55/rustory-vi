@@ -73,6 +73,11 @@ struct Map {
     mapped_at: u64,
 }
 
+fn hash_mapping(hash: &mut impl std::hash::Hasher, at: usize, len: usize, pool: usize, offset: usize) {
+    use std::hash::Hash;
+    (at, len, pool, offset).hash(hash);
+}
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
@@ -376,7 +381,7 @@ impl PoolTable {
     /// it does: a hash of the mappings it crosses (title address, length, pool, offset), which
     /// must follow one another in title addresses. `None` where part of it is not mapped.
     pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
+        use std::hash::Hasher;
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
         let mut g = self.lock();
@@ -393,11 +398,11 @@ impl PoolTable {
                 return None;
             }
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (at, m.len, m.pool, m.offset).hash(&mut h);
+            hash_mapping(&mut h, at, m.len, m.pool, m.offset);
             let mut title_end = at + m.len;
             while end > title_end {
                 let next = g.maps.get(&title_end).filter(|n| n.len > 0)?;
-                (title_end, next.len, next.pool, next.offset).hash(&mut h);
+                hash_mapping(&mut h, title_end, next.len, next.pool, next.offset);
                 title_end += next.len;
             }
             Some(h.finish())
@@ -407,6 +412,14 @@ impl PoolTable {
             g.signatures.1.insert((addr, len), signature);
         }
         signature
+    }
+
+    /// The same hash as `signature` for a range wholly within this captured mapping.
+    pub(super) fn single_mapping_signature(m: &super::addr::Mapping) -> u64 {
+        use std::hash::Hasher;
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        hash_mapping(&mut hash, m.at as usize, m.len as usize, m.pool, m.offset as usize);
+        hash.finish()
     }
 
     /// A number that changes whenever a pool or a mapping does: what a table built from
@@ -713,7 +726,19 @@ impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
         let mut g = self.lock();
         g.generation += 1;
-        g.pools.insert(pool.id, pool.clone());
+        if g.pools.insert(pool.id, pool.clone()).is_some_and(|old| {
+            old.base != pool.base || old.len != pool.len
+        }) {
+            let changed: Vec<_> = g
+                .maps
+                .iter()
+                .filter(|(_, m)| m.pool == pool.id)
+                .map(|(&at, m)| (at, at + m.len))
+                .collect();
+            for (start, end) in changed {
+                g.note_change(start, end);
+            }
+        }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -742,7 +767,13 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
-        g.note_change(at, at + len);
+        // Inserting a zero-length map can replace the surviving suffix at this key.
+        let changed_len = if len == 0 {
+            g.maps.get(&at).map_or(0, |old| old.len)
+        } else {
+            len
+        };
+        g.note_change(at, at + changed_len);
         let mapped_at = g.generation;
         g.maps.insert(
             at,
@@ -1314,6 +1345,21 @@ mod plain_read_tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn pool_recreation_and_zero_length_map_record_changed_ranges() {
+        let t = PoolTable::default();
+        let a = PoolInfo { id: 1, base: 0x1000_0000, len: 0x20000, memory_entry: None };
+        let b = PoolInfo { id: 1, base: 0x2000_0000, len: 0x20000, memory_entry: None };
+        t.pool_created(&a);
+        t.mapped(0x7000_0000, 0x10000, &a, 0);
+        let gen1 = t.generation();
+        t.pool_created(&b);
+        assert_eq!(t.changed_since(gen1), Some(vec![(0x7000_0000, 0x7001_0000)]));
+        let gen2 = t.generation();
+        t.mapped(0x7000_0000, 0, &b, 0);
+        assert_eq!(t.changed_since(gen2), Some(vec![(0x7000_0000, 0x7001_0000)]));
     }
 }
 

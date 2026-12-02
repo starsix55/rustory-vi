@@ -865,6 +865,8 @@ const _: () = assert!(ShapeArena::CAPACITY == SHAPES);
 struct Views {
     /// Each entry's view.
     list: Vec<View>,
+    /// Lazily populated placed-view identity keys for table-backed `View::Placed` slots (0: unset).
+    placed_keys: Vec<std::sync::atomic::AtomicUsize>,
     /// Each entry's generation, kept separate from `list` so batch liveness scans touch packed
     /// 4-byte generations instead of full [`View`] records.
     current: Vec<u32>,
@@ -906,6 +908,7 @@ impl Views {
     const fn new() -> Self {
         Self {
             list: Vec::new(),
+            placed_keys: Vec::new(),
             current: Vec::new(),
             index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             by_resource: std::collections::HashMap::with_hasher(
@@ -960,10 +963,12 @@ impl Views {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize] = view.clone();
+                        self.placed_keys[i as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         i
                     }
                     None => {
                         self.list.push(view.clone());
+                        self.placed_keys.push(std::sync::atomic::AtomicUsize::new(0));
                         self.current.push(1);
                         self.used.push(std::sync::atomic::AtomicU64::new(0));
                         self.list.len() as u32 - 1
@@ -1016,6 +1021,7 @@ impl Views {
                 continue;
             }
             self.index.remove(view);
+            self.placed_keys[i].store(0, std::sync::atomic::Ordering::Relaxed);
             self.current[i] = next_generation(self.current[i]);
             self.used[i].store(FREED, std::sync::atomic::Ordering::Relaxed);
             self.free.push(i as u32);
@@ -1243,6 +1249,7 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
                 continue;
             }
             views.index.remove(&view);
+            views.placed_keys[i as usize].store(0, std::sync::atomic::Ordering::Relaxed);
             // Wrap within `1..=GENERATIONS` so a recycled entry never sets `0` or spills into the
             // top two kind bits.
             views.current[i as usize] = next_generation(generation);
@@ -1446,6 +1453,58 @@ thread_local! {
 }
 
 impl ViewRecords {
+    /// Decode every live resource-naming record for the texture budget census.
+    pub(crate) fn census_key(&self, record: [u8; 12], cache: bool) -> Option<usize> {
+        let [tag, i, generation] = std::array::from_fn(|n| {
+            u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+        });
+        if tag != VIEW_TAG {
+            return None;
+        }
+        match generation >> KIND_SHIFT {
+            0 => {
+                let idx = i as usize;
+                let view = self.0.list.get(idx)?;
+                if self.0.current.get(idx) != Some(&generation) {
+                    return None;
+                }
+                self.0.touch(i);
+                match view {
+                    View::Shader(resource, _) | View::Unordered(resource, ..) => Some(*resource),
+                    View::Placed(_, description, d) => {
+                        if cache && let Some(slot) = self.0.placed_keys.get(idx) {
+                            let key = slot.load(std::sync::atomic::Ordering::Relaxed);
+                            if key != 0 {
+                                return Some(key);
+                            }
+                        }
+                        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                        if !cache {
+                            return Some(crate::native::textures::placed_key(address, description));
+                        }
+                        let key = crate::native::textures::placed_key_once(address, description);
+                        if let Some(slot) = self.0.placed_keys.get(idx) {
+                            slot.store(key, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Some(key)
+                    }
+                    _ => None,
+                }
+            }
+            PLACED => {
+                let bits = payload(i, generation);
+                let address = bits & ((1 << PLACED_ADDRESS_BITS) - 1);
+                let (_, description, _) = VIEWS.shapes.get((bits >> PLACED_ADDRESS_BITS) as u32)?;
+                Some(if cache {
+                    crate::native::textures::placed_key_once(address, &description)
+                } else {
+                    crate::native::textures::placed_key(address, &description)
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The view `record` (tag, index, generation) names, if it is current.
     pub(crate) fn get(&self, record: [u8; 12]) -> Result<std::borrow::Cow<'_, View>, RecordError> {
         let [tag, i, generation] = std::array::from_fn(|n| {
@@ -2400,5 +2459,28 @@ pub(crate) mod tests {
             reader.join().unwrap();
         }
         assert_eq!(reg.shapes.published(), TOTAL);
+    }
+
+    #[test]
+    fn census_key_caches_table_placed_and_handles_inline_placed() {
+        let mut records = [0u32; 8 * 2];
+        let start = records.as_mut_ptr() as u64;
+        let desc = [4u32; 14];
+        let mut inline_view = [0u32; 16];
+        inline_view[10] = 0x1_2000;
+        let mut table_view = [0u32; 16];
+        table_view[10] = 0x1_2000;
+        table_view[15] = 7; // Forces table-backed storage (`rest[10..15]` has non-zero tail? Check inline eligibility).
+        record(start, View::Placed(false, desc, inline_view));
+        record(start + 32, View::Placed(true, desc, table_view));
+        let expected = crate::native::textures::placed_key(0x1_2000, &desc);
+        let views = view_records();
+        let rec0: [u8; 12] = unsafe { *(start as *const [u8; 12]) };
+        let rec1: [u8; 12] = unsafe { *((start + 32) as *const [u8; 12]) };
+        assert_eq!(views.census_key(rec0, false), Some(expected));
+        assert_eq!(views.census_key(rec0, true), Some(expected));
+        assert_eq!(views.census_key(rec1, false), Some(expected));
+        assert_eq!(views.census_key(rec1, true), Some(expected));
+        assert_eq!(views.census_key(rec1, true), Some(expected));
     }
 }

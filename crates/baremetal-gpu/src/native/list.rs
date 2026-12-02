@@ -122,6 +122,16 @@ impl PendingTyped {
         self.explicit_count > 0
     }
 
+    pub(super) fn has_slot_metadata(&self, index: usize) -> bool {
+        self.contains(index)
+            || self.is_explicit(index)
+            || self
+                .batch_typed
+                .as_ref()
+                .and_then(|bits| bits.get(index >> 6))
+                .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
+    }
+
     pub fn drain_range(&mut self, start: usize, end: usize, out: &mut Vec<usize>) {
         if self.typed_count == 0 {
             return;
@@ -458,7 +468,7 @@ impl std::ops::Deref for TitleViews {
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
-    of: Entries<usize>,
+    pub(super) of: Entries<usize>,
     entries: super::FxMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
     gone: super::FxMap<usize, Vec<usize>>,
@@ -473,7 +483,7 @@ impl Shown {
 /// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
 /// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
 pub struct OwnShown {
-    of: Entries<usize>,
+    pub(super) of: Entries<usize>,
     entries: super::FxMap<usize, Vec<usize>>,
 }
 
@@ -507,6 +517,11 @@ impl<B: GraphicsBackend> NativeHeap<B> {
 
     pub fn shown(&self, index: usize) -> Option<usize> {
         self.images.borrow().of.get(&index).copied()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn shows_own_at(&self, index: usize) -> bool {
+        self.own_buffers.borrow().of.contains_key(&index)
     }
 
     /// Every entry that shows a title texture, with the texture's key (`BAREMETAL_TRACE_STALE`).

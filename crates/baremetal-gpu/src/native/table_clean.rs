@@ -1,7 +1,7 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use crate::native::FxMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +13,12 @@ pub(super) struct Dependencies {
 
 pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
 
+#[derive(Default)]
+pub(super) struct Written {
+    pub records: Vec<[u8; 12]>,
+    pub keys: Vec<usize>,
+}
+
 /// The entries of one heap found clean under one set of dependencies: sorted, disjoint, merged
 /// `[start, end)` ranges. Using a flat `Vec` avoids `BTreeMap` node and scratch `Vec` allocations
 /// across thousands of checks per frame. A mark under other dependencies replaces them.
@@ -20,6 +26,7 @@ pub(super) type Table = (u64, *const (), usize, usize); // title address, heap i
 struct Clean {
     dependencies: Option<Dependencies>,
     ranges: Vec<(usize, usize)>,
+    written: Option<FxMap<(usize, usize), Written>>,
 }
 
 #[derive(Default)]
@@ -96,6 +103,7 @@ impl CleanTables {
         let clean = entries.entry((heap, id)).or_default();
         if clean.dependencies != Some(dependencies) {
             clean.ranges.clear();
+            clean.written = None;
             clean.dependencies = Some(dependencies);
         }
         let (mut a, mut b) = (first, end);
@@ -113,13 +121,48 @@ impl CleanTables {
         }
     }
 
+    pub(super) fn written(
+        &self,
+        (heap, id, first, end): Table,
+        dependencies: Dependencies,
+    ) -> Option<RefMut<'_, Written>> {
+        if !self.active.get() || first >= end {
+            return None;
+        }
+        RefMut::filter_map(self.entries.borrow_mut(), |entries| {
+            let clean = entries.get_mut(&(heap, id))?;
+            if clean.dependencies != Some(dependencies) {
+                return None;
+            }
+            let idx = clean.ranges.partition_point(|&(a, _)| a <= first);
+            let covered = idx > 0 && clean.ranges[idx - 1].1 >= end;
+            if !covered {
+                return None;
+            }
+            Some(
+                clean
+                    .written
+                    .get_or_insert_with(FxMap::default)
+                    .entry((first, end))
+                    .or_default(),
+            )
+        })
+        .ok()
+    }
+
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
         if !self.active.get() {
             return;
         }
         let mut entries = self.entries.borrow_mut();
         for (&(h, _), clean) in entries.iter_mut() {
-            if h != heap || clean.ranges.is_empty() {
+            if h != heap {
+                continue;
+            }
+            if let Some(written) = &mut clean.written {
+                written.retain(|&(a, b), _| end <= a || b <= first);
+            }
+            if clean.ranges.is_empty() {
                 continue;
             }
             let start = clean.ranges.partition_point(|&(_, e)| e <= first);

@@ -38,6 +38,7 @@ pub mod console_state;
 pub(crate) mod content_hash;
 pub mod cpu_kind;
 pub mod cpu_watch;
+mod command_verify;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
 pub mod freed;

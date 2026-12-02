@@ -142,6 +142,32 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
             self.pending.clear();
         }
     }
+
+    pub(super) fn write_quick(
+        &mut self,
+        host: &NativeHost<B>,
+        heap: &NativeHeap<B>,
+        entry: BufferEntry<Rc<B::Buffer>>,
+    ) {
+        if self.enabled {
+            if self.pending.last().is_some_and(|e| e.index >= entry.index) {
+                self.flush(host, heap);
+            }
+            self.pending.push(entry);
+            return;
+        }
+        if let Some(proof) = self.proof.as_deref_mut() {
+            let backend = &host.backend;
+            let expected =
+                Entry::from_buffer(backend, &entry.buffer, entry.address, entry.size);
+            backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
+            if let Some(actual) = Entry::read(backend, &heap.heap, entry.index) {
+                proof.compare(expected, actual);
+            }
+            return;
+        }
+        host.backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
+    }
 }
 
 #[derive(Default)]
@@ -373,7 +399,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                self.classify_changes(heap, span, dependencies, &mut quick, |index| {
+                self.classify_changes(heap, span, dependencies, &mut quick, None, |index| {
                     // SAFETY: records_readable covers the whole heap, including this slot.
                     unsafe { record_loaded(heap.start + index as u64 * step) }
                 });

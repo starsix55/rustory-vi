@@ -269,6 +269,8 @@ super::switches! {
         "`<dir>,<seconds>,...`: at each time, writes the title memory behind drawn 8-bit colour targets as images", requires TRACE_TARGETS;
     DUMP_WRITERS: List = "unset", Gpu, Deprecated, Value,
         "Comma list of shader hash substrings: logs the buffers their pipelines write (Windows host only)", requires DUMP_TARGETS;
+    ENTRIES_PAGE_LIVE: Enum = "off", Gpu, Experimental, Value,
+        "1 skips empty pages in descriptor entry walks. verify compares ordered visits (#537, expires 2026-12-16)";
     ENSURE_MEMO: String = "off", Gpu, Experimental, Value,
         "1: the bake skips a heap entry its last full pass left shown and unchanged for 16 submissions";
     FAULT_TRACKING: Enum = "auto", Gpu, Deprecated, Value,
@@ -335,6 +337,8 @@ super::switches! {
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
+    NOTE_WRITTEN_MEMO: Enum = "off", Gpu, Experimental, Value,
+        "1 caches unordered-access keys in place for clean tables. verify compares (#537, expires 2026-12-16)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
@@ -347,6 +351,8 @@ super::switches! {
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
     PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
         "Small reads of pool-backed title memory copy from the pool's mapping instead of a mach_vm_read_overwrite kernel call";
+    POOL_MAP_SIGNATURE: Enum = "off", Gpu, Experimental, Value,
+        "1 hashes the resolved mapping without a second lookup. verify compares (#537, expires 2026-12-16)";
     PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated, Number,
         "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,
@@ -361,6 +367,10 @@ super::switches! {
         "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "on", Gpu, KillSwitch, Number,
         "0: hot and blank texture probes get a time budget per submission again instead of one per presented frame";
+    QUICK_BUFFER_CLEANUP: Enum = "off", Gpu, Experimental, Value,
+        "1 skips empty metadata cleanup on quick buffer overwrites. verify compares (#537, expires 2026-12-16)";
+    QUICK_RUN: Enum = "off", Gpu, Experimental, Value,
+        "1 mirrors classified descriptor entries in runs. verify compares against ordered mirrors (#537, expires 2026-12-16)";
     RAW_HEAP_PUBLISH: Enum = "off", Gpu, Experimental, Value,
         "1 publishes raw descriptors at write time; check compares to ordered mirroring (#537, expires 2026-12-15)";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -409,6 +419,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_BAKE_RECORD: Bool = "off", Gpu, Experimental, OnlyOne,
         "Record bake candidates and texture-memory write flags for submission sync (#745, expires 14 days after merge)", requires BAKE_SOURCES;
+    TEXTURE_CENSUS_CACHE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Caches placed view identities in the live texture census (#745, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,
