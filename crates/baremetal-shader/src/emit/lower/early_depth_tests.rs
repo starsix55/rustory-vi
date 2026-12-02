@@ -26,6 +26,7 @@ fn lowered(native: &NativeProgram) -> Result<Lowered, crate::ShaderError> {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        builder_coherent: false,
         view_marks: false,
     })
 }

@@ -254,7 +254,7 @@ fn keeps_translation(wanted: bool, disk_cache: bool, dumping: bool) -> bool {
 /// Inspect both archive DXIL/XDAT and the native host's ACCC/FSPX pieces, through
 /// the same parser as translation. Malformed/unknown containers still get the usual refusal.
 #[cfg(target_os = "macos")]
-fn is_builder_container(bytes: &[u8]) -> bool {
+pub(crate) fn is_builder_container(bytes: &[u8]) -> bool {
     builder_container(bytes).0
 }
 
@@ -2304,6 +2304,14 @@ mod pieces_tests {
         assert!(!is_builder_container(b"malformed"));
         assert!(!is_builder_container(&container_of(&[0xBF81_0000], &[])));
         assert!(!Shader::new("pixel", &bytes).builder);
+        // `BAREMETAL_BUILDER_COHERENT=1`: builder programs only, and in the cache key.
+        let o = crate::native::shaders::options();
+        let coherent = |on, c: &[u8]| crate::native::shaders::coherent_builder(on, c, o).builder_coherent;
+        assert!(coherent(true, &bytes) && coherent(true, &dxil));
+        assert!(!coherent(false, &bytes));
+        assert!(!coherent(true, &container_of(&[0xBF81_0000], &[])));
+        let key = |on| format!("{:?}", crate::native::shaders::coherent_builder(on, &bytes, o));
+        assert_ne!(key(true), key(false));
         let shader = shader("compute", &bytes);
         assert!(shader.builder);
         let _ = shader.native();

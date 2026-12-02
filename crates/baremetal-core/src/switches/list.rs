@@ -199,6 +199,8 @@ super::switches! {
         "0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only)";
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
+    BUILDER_COHERENT: Bool = "off", Gpu, Experimental, Set,
+        "Translates the ray-tracing structure builder's programs with globally coherent memory and fenced atomics (#227)";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder; off, ray tests use the empty scene fallback";
     CAPTURE: String = "unset", Gpu, Deprecated, Value,

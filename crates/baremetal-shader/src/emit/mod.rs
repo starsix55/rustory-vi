@@ -261,6 +261,8 @@ mod gfx_refusal_tests;
 mod mask_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
+#[cfg(test)]
+mod builder_tests;
 mod sampler;
 #[cfg(test)]
 mod sample_tests;
@@ -542,8 +544,13 @@ pub struct Options {
     /// Return misses from BVH node tests without reading node memory. Hosts that suppress
     /// the builder must enable this too; ordinary translation keeps full intersection tests.
     pub bvh_no_hit: bool,
-    /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
+    /// The ray-tracing structure builder's coherent memory (`lower::builder`; ported from
+    /// bulbulogludemir's VIctory-Metal fork): every title-memory access goes through the
+    /// globally coherent UAV of its view pair, each buffer or global atomic stands between two
+    /// global fences and each coherent (`glc`/`dlc`) load follows one. The native host sets it
+    /// for the builder's own programs under `BAREMETAL_BUILDER_COHERENT=1`; part of the cache key.
+    pub builder_coherent: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -1227,6 +1234,7 @@ fn emit_fast(
         rect_list: options.rect_list,
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
+        builder_coherent: options.builder_coherent,
     };
     let guessed = graphics::is_guessed(c);
     let l = match step("lower", || lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options)) {
@@ -2763,6 +2771,7 @@ mod tests {
             rect_list: false,
             copy_params: [0; 32],
             bvh_no_hit: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .expect("lower")
