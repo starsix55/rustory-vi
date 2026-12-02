@@ -692,7 +692,7 @@ super::switches! {
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "0", Shader, Experimental, Value,
-        "64 raw, 128 quad, 512 early depth, 1024/2048 float, 16384 guarded (#23, #627, #885, review by 2026-12-15)";
+        "64 raw, 128 quad, 256 paired, 512 early depth, 1024/2048 float, 8192 lockstep, 16384 guarded, 65536 min3, 131072 lds (#23, #745, review by 2026-12-15)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

@@ -391,7 +391,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_PROVE_DESCRIPTOR_RELAYS`](#baremetal_prove_descriptor_relays) | bool | on | number | kill switch | Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value |
 | `BAREMETAL_PROVE_MESH_SPILL_COPIES` | bool | on | number | kill switch | Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08) |
 | `BAREMETAL_SHADER_LOOP_LIMIT` | int | 16384 | value | diagnostic | Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384 |
-| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | 64 raw, 128 quad, 512 early depth, 1024/2048 float, 16384 guarded (#23, #627, #885, review by 2026-12-15) |
+| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 0 | value | experimental | 64 raw, 128 quad, 256 paired, 512 early depth, 1024/2048 float, 8192 lockstep, 16384 guarded, 65536 min3, 131072 lds (#23, #745, review by 2026-12-15) |
 | `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
 | `BAREMETAL_TRACE_CONSOLE_FLOW` | bool | off | set | diagnostic | Prints one stderr line per program lowered with console flow and why, plus flow details |
 | `BAREMETAL_TRACE_TRANSLATE_STEPS` | bool | off | number | diagnostic | Prints each step of a translation (structure, every lowering and retry) with its time and outcome on stderr |
@@ -889,10 +889,14 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 |---|---|---|
 | 64 | The dwords of one console load (`s_buffer_load_dwordx2` to `x16` from a raw view, `global_load_dwordx2` to `x4`) are read by one `rawBufferLoad` for every four, where the offset is a constant whose bytes lie below 2^32. Elsewhere each dword is one call, as before. Each dword still comes from the next title page where it lies there (`tail_pick`). | 64bitMango `759c4d6b`, carried by the Halfwave fork line (0xjohnnydev/VIctory-macOS-halfwave50, `VICTORY_SHADER_OPT=64` in its launcher). |
 | 128 | A constant quad permutation in a pixel or mesh program (DPP `quad_perm`, `ds_swizzle_b32` in its quad mode or in a bit-mask mode that stays in the quad) is one quad operation when it is the identity (no read), a broadcast (one `QuadReadLaneAt`) or a swap across X, Y or the diagonal (one `QuadReadAcross*`). Other patterns keep the four `QuadReadLaneAt`s and selects. | notmytempo's `quad_pick` (credit ryriiiigh), carried by the same fork as `VICTORY_QUAD_SWAP=1`. |
+| 256 | Try the paired translation first for two profiled wave64 compute programs with many exchange barriers. | #732 |
 | 512 | Use `ForceEarlyDepthStencil` for pixel programs that explicitly declare depth-before-shader and have compatible inputs and outputs. Guessed shaders and rasterizer-ordered views keep their ordinary path. | Halfwave's early-depth lowering, restricted to the declared order. |
 | 1024 | Simplify min/max and legacy multiply using known operands. Keep the ordinary behavior for signed-zero ties and values whose treatment depends on the host's denormal mode. | Halfwave's `fast_math`, restricted to the semantics of this lowering. |
 | 2048 | Fold a constant flush and bypass a second flush on a value already known to have no denormals. | Halfwave's `fast_flush`. |
+| 8192 | Translate a wave64 compute group of one console wave (33 to 64 threads) with LDS and no atomic in lockstep too, and keep lockstep's program where it writes strictly fewer group barriers than the fast path. | #745 (B3.3, moved from 512 in #829). |
 | 16384 | Group aligned dynamic-offset scalar raw loads in wave32 compute when the full range lies inside the bound view. Partial views and wrapping offsets keep the individual dword reads. | #745 / #885 (expires 2026-12-16). |
+| 65536 | Correct signed zero once at the end of dynamic `v_min3_f32` and `v_max3_f32` results. | #907 |
+| 131072 | Share one split-wave group barrier across consecutive plain LDS reads in the same block. | #901 |
 
 These bits preserve the ordinary lowering's inputs, outputs, and lane selection (or declared depth order for bit 512). Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 

@@ -928,23 +928,64 @@ fn emit_attempts(
             return Ok(shader);
         }
     }
-    if paired_first(native, p, st, &options) {
-        // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
-        // Only the fast translation or the paired form itself is taken here, never the rest of
-        // `emit_retried`'s chain (the per-lane scalar join shortcut, unrolled loops, lockstep with
-        // barriers in group loops): for anything else the options as given decide, as before.
-        let paired = Options { no_comm_waves: true, ..options };
-        match step("paired fast", || emit_fast(c, native, p, st, io, res, paired, keep, fit)) {
-            Ok(s) => return Ok(s),
-            Err(ShaderError::Unsupported { .. }) => {
-                if let Ok(s) = step("paired lockstep", || lockstep::retry(c, native, p, io, res, paired, false)) {
-                    return Ok(s);
+    let rest = || -> Result<HostShader, EmitFailure> {
+        if options.paired_waves
+            && lower::prefer_paired_hot(native)
+            && lockstep::fits(native, st, &options)
+            && let Ok(shader) = lockstep::retry(c, native, p, io, res, options, false)
+        {
+            return Ok(shader);
+        }
+        if paired_first(native, p, st, &options) {
+            // Lockstep's paired form before the communicating schedule (round 3): see `paired_first`.
+            // Only the fast translation or the paired form itself is taken here, never the rest of
+            // `emit_retried`'s chain (the per-lane scalar join shortcut, unrolled loops, lockstep with
+            // barriers in group loops): for anything else the options as given decide, as before.
+            let paired = Options { no_comm_waves: true, ..options };
+            match step("paired fast", || emit_fast(c, native, p, st, io, res, paired, keep, fit)) {
+                Ok(s) => return Ok(s),
+                Err(ShaderError::Unsupported { .. }) => {
+                    if let Ok(s) = step("paired lockstep", || lockstep::retry(c, native, p, io, res, paired, false)) {
+                        return Ok(s);
+                    }
                 }
+                Err(_) => {}
             }
-            Err(_) => {}
+        }
+        emit_retried(c, native, p, st, io, res, options, keep, fit)
+    };
+    // `BAREMETAL_SHADER_OPT` bit 8192 (`lower::lockstep_first`): one split console wave with LDS
+    // in lockstep where that writes fewer group barriers than the chain below.
+    if lower::lockstep_first(native, p) && lockstep::fits(native, st, &options) {
+        let (lock, lock_barriers) =
+            counting_barriers(|| lockstep::retry(c, native, p, io, res, options, false));
+        if let Ok(lock) = lock {
+            let (chain, chain_barriers) = counting_barriers(rest);
+            let wins = chain.is_ok() && lockstep_wins(lock_barriers, chain_barriers);
+            MADE_BARRIERS.set(if wins { lock_barriers } else { chain_barriers });
+            return if wins { Ok(lock) } else { chain };
         }
     }
-    emit_retried(c, native, p, st, io, res, options, keep, fit)
+    rest()
+}
+
+thread_local! {
+    /// The group barriers (`dx.op.barrier` calls) written in the last program [`emit_fast`] made on
+    /// this thread; read through [`counting_barriers`].
+    static MADE_BARRIERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `emit`'s result and the group barriers of the program it returns, or `None` when it made none.
+fn counting_barriers<T, E>(emit: impl FnOnce() -> Result<T, E>) -> (Result<T, E>, Option<usize>) {
+    MADE_BARRIERS.set(None);
+    let r = emit();
+    (r, MADE_BARRIERS.take())
+}
+
+/// Bit 8192's choice: lockstep's translation where both were counted and it writes strictly fewer
+/// group barriers than the chain's. Pure, for testing.
+fn lockstep_wins(lockstep: Option<usize>, chain: Option<usize>) -> bool {
+    matches!((lockstep, chain), (Some(l), Some(c)) if l < c)
 }
 
 /// Whether a program the communicating schedule may take (round 3: LDS, title barriers or
@@ -1263,6 +1304,7 @@ fn emit_fast(
         }
         l => l?,
     };
+    MADE_BARRIERS.set(Some(l.barriers));
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,

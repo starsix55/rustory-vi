@@ -9,24 +9,97 @@
 //!   as `VICTORY_QUAD_SWAP=1`): a quad permutation with a constant pattern that is the identity,
 //!   a broadcast or a swap across X, Y or the diagonal is one quad operation instead of four
 //!   `QuadReadLaneAt`s and four selects ([`Lower::quad_form_pick`]).
+//! - **256, paired wave64**: try the existing paired translation first for two measured
+//!   compute programs with many generated exchange barriers (#732).
 //! - **512, early depth**: emit `ForceEarlyDepthStencil` where the program explicitly
 //!   requests depth-before-shader and its inputs and outputs support that order.
 //! - **1024, fast math**: omit an operation on a known operand when that cannot change the result.
 //! - **2048, fast flush**: fold constant flushes and omit flushes of values already known flushed.
+//! - **8192, one wave in lockstep where it has fewer barriers** (#745, B3.3): a wave64 compute
+//!   group of one console wave that uses LDS and no atomic ([`lockstep_first`]) is translated
+//!   both in lockstep and as before, and lockstep's program is kept where it writes strictly
+//!   fewer group barriers.
 //! - **16384, guarded scalar loads**: group a wave32 scalar raw load only when its complete span
 //!   is aligned and inside one bound raw view. Use dword loads for partial or wrapping spans.
+//! - **65536, ternary float min/max**: correct signed zero once for dynamic `v_min3_f32`/`v_max3_f32`.
+//! - **131072, adjacent LDS reads**: share one split-wave barrier across consecutive plain LDS reads.
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, Term, V, pred};
+use crate::ir::Program;
+use crate::native::{NativeProgram, StageIo};
 
 /// The bit of the wide loads.
 pub(super) const WIDE_LOADS: u32 = 64;
 /// The bit of the quad swaps.
 pub(super) const QUAD_SWAP: u32 = 128;
+const PAIRED_HOT: u32 = 256;
 pub(super) const EARLY_DEPTH: u32 = 512;
 pub(super) const FAST_MATH: u32 = 1024;
 pub(super) const FAST_FLUSH: u32 = 2048;
+/// One split wave in lockstep first when that lowers with fewer barriers.
+pub(super) const LOCKSTEP_FIRST: u32 = 8192;
 pub(super) const GUARDED_SCALAR_LOADS: u32 = 16384;
+/// Correct the sign of a ternary min/max result once.
+pub(super) const MIN_MAX3: u32 = 65536;
+/// Use one barrier for adjacent plain LDS reads in split console flow.
+pub(super) const ADJACENT_LDS_READS: u32 = 131072;
+
+/// Whether `emit_attempts` also translates `p` in lockstep, to keep the one of fewer group
+/// barriers (bit 8192): wave64 compute whose group is one console wave the host splits in two
+/// (33 to 64 threads), with LDS and no atomic ([`super::atomic`]: buffer, global, image and LDS
+/// atomics, `ds_append`, GWS).
+pub(in crate::emit) fn lockstep_first(native: &NativeProgram, p: &Program) -> bool {
+    on(LOCKSTEP_FIRST) && one_split_wave_with_lds(native, p)
+}
+
+/// [`lockstep_first`] without the switch. Pure, for testing.
+fn one_split_wave_with_lds(native: &NativeProgram, p: &Program) -> bool {
+    let StageIo::Cs(cs) = &native.io else { return false };
+    let lanes = cs.threads.iter().product::<u32>();
+    native.wave64
+        && (33..=64).contains(&lanes)
+        && cs.lds_bytes() != 0
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(super::atomic)
+}
+
+/// Limit the experiment to the two profiled native programs and their original workgroup shapes.
+/// Neither program declares LDS or uses a title barrier or atomic. The normal translation is
+/// still available when the paired retry refuses.
+pub(in crate::emit) fn prefer_paired_hot(native: &NativeProgram) -> bool {
+    if !on(PAIRED_HOT) || !native.wave64 {
+        return false;
+    }
+    let StageIo::Cs(cs) = &native.io else {
+        return false;
+    };
+    if cs.lds_bytes() != 0
+        || !matches!((cs.threads, native.code.len()), ([16, 16, 1], 16_896) | ([8, 16, 1], 40_000))
+    {
+        return false;
+    }
+    let digest = u128::from_be_bytes(crate::emit::container::md5(&native.code));
+    paired_target(cs.threads, digest)
+}
+
+fn paired_target(threads: [u32; 3], digest: u128) -> bool {
+    matches!(
+        (threads, digest),
+        ([16, 16, 1], 0x6377_27ae_9928_7d0d_5523_a481_5785_e909)
+            | ([8, 16, 1], 0x3bdf_1c97_fd10_2fdf_a365_a316_af6d_a979)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn paired_target_requires_the_profiled_workgroup_shape() {
+    let wide = 0x6377_27ae_9928_7d0d_5523_a481_5785_e909;
+    let narrow = 0x3bdf_1c97_fd10_2fdf_a365_a316_af6d_a979;
+    assert!(paired_target([16, 16, 1], wide));
+    assert!(paired_target([8, 16, 1], narrow));
+    assert!(!paired_target([16, 8, 1], narrow));
+    assert!(!paired_target([16, 16, 1], 0));
+}
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {
