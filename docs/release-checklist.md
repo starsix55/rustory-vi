@@ -12,7 +12,13 @@ Plain-English tracker covering what is already done on `main` and everything lef
 - [x] **Cut queue wait contention (`1f6fdfb4`)**: Moved command-list recording, render targets, clears, and `DREW` tracking off the global `TITLE` lock (`lock_wait` dropped ~4× in headless testing, from `234.9 ms/frame` in `ZeMCpK` down to `59.4 ms/frame` in `LOOfWm`).
 - [x] **Texture upload ring, draw scan filter & per-frame sweep (`911ccc91`)**: Added streaming upload ring, `may_bake` filtering on command lists, and per-frame texture sweeping.
 - [x] **Background Metal encoding & completion (`9acad01c`)**: Added the Metal encode worker and completion thread off `TITLE`, plus faster descriptor mirroring (`FxMap`/`FxSet`, in-place view decode, typed pending bitsets).
-- [x] **Wired into `--max-fps` (`99ec5082`)**: All 5 new speedups enabled by `--max-fps` in [run-native.sh](../tools/macos/run-native.sh), verified with targeted & crate test suites (`baremetal-core`, `baremetal-metal`, `baremetal-gpu --lib`) and release build.
+- [x] **Off-lock texture bake prep & view tracking (`4eb6cb54`)**: Prepped bake work off `TITLE` and tracked descriptor view indices (`#797`).
+- [x] **Direct descriptor-store announcements (`3d6158a7`)**: Ported `BAREMETAL_DESC_SITES` (`#536`, guarded so unpatched `--lifted` builds never skip rescans) to cut per-frame 60k+ descriptor scans.
+- [x] **Zero-copy textures & memory trims (`eaa7e383`, `f1634726`)**: Ported zero-copy linear textures (`BAREMETAL_TEXTURE_OVER_MEMORY`), `16 KiB` host-page accounting (`#820`), auto texture budget (`METAL_TEXTURE_BUDGET_MB=auto`), idle span pruning (`BAREMETAL_SPAN_PRUNE`), LUT/twin/residency memory trims (`#768`, `#808`).
+- [x] **Clear folding, CB coalescing & barrier cuts (`fcc3f020`)**: Folded whole-target clears into draw load actions (`BAREMETAL_RENDER_FOLD_CLEARS`), coalesced settled/clear-only command buffers (`BAREMETAL_METAL_COALESCE_CBS`), narrowed buffer-only barriers (`BAREMETAL_COMPUTE_NARROW_BARRIERS`), and elided provably safe compute barriers (`BAREMETAL_COMPUTE_DEP_BARRIERS`, `BAREMETAL_COMPUTE_EXACT_HAZARDS`).
+- [x] **Temporal MetalFX option (`64aa74b7`)**: Wired `BAREMETAL_UPSCALER=9` / `9-check` (`MTLFXTemporalScaler`, `#283`) while preserving `8` (Spatial MetalFX for 720p Series S) and worker compatibility.
+- [x] **Faster lifted ARM64 dispatch & plain RO loads (`4d0b820b`)**: Added lock-free 64-bit L1 dispatch cache + `images[0]` fast path in `rt_host.c`, direct switch-table tail calls, and kept immutable `[rip + disp]` section reads plain under `RT_TSO`.
+- [x] **Wired verified flags into [run-native.sh](../tools/macos/run-native.sh)**: Updated `--max-fps` and `--low-memory` (with matching launcher regression tests).
 
 ---
 
@@ -20,13 +26,13 @@ Plain-English tracker covering what is already done on `main` and everything lef
 
 *Goal: Stop paying emulator overhead every frame so FPS is limited only by M5 Pro hardware, targeting [M4](ROADMAP.md#m4-performance) & [M5](ROADMAP.md#m5-arm64-without-rosetta).*
 
-- [ ] **Measure current baseline after `9acad01c` / `99ec5082`**: Run one clean `--max-fps --low-memory` benchmark when ready to see the exact new `wall`, `lock_held`, `hold_submit`, and `hold_refresh_due` numbers with all 5 worker switches active.
-- [ ] **Finish moving heavy work off `TITLE` (`hold_sync`, `hold_bake_scan`)**: Even after encoding and completion moved to background threads, memory mirroring (`hold_sync`: `27.3 ms/frame` in `LOOfWm`) and texture draw scanning (`hold_bake_scan`: `12.7 ms/frame` in `LOOfWm`) still grab the lock every frame.
-- [ ] **Zero-copy / unified-memory textures (`#128`, `#500`, `#8`)**: Share Apple Silicon unified memory between CPU and GPU instead of keeping extra copies and constantly evicting/remaking textures under `--low-memory` to stay under the ~13.3 GB limit.
-- [ ] **Stop re-walking tens of thousands of descriptors per frame (`#537`, `#280`)**: Replace full-table rescanning and burst re-mirroring with direct incremental updates / compact 8-byte GPU resource handles, eliminating multi-hundred-ms asset-load frame spikes.
-- [ ] **Batch tiny GPU submissions & barrier gates**: Cut down from ~61 command buffers and thousands of barrier gates per frame (`LOOfWm`) so macOS driver overhead drops and the GPU stops idling (`47.6 ms` actual GPU work stretched over `79.6 ms` span).
-- [ ] **Trim lifted ARM64 CPU overhead ([M5](ROADMAP.md#m5-arm64-without-rosetta))**: Remove unnecessary memory-ordering fences (`RT_TSO`) in safe single-threaded lifted code and speed up indirect calls/branches ([recompiler.md](recompiler.md)).
-- [ ] **Lower actual GPU frame cost (`#283`)**: Wire true **Temporal MetalFX** (`MTLFXTemporalScaler`) into the game's render loop using depth + motion vectors (instead of basic upscaling) and clean up redundant GPU passes.
+- [ ] **Measure new live baseline**: Run one `--max-fps --low-memory` session when ready (skipped here to avoid spinning fans) to capture exact live FPS, `wall`, `hold_sync`, `hold_bake_scan`, and GPU span gains.
+- [x] **Move heavy prep off `TITLE` (`hold_sync`, `hold_bake_scan`) (`4eb6cb54`)**: Ported off-lock texture bake prep and view index tracking (`#797`).
+- [x] **Zero-copy / unified-memory textures & memory churn fixes (`eaa7e383`, `f1634726`)**: Ported `BAREMETAL_TEXTURE_OVER_MEMORY`, `16 KiB` host-page sizing, `auto` texture budget, idle span pruning (`BAREMETAL_SPAN_PRUNE`), and twin/LUT memory trims (`#789`, `#820`, `#765`, `#805`, `#768`, `#808`).
+- [x] **Stop re-walking tens of thousands of descriptors per frame (`3d6158a7`)**: Ported `BAREMETAL_DESC_SITES` (`#536`) with safe armed guard + `#537` clean-table/page-live optimizations (`ENTRIES_PAGE_LIVE`, `QUICK_RUN`, `POOL_MAP_SIGNATURE`, `NOTE_WRITTEN_MEMO`, `QUICK_BUFFER_CLEANUP`).
+- [x] **Batch tiny GPU submissions & trim barriers (`fcc3f020`)**: Ported whole-target clear folding (`#795`), Metal CB coalescing (`#791`), and buffer-only/dependency/hazard barrier reduction (`#681`/`#526`).
+- [x] **Trim lifted ARM64 CPU overhead (`4d0b820b`, [M5](ROADMAP.md#m5-arm64-without-rosetta))**: Added lock-free L1 dispatch cache in `rt_host.c`, direct switch tail-calls, and kept immutable `[rip + disp]` loads plain under `RT_TSO` *(Note: existing pre-lifted game dylibs need `tools/macos/lift-all.sh` re-run later to pick up new lifter C code).*
+- [x] **Lower actual GPU frame cost (`64aa74b7`, `#283`)**: Wired Temporal MetalFX (`BAREMETAL_UPSCALER=9` / `9-check`) into FidelityFX's pass using depth + motion vectors while keeping Spatial (`8`) intact.
 
 ---
 
@@ -61,7 +67,7 @@ Plain-English tracker covering what is already done on `main` and everything lef
 
 *Goal: Launch cleanly with normal settings — no shell flag soup, no broken starts, no multi-minute shader waits.*
 
-- [ ] **Promote proven `--max-fps` & memory flags to built-in defaults**: [run-native.sh](../tools/macos/run-native.sh) currently toggles 36 optimization flags under `--max-fps` plus eviction/budget caps under `--low-memory`; audit each flag on real world runs and bake the safe winners directly into binary defaults.
+- [ ] **Promote proven `--max-fps` & memory flags to built-in defaults**: [run-native.sh](../tools/macos/run-native.sh) currently toggles 51 performance/upscaler switches under `--max-fps` plus span-pruning/eviction/budget caps under `--low-memory`; audit each flag on real world runs and bake the safe winners directly into binary defaults.
 - [ ] **Reliable launch-to-world flow ([status.md](status.md))**: Fix flaky menu-to-world transitions and stalled loads so normal boots reach gameplay consistently without scripted retries.
 - [ ] **Eliminate long cold starts (`#19`)**: Keep shader/pipeline caches durable across updates or ship pre-warmed archives so first launch doesn't stall for minutes compiling pipelines.
 - [ ] **Native macOS app polish (`#314`)**: Clean single-click `.app` bundle experience, proper Dock icon, clean audio/input defaults, and zero required CLI workarounds.
