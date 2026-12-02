@@ -46,7 +46,9 @@ super::switches! {
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
         "Path to a linker symbol order file (-Wl,-order_file) for arm64 lifted dylibs; hot units also drop -disable-machine-sink and -enable-misched=false (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,
-        "PGO for arm64 lifts: 'generate' instruments lifted units (-fprofile-instr-generate), or a path to a .profdata file uses it (-fprofile-instr-use) (#745, expires 2026-12-16)";
+        "Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16)";
+    LIFT_TSO: Enum = "default", App, Diagnostic, Value,
+        "Lift input: strict orders every guest access, the stack included, for the TSO check (#745, expires 2027-01-31)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     LOOKUP_EXIT: Bool = "on", App, KillSwitch, Value,
