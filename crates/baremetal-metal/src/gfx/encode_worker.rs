@@ -176,7 +176,7 @@ fn build_sealed_heaps(
                 .iter()
                 .map(|d| resolve(&d.heaps))
                 .collect::<Option<Vec<_>>>()?,
-            Pass::Ambient(_) | Pass::Blit(_) | Pass::ClearColorRects { .. } => Vec::new(),
+            Pass::Ambient(_) | Pass::Upscale(_) | Pass::Blit(_) | Pass::ClearColorRects { .. } => Vec::new(),
         };
         out.push(cmd_heaps);
     }

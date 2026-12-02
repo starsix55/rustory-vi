@@ -13,6 +13,8 @@ use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
 pub(crate) mod ambient;
+pub(crate) mod metalfx_check;
+pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
 pub(crate) mod command_buffer_cuts;
@@ -206,7 +208,7 @@ type Ordering<'a> = Option<&'a Order<'a>>;
 fn isolates_encoder_wave(pass: &Pass<'_, Metal>) -> bool {
     match pass {
         Pass::Compute(_) => false,
-        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) => true,
+        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
         Pass::Render(rp) => {
             rp.draws.is_empty()
                 && (rp.color.iter().any(|target| target.clear.is_some())
@@ -2805,6 +2807,10 @@ impl Metal {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_compute::<SEALED>(&cb, dispatches, sealed, set_on_queue, order, &mut attached_heaps)
+                }
+                Pass::Upscale(pass) => {
+                    self.encode_upscale(&cb, pass, order);
+                    Ok(())
                 }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {

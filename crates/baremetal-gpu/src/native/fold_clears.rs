@@ -237,6 +237,8 @@ mod tests {
             Group::Blit(..) => "blit".to_string(),
             #[cfg(target_os = "macos")]
             Group::Ambient(..) => "ambient".to_string(),
+            #[cfg(target_os = "macos")]
+            Group::Upscale(..) => "upscale".to_string(),
         };
         groups.iter().map(one).collect::<Vec<_>>().join(" ")
     }

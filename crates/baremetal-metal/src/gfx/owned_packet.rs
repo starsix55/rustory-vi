@@ -617,6 +617,7 @@ impl Graph {
                     .collect::<Capture<_>>()?,
                 barrier_before: pass.barrier_before,
             }),
+            Pass::Upscale(_) => return Err("MetalFX stays on the ordered backend"),
             Pass::Ambient(ambient) => OwnedPass::Ambient(AmbientPass {
                 stage: ambient.stage,
                 image: self.texture(&ambient.image),

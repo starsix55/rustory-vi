@@ -101,22 +101,26 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
         .filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own), 7 (FidelityFX) or 8 (MetalFX
-/// spatial: the host's present pass, `baremetal-metal`'s `metalfx`).
+/// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own), 7 (FidelityFX), 8 (MetalFX spatial:
+/// the host's present pass, `baremetal-metal`'s `metalfx`), 9 (MetalFX temporal replacing
+/// FidelityFX), or 9-check (MetalFX temporal compared against FidelityFX).
 pub fn asked_upscaler() -> Option<u32> {
     let spec = baremetal_core::switches::UPSCALER.var().ok()?;
     let kind = parse_upscaler(&spec);
     if kind.is_none() {
         eprintln!(
-            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX) or 8 (MetalFX spatial)"
+            "baremetal: BAREMETAL_UPSCALER={spec}: expected 6 (the title's own), 7 (FidelityFX), 8 (MetalFX spatial), 9 or 9-check"
         );
     }
     kind
 }
 
 pub fn parse_upscaler(spec: &str) -> Option<u32> {
-    spec.trim()
-        .parse::<u32>()
+    let spec = spec.trim();
+    if matches!(spec, "9" | "9-check") {
+        return Some(9);
+    }
+    spec.parse::<u32>()
         .ok()
         .filter(|k| matches!(k, 6..=8))
 }
@@ -231,11 +235,15 @@ pub fn own_scale_code(scale: f32) -> Vec<u8> {
 }
 
 /// The kind the picker returns for the kind asked for: 6 and 7 as they are, 8 (MetalFX spatial,
-/// the host's present pass) as 6. The title makes an upscaler only for 6 and 7 (+0x7e93b0 gives
-/// null for any other kind) and reads the current one without a null check in places
-/// (+0x6e30c0, +0x34c4a0, +0x290b0bc), so it runs its own and the host upscales what it presents.
+/// the host's present pass) as 6, and 9 / 9-check (MetalFX temporal, the native host) as 7. The
+/// title makes an upscaler only for 6 and 7 (+0x7e93b0 gives null for any other kind) and reads
+/// the current one without a null check in places (+0x6e30c0, +0x34c4a0, +0x290b0bc).
 pub fn title_kind(asked: u32) -> u32 {
-    if asked == 8 { 6 } else { asked }
+    match asked {
+        8 => 6,
+        9 => 7,
+        _ => asked,
+    }
 }
 
 /// What goes at [`PICKER`] for the kind asked for, and what the log says of it. The picker is
@@ -393,8 +401,8 @@ impl Requested {
     }
 
     fn for_console(mut self, rosetta_series_s: bool) -> Result<Self, &'static str> {
-        // The shipping FidelityFX configuration rejects 720p on Series S (#714); MetalFX (8) maps
-        // the title picker to the built-in upscaler (6) via `title_kind`.
+        // The shipping FidelityFX configuration rejects 720p on Series S (#714); MetalFX spatial (8)
+        // maps the title picker to the built-in upscaler (6), while temporal (9) runs FidelityFX (7).
         self.series_s_720p = rosetta_series_s && self.output == Some((1280, 720));
         if self.series_s_720p && !matches!(self.upscaler.map(title_kind), Some(6)) {
             return Err(
@@ -513,6 +521,7 @@ mod tests {
         let hd = Some((1280, 720));
         assert!(request(true, hd, None).is_err());
         assert!(request(true, hd, Some(7)).is_err());
+        assert!(request(true, hd, parse_upscaler("9")).is_err());
         assert!(request(true, hd, Some(6)).is_ok());
         assert!(request(true, hd, Some(8)).is_ok());
         assert!(request(true, None, None).is_ok());
@@ -601,7 +610,11 @@ mod tests {
         assert_eq!(parse_upscaler("6"), Some(6));
         assert_eq!(parse_upscaler("7"), Some(7));
         assert_eq!(parse_upscaler(" 8 "), Some(8));
+        assert_eq!(parse_upscaler("9"), Some(9));
+        assert_eq!(parse_upscaler(" 9-check "), Some(9));
         assert_eq!(parse_upscaler("5"), None);
+        assert_eq!(parse_upscaler("9check"), None);
+        assert_eq!(parse_upscaler("99"), None);
         assert_eq!(parse_upscaler("FidelityFX"), None);
     }
 
@@ -677,11 +690,13 @@ mod tests {
         assert_eq!(title_kind(6), 6);
         assert_eq!(title_kind(7), 7);
         assert_eq!(title_kind(8), 6);
+        assert_eq!(title_kind(9), 7);
         // What the title's code is changed to under 8 is byte for byte what it is under 6: a
         // picker that returns 6, never 0 or 8.
         assert_eq!(picker_patch(8).0, picker_patch(6).0);
         assert_eq!(picker_patch(8).0, [0xb8, 6, 0, 0, 0, 0xc3]);
         assert_eq!(picker_patch(8).1, "returns 6 for 8");
+        assert_eq!(picker_patch(9), (picker_code(7), "returns 7 for 9".into()));
         assert_eq!(picker_patch(6).1, "returns 6");
         assert_eq!(picker_patch(7), (picker_code(7), "returns 7".into()));
         for kind in (6..=9).filter_map(|k| parse_upscaler(&k.to_string())) {

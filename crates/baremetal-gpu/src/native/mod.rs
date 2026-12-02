@@ -53,6 +53,8 @@ pub(crate) mod bvh_copy_trace;
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
 pub(crate) mod rec_trace;
+#[cfg(target_os = "macos")]
+mod metalfx;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
