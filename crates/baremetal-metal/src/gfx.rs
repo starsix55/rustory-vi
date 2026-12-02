@@ -3177,6 +3177,7 @@ impl Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        crate::frame_completion::track(&cb);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed
@@ -3476,6 +3477,7 @@ impl Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        crate::frame_completion::track(cb);
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed

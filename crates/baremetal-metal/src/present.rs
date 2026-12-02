@@ -502,6 +502,7 @@ impl PresentBackend for Metal {
             }
             queue.4.invalidate();
             crate::frame_time::count(Metric::GraphicsCbs, 1);
+            crate::frame_completion::track(&cb);
             cb.commit();
             if counting_green() {
                 let mut g = surface.green.borrow_mut();

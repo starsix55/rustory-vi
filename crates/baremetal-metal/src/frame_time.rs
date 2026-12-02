@@ -292,6 +292,22 @@ metrics! {
     TextureEvictions => ("texture_evictions", Count),
     TextureReuploads => ("texture_reuploads", Count),
     TextureReuploadBytes => ("texture_reupload_bytes", Count),
+    Segments => ("segments", Ms),
+    Drain => ("drain", Ms),
+    NoteWritten => ("note_written", Ms),
+    Typed => ("typed", Ms),
+    Args => ("args", Ms),
+    MemoryTable => ("memory_table", Ms),
+    MemoryTables => ("memory_tables", Count),
+    MoreRecords => ("more_records", Ms),
+    Texbuf => ("texbuf", Ms),
+    FrameCpuLead => ("frame_cpu_lead", Count),
+    FrameAdmitted => ("frame_admitted", Count),
+    FrameRetired => ("frame_retired", Count),
+    FrameAdmissionFull => ("frame_admission_full", Count),
+    FrameAdmission => ("frame_admission", Ms),
+    FrameInputSamples => ("frame_input_samples", Count),
+    FrameInputToPresent => ("input_to_cpu_present", Ms),
 }
 
 impl Metric {

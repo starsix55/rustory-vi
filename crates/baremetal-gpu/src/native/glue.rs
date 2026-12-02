@@ -839,13 +839,14 @@ enum Job {
         queue: usize,
         lists: Vec<(usize, Option<MetalList>)>,
         drew: Option<DrewBatch>,
+        frame: Vec<baremetal_core::frame_overlap::Lease>,
     },
     /// The list was reset or released: its kept recording goes.
     ForgetList(usize),
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
     Wait { queue: usize, fence: usize, initial: u64, value: u64 },
     QueueReleased(usize),
-    Present { queue: usize, keys: Vec<usize> },
+    Present { queue: usize, keys: Vec<usize>, lease: Option<baremetal_core::frame_overlap::Lease> },
     /// Answered once every job before it has run.
     Flush(std::sync::mpsc::Sender<()>),
 }
@@ -989,11 +990,11 @@ fn flush(w: &Fifo<Queued>) {
 
 fn run_job(job: Job) {
     match job {
-        Job::Submit { queue, lists, drew } => KEPT.with_borrow_mut(|kept| {
+        Job::Submit { queue, lists, drew, frame } => KEPT.with_borrow_mut(|kept| {
             let (keys, replaced) = kept.store(lists);
             replaced.into_iter().for_each(super::list_local::retire_list);
             let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
-            submit_now(queue as This, &Lists::Owned(&recordings), drew);
+            submit_now(queue as This, &Lists::Owned(&recordings), drew, &frame);
         }),
         Job::ForgetList(list) => {
             if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
@@ -1015,8 +1016,8 @@ fn run_job(job: Job) {
         Job::QueueReleased(queue) => {
             with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
         }
-        Job::Present { queue, keys } => {
-            let presented = present_now(queue, &keys);
+        Job::Present { queue, keys, lease } => {
+            let presented = present_now(queue, &keys, lease);
             super::textures::maybe_log_watch_trace(false);
             super::ab::present(presented, &SUBMIT_ORDER);
         }
@@ -1100,7 +1101,8 @@ impl Lists<'_> {
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
 /// `ExecuteCommandLists`.
-pub(crate) fn submit(queue: This, lists: &[This]) {
+pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
+    let frame = baremetal_core::frame_overlap::submission_leases(token);
     frame_time::count(Metric::Submits, 1);
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
@@ -1127,11 +1129,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             .collect();
         // What these draws wrote is applied at the top of `submit_now` without locking `TITLE` here.
         let drew = take_drew_for_submit();
-        enqueue(w, Job::Submit { queue: queue as usize, lists: taken, drew });
+        enqueue(w, Job::Submit { queue: queue as usize, lists: taken, drew, frame });
         return;
     }
     let drew = take_drew_for_submit();
-    submit_now(queue, &Lists::Live(lists), drew);
+    submit_now(queue, &Lists::Live(lists), drew, &frame);
 }
 
 /// A list's kept recording goes when the list is reset or released.
@@ -1157,7 +1159,12 @@ fn apply_drew_batch(t: &mut MetalTitle, batch: Option<DrewBatch>) {
     }
 }
 
-fn submit_now(queue: This, lists: &Lists, mut drew: Option<DrewBatch>) {
+fn submit_now(
+    queue: This,
+    lists: &Lists,
+    mut drew: Option<DrewBatch>,
+    frame: &[baremetal_core::frame_overlap::Lease],
+) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -1296,10 +1303,13 @@ fn submit_now(queue: This, lists: &Lists, mut drew: Option<DrewBatch>) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
-        let segments = {
+        let mut segments = {
             let _t = Timer::new(Metric::SubmitPrepTitle);
             segments(t)
         };
+        for (list, _) in &mut segments {
+            list.frame_leases.extend_from_slice(&frame);
+        }
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -2482,8 +2492,15 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
-pub(crate) fn present(queue: This, planes: &[This]) {
-    let Some(&resource) = planes.first() else { return };
+pub(crate) fn present(queue: This, planes: &[This], token: u64) {
+    let lease = baremetal_core::frame_overlap::present_lease(token);
+    crate::frame::note_present_submission(token);
+    let Some(&resource) = planes.first() else {
+        if let Some(lease) = &lease {
+            lease.seal();
+        }
+        return;
+    };
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2517,22 +2534,35 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
     if let Some(w) = submit_worker() {
         drop(present);
-        enqueue(w, Job::Present { queue: queue as usize, keys });
+        enqueue(w, Job::Present { queue: queue as usize, keys, lease });
     } else {
-        let presented = present_now(queue as usize, &keys);
+        let presented = present_now(queue as usize, &keys, lease);
         drop(present);
         super::textures::maybe_log_watch_trace(false);
         super::ab::present(presented, &SUBMIT_ORDER);
     }
 }
 
-fn present_now(queue: usize, keys: &[usize]) -> bool {
+fn present_now(
+    queue: usize,
+    keys: &[usize],
+    lease: Option<baremetal_core::frame_overlap::Lease>,
+) -> bool {
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
-        t.present(queue, keys)
+        if let Some(lease) = &lease {
+            lease.with_present_keys(keys.iter().copied(), |leased| {
+                t.present(queue, leased, Some(lease.clone()))
+            })
+        } else {
+            t.present(queue, keys, None)
+        }
     });
+    if let Some(lease) = &lease {
+        lease.seal();
+    }
     let presented = matches!(&shown, Some(Ok(true)));
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),

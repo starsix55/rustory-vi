@@ -2280,6 +2280,7 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    pub(super) frame_leases: Vec<baremetal_core::frame_overlap::Lease>,
     state: State<B>,
 }
 
@@ -2299,6 +2300,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             #[cfg(target_os = "macos")]
             writes_texture_memory: false,
             notes: Vec::new(),
+            frame_leases: Vec::new(),
             state: State {
                 compute: None,
                 graphics: None,

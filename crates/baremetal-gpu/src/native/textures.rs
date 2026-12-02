@@ -947,6 +947,8 @@ struct BackTarget {
     mapped_at: u64,
 }
 
+type PendingBack<F> = (Rc<F>, u64, Vec<BackTarget>, Vec<baremetal_core::frame_overlap::Lease>);
+
 /// Textures compute work wrote, to be copied back into title memory once it completes
 /// (`BAREMETAL_TEXTURE_BACK=1`). Host textures are the GPU's own, so without this the title's CPU
 /// reads what was there before (VIctory-macOS issue #46: boats sink).
@@ -957,7 +959,7 @@ pub(super) struct Back<B: PresentBackend + super::host::DescriptorBackend> {
     /// A fence of ours per title queue, and the last value queued on it.
     fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     /// Submissions not yet copied back: reached when the fence has the value.
-    pending: Vec<(Rc<B::Fence>, u64, Vec<BackTarget>)>,
+    pending: Vec<PendingBack<B::Fence>>,
     mode: BackMode,
     /// Textures already logged.
     logged: std::collections::HashSet<usize>,
@@ -1013,6 +1015,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     pub(super) fn submitted(
         &mut self, host: &NativeHost<B>, textures: &Textures<B>,
         signal: Option<(Rc<B::Fence>, u64)>,
+        leases: Vec<baremetal_core::frame_overlap::Lease>,
     ) {
         let written = host.take_written();
         let Some((fence, value)) = signal else { return };
@@ -1035,7 +1038,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
             })
         }).collect();
         if !targets.is_empty() {
-            self.pending.push((fence, value, targets));
+            self.pending.push((fence, value, targets, leases));
         }
     }
 }
@@ -2099,11 +2102,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Copies back what completed submissions wrote.
     pub(super) fn copy_back(&mut self) {
         let mut done = Vec::new();
+        let mut leases = Vec::new();
         let backend = &self.host.backend;
-        self.back.pending.retain(|(fence, value, keys)| {
+        self.back.pending.retain(|(fence, value, keys, frames)| {
             let reached = backend.completed(fence) >= *value;
             if reached {
                 done.extend(keys.iter().copied());
+                leases.extend_from_slice(frames);
             }
             !reached
         });
@@ -2117,6 +2122,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.write_back(target);
         }
         self.stats.copy_back_time += start.elapsed();
+        drop(leases);
     }
 
     /// Retiles a completed GPU write into the title mapping that was named at submission.
