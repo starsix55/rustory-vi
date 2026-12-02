@@ -339,6 +339,8 @@ super::switches! {
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion";
+    MEMWATCH: Int = "unset", Gpu, Diagnostic, Value,
+        "Seconds between one lock-free memory sample line (footprint, Metal, wired, pools, held queues); 0 or a non-number means 10 (#196)";
     METAL_TEXTURE_BUDGET_MB: String = "auto", Gpu, Stable, Value,
         "MiB of cached Metal textures; 0 disables the limit, auto or an invalid value uses physical RAM (#745)";
     MIRROR_BATCH: Bool = "on", Gpu, KillSwitch, UnlessZero,
