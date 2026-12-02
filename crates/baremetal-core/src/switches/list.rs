@@ -29,6 +29,8 @@ super::switches! {
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
+    LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 spills only ABI-visible registers at calls; full spill where unsafe (#745, expires 2026-12-30)";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
