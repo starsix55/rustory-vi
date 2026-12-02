@@ -5,7 +5,7 @@
 //! Title addresses are kept as addresses: they resolve to GPU buffers when the list is submitted, by
 //! which time the pool observer has told us about every mapping the title made.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use baremetal_backend::backend::{RootLayout, RootParam};
 use baremetal_backend::resources::{
@@ -28,27 +28,52 @@ pub struct PendingTyped {
     typed_count: usize,
     explicit_count: usize,
     /// The batch leaves typed candidates ordered even after their pending bits are drained.
-    batch_ordered: Option<BTreeSet<usize>>,
+    batch_typed: Option<Vec<u64>>,
 }
 
 impl PendingTyped {
     pub(super) fn new(track_batch: bool) -> Self {
-        Self { batch_ordered: track_batch.then(BTreeSet::new), ..Self::default() }
+        Self { batch_typed: track_batch.then(Vec::new), ..Self::default() }
     }
 
-    pub(super) fn batch_ordered(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
-        self.batch_ordered.iter().flat_map(move |slots| slots.range(range.clone()).copied())
+    pub(super) fn batch_ordered(&self, range: std::ops::Range<usize>) -> Vec<usize> {
+        let mut out = Vec::new();
+        let Some(bits) = &self.batch_typed else {
+            return out;
+        };
+        let end = range.end.min(bits.len() * 64);
+        if range.start >= end {
+            return out;
+        }
+        let (first_w, last_w) = (range.start >> 6, (end - 1) >> 6);
+        for w in first_w..=last_w {
+            let lo = if w == first_w { range.start & 63 } else { 0 };
+            let hi = if w == last_w { ((end - 1) & 63) + 1 } else { 64 };
+            let hi_mask = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
+            let mask = hi_mask & !((1u64 << lo) - 1);
+            let mut active = bits[w] & mask;
+            while active != 0 {
+                let b = active.trailing_zeros() as usize;
+                active &= active - 1;
+                out.push(w * 64 + b);
+            }
+        }
+        out
     }
 
     pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
-        if let Some(slots) = &mut self.batch_ordered {
+        let word = index >> 6;
+        let bit = 1u64 << (index & 63);
+        if let Some(bits) = &mut self.batch_typed {
             if is_typed {
-                slots.insert(index);
-            } else {
-                slots.remove(&index);
+                if word >= bits.len() {
+                    bits.resize(word + 1, 0);
+                }
+                bits[word] |= bit;
+            } else if word < bits.len() {
+                bits[word] &= !bit;
             }
         }
-        let word = index >> 6;
         if !is_typed && word >= self.typed.len() {
             return;
         }
@@ -56,7 +81,6 @@ impl PendingTyped {
             self.typed.resize(word + 1, 0);
             self.explicit.resize(word + 1, 0);
         }
-        let bit = 1u64 << (index & 63);
         let was_typed = (self.typed[word] & bit) != 0;
         if is_typed && !was_typed {
             self.typed[word] |= bit;
@@ -435,9 +459,9 @@ impl std::ops::Deref for TitleViews {
 /// may be stale: an entry counts only while `of` still names the texture).
 pub struct Shown {
     of: Entries<usize>,
-    entries: std::collections::HashMap<usize, Vec<usize>>,
+    entries: super::FxMap<usize, Vec<usize>>,
     /// The entries cleared when a texture was released, by its object's address.
-    gone: std::collections::HashMap<usize, Vec<usize>>,
+    gone: super::FxMap<usize, Vec<usize>>,
 }
 
 impl Shown {
@@ -450,7 +474,7 @@ impl Shown {
 /// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
 pub struct OwnShown {
     of: Entries<usize>,
-    entries: std::collections::HashMap<usize, Vec<usize>>,
+    entries: super::FxMap<usize, Vec<usize>>,
 }
 
 impl OwnShown {

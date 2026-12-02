@@ -295,15 +295,15 @@ pub struct NativeHost<B: DescriptorBackend> {
     args_memo_on: bool,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
-    mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
+    mirror_misses: RefCell<super::FxMap<[u8; 12], mirror_cache::Miss>>,
     #[cfg(target_os = "macos")]
-    cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
-    mirror_cache: RefCell<HashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    cache_working: RefCell<(u64, super::FxSet<[u8; 12]>)>,
+    mirror_cache: RefCell<super::FxMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
     /// A buffer over each pool, made the first time the GPU needs it.
-    buffers: RefCell<HashMap<usize, Rc<B::Buffer>>>,
+    buffers: RefCell<super::FxMap<usize, Rc<B::Buffer>>>,
     /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
     aliases: TitleAliases<B::Buffer>,
     /// New small and large wraps since the alias cache was last trimmed.
@@ -317,7 +317,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
-    resources: RefCell<HashMap<usize, Res<Rc<B::Texture>>>>,
+    resources: RefCell<super::FxMap<usize, Res<Rc<B::Texture>>>>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
     own: OwnBuffers<B::Buffer>,
@@ -331,15 +331,15 @@ pub struct NativeHost<B: DescriptorBackend> {
     resources_epoch: std::cell::Cell<u64>,
     /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
     /// a re-registration always gets a fresh nonzero version, even at the same title address.
-    resource_versions: RefCell<HashMap<usize, u64>>,
+    resource_versions: RefCell<super::FxMap<usize, u64>>,
     /// Textures made without their top levels (`BAREMETAL_TEXTURE_DROP_TOP_MIP`): key to
     /// (levels dropped, levels the host texture has).
-    dropped: RefCell<HashMap<usize, (usize, usize)>>,
+    dropped: RefCell<super::FxMap<usize, (usize, usize)>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
     contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
-    spans: RefCell<HashMap<(usize, usize), Span<B>>>,
+    spans: RefCell<super::FxMap<(usize, usize), Span<B>>>,
     /// Span buffers whose range the title has mapped differently since, with the submission
     /// count they were replaced at and the backend's work mark then. The heap entries that showed
     /// one are written again at the next submission ([`Self::refresh_spans`]); the buffer is kept
@@ -728,7 +728,7 @@ impl Nothing {
     }
 
     /// Why `view`, which `decode` made nothing of, did not decode.
-    fn undecoded<T>(view: &crate::descriptor::View, resources: &HashMap<usize, Res<T>>) -> Self {
+    fn undecoded<T, S: std::hash::BuildHasher>(view: &crate::descriptor::View, resources: &HashMap<usize, Res<T>, S>) -> Self {
         use crate::descriptor::View;
         match view {
             View::Shader(r, _) | View::Unordered(r, ..) if !resources.contains_key(r) => Nothing::Unregistered,
@@ -3062,15 +3062,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// [`Self::forget_entry`] without the stamp.
     fn forget_views(heap: &NativeHeap<B>, index: usize) {
-        heap.spanned.borrow_mut().remove(&index);
+        {
+            let mut m = heap.spanned.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
         {
             let mut unmapped = heap.unmapped.borrow_mut();
             if !unmapped.is_empty() { unmapped.remove(&index); }
         }
         heap.shows_own(index, None);
-        heap.twin_uavs.borrow_mut().remove(&index);
-        heap.twin_srvs.borrow_mut().remove(&index);
-        heap.depth_srvs.borrow_mut().remove(&index);
+        {
+            let mut m = heap.twin_uavs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+        {
+            let mut m = heap.twin_srvs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+        {
+            let mut m = heap.depth_srvs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
     }
 
     /// Whether `heap`'s descriptor records can be read with plain loads now: memory the heap
@@ -3106,9 +3118,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// (as [`Self::address_words`] and [`Self::stride_word`] give them). It writes nothing,
     /// takes no lock and reads no title object, so a table's records are classified together
     /// under one lock of the view table.
-    fn classify(
+    fn classify<S: std::hash::BuildHasher>(
         view: Result<std::borrow::Cow<'_, crate::descriptor::View>, crate::descriptor::RecordError>,
-        resources: &HashMap<usize, Res<Rc<B::Texture>>>,
+        resources: &HashMap<usize, Res<Rc<B::Texture>>, S>,
     ) -> Quick {
         let view = match view {
             Ok(ref view) => view.as_ref(),
@@ -3307,10 +3319,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
             return Ok(false);
         }
-        Self::forget_entry(heap, index);
         let miss = match self.cached_mirror(heap, index, record, memory, epoch) {
             Ok(()) => return Ok(true), Err(reason) => reason,
         };
+        Self::forget_entry(heap, index);
         let (view, nothing) = match crate::descriptor::view_records().get(record) {
             Ok(view) => (Some(view.into_owned()), Nothing::Unknown),
             Err(e) => (None, Nothing::of(e)),
@@ -3582,6 +3594,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        use crate::descriptor::View;
         let mut written = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
@@ -3597,29 +3610,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(n) => *at..(*at + n).min(h.count),
                 None => Self::table_span(h, slot, *at, binding),
             };
-            let words = |r: [u8; 12]| -> [u32; 3] {
-                std::array::from_fn(|k| u32::from_le_bytes(r[4 * k..][..4].try_into().expect("4 bytes")))
-            };
             // Plain loads where the heap's memory is known readable, as `remirror_tables` does:
             // no system call a table and dispatch.
-            let records: Vec<[u32; 3]> = if self.records_readable(h) {
-                let step = Self::step(h.kind);
-                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
-                span.map(|index| words(unsafe { record_loaded(h.start + index as u64 * step) })).collect()
+            let loaded = self.records_readable(h);
+            let records = if loaded {
+                Vec::new()
             } else {
                 #[cfg(target_os = "macos")]
                 let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                Self::table_records(h, span).into_iter().map(words).collect()
+                Self::table_records(h, span.clone())
             };
-            for view in crate::descriptor::views_of(&records).into_iter().flatten() {
-                match view {
-                    crate::descriptor::View::Unordered(r, ..) => written.push(r),
-                    crate::descriptor::View::Placed(true, res, d) if res[0] > 1 => {
-                        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-                        written.push(super::textures::placed_key(address, &res));
+            let step = Self::step(h.kind);
+            // Decoded in place under one lock of the view table: only the written keys are kept.
+            let views = crate::descriptor::view_records();
+            let mut note = |record: [u8; 12]| {
+                if let Ok(v) = views.get(record) {
+                    match &*v {
+                        View::Unordered(r, ..) => written.push(*r),
+                        View::Placed(true, res, d) if res[0] > 1 => {
+                            let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                            written.push(super::textures::placed_key(address, res));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+            };
+            if loaded {
+                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
+                span.for_each(|index| note(unsafe { record_loaded(h.start + index as u64 * step) }));
+            } else {
+                records.into_iter().for_each(note);
             }
         }
         if let Some(back) = self.written.borrow_mut().as_mut() {

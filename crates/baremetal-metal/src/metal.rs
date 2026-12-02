@@ -49,13 +49,13 @@ pub struct Metal {
     /// resident again for each one.
     pub(crate) request_residency: bool,
     /// Command buffers `submit_passes` committed.
-    pub(crate) committed: std::cell::Cell<u64>,
+    pub(crate) committed: std::sync::Arc<AtomicU64>,
     /// Pipeline state pointer to name, kept only when tracing.
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
     pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
-    pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    pub(crate) pipe_names: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, String>>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
     /// The sample buffer of the command buffer `submit_passes` is encoding, when timed.
@@ -67,7 +67,7 @@ pub struct Metal {
     pub(crate) gates:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
-    pub(crate) gate_dispatches: std::cell::Cell<u64>,
+    pub(crate) gate_dispatches: std::sync::Arc<AtomicU64>,
     /// `BAREMETAL_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
     /// largest record each let run and each stopped (`gfx.rs`, `GATE`), logged once a second.
     #[allow(clippy::type_complexity)]
@@ -87,6 +87,12 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// Incremented whenever a new sampler enters `samplers` so sampler heaps know when to refresh
+    /// cached sealed generations.
+    pub(crate) samplers_epoch: std::cell::Cell<u64>,
+    /// `true` on worker-owned `Metal` views spun up by `Metal::for_worker` (prevents `Drop`
+    /// self-drain).
+    pub(crate) is_worker: bool,
     /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
     /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
     pub(crate) default_depth: crate::gfx::DepthState,
@@ -195,7 +201,7 @@ impl Metal {
     /// How many dispatches have gated `ExecuteIndirect` records so far: one for each record of a
     /// compute pass, one for all the records of a render pass.
     pub fn gate_dispatches(&self) -> u64 {
-        self.gate_dispatches.get()
+        self.gate_dispatches.load(Ordering::Relaxed)
     }
 
     pub fn residency_counts(&self) -> ResidencyCounts {
@@ -230,11 +236,60 @@ pub(crate) fn queue_made() {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct QueueFlag(std::sync::atomic::AtomicBool);
+
+impl QueueFlag {
+    pub(crate) fn new(value: bool) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(value))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set(&self, value: bool) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    pub(crate) fn load(&self, order: Ordering) -> bool {
+        self.0.load(order)
+    }
+
+    pub(crate) fn swap(&self, value: bool, order: Ordering) -> bool {
+        self.0.swap(value, order)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct QueueOrder(AtomicU64);
+
+impl QueueOrder {
+    pub(crate) fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set(&self, value: u64) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    pub(crate) fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    pub(crate) fn fetch_add(&self, delta: u64, order: Ordering) -> u64 {
+        self.0.fetch_add(delta, order)
+    }
+}
+
+#[derive(Clone)]
 pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Whether the host orders its work: residency sets are in use (the heaps' own, and the
     /// pool's once it was added to the queue).
-    pub(crate) std::cell::Cell<bool>,
+    pub(crate) std::sync::Arc<QueueFlag>,
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
@@ -242,13 +297,14 @@ pub struct Queue(
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    pub(crate) std::cell::Cell<u64>,
+    pub(crate) std::sync::Arc<QueueOrder>,
 );
+#[derive(Clone)]
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
     #[allow(dead_code)]
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    std::sync::Mutex<FenceState>,
+    std::sync::Arc<std::sync::Mutex<FenceState>>,
 );
 
 struct FenceEpoch {
@@ -327,10 +383,10 @@ impl Fence {
         });
         Fence(
             event,
-            std::sync::Mutex::new(FenceState {
+            std::sync::Arc::new(std::sync::Mutex::new(FenceState {
                 epochs,
                 carry_waiters: Vec::new(),
-            }),
+            })),
         )
     }
 
@@ -406,6 +462,7 @@ impl Fence {
         Some((ep.event.clone(), raw))
     }
 }
+#[derive(Clone)]
 pub struct Pipeline(
     pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The shader's static samplers, which its argument buffer points at.
@@ -441,6 +498,12 @@ pub struct Buffer {
     /// Long-lived title pools can join the queue residency set. Host tables
     /// stay encoder-named so each command buffer retains their allocation.
     pub(crate) pool: bool,
+    /// The Metal retain keeps the underlying allocation or deallocator lease alive across
+    /// threads without an external `work_done` host lease.
+    pub(crate) packet_owned: bool,
+    /// `true` on worker snapshots whose backing buffer is already resident in `pool_set` so
+    /// `names()` keeps skipping `useResource` without cloning `MTLResidencySet` into `Drop`.
+    pub(crate) already_resident: bool,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
     /// send per heap entry otherwise.
     pub(crate) gpu: std::cell::Cell<u64>,
@@ -466,7 +529,7 @@ impl Drop for Buffer {
 
 impl Buffer {
     pub(crate) fn is_resident(&self) -> bool {
-        self.resident.borrow().is_some()
+        self.already_resident || self.resident.borrow().is_some()
     }
 }
 
@@ -616,6 +679,8 @@ impl Metal {
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
             samplers: Default::default(),
+            samplers_epoch: Default::default(),
+            is_worker: false,
             default_depth,
             texbuf_window: baremetal_core::env_on("BAREMETAL_TEXBUF_WINDOW"),
             texbuf_aligns: Default::default(),
@@ -623,6 +688,53 @@ impl Metal {
             texture_readers: Default::default(),
             texture_upload_ring: Default::default(),
         })
+    }
+
+    /// Worker-local view sharing thread-safe Metal handles and atomic counters while giving the
+    /// `"baremetal metal encode"` thread its own non-shared encoder caches.
+    pub(crate) fn for_worker(&self) -> Self {
+        let archive = std::cell::OnceCell::new();
+        let _ = archive.set(self.archive().cloned());
+        Self {
+            dev: self.dev.clone(),
+            msc: self.msc.clone(),
+            residency_sets: self.residency_sets,
+            pool_sets: self.pool_sets,
+            pool_set: Default::default(),
+            counts: Default::default(),
+            archive,
+            compiling: Default::default(),
+            compiling_render: Default::default(),
+            trace_fails: self.trace_fails,
+            encoder_status: self.encoder_status,
+            passes_per_buffer: self.passes_per_buffer,
+            fold_render_clears: self.fold_render_clears,
+            request_residency: self.request_residency,
+            committed: self.committed.clone(),
+            trace_enc: Default::default(),
+            trace_args: Default::default(),
+            ambient: Default::default(),
+            pipe_names: self.pipe_names.clone(),
+            pass_timing: None,
+            samples: Default::default(),
+            gate: Default::default(),
+            gates: Default::default(),
+            gate_dispatches: self.gate_dispatches.clone(),
+            gate_stats: None,
+            cb_pipes: Default::default(),
+            fill_notes: Default::default(),
+            cb_fills: Default::default(),
+            kept_until_done: Default::default(),
+            samplers: Default::default(),
+            samplers_epoch: Default::default(),
+            is_worker: true,
+            default_depth: self.default_depth.clone(),
+            texbuf_window: self.texbuf_window,
+            texbuf_aligns: Default::default(),
+            texture_use_generation: Default::default(),
+            texture_readers: self.texture_readers.clone(),
+            texture_upload_ring: Default::default(),
+        }
     }
 
     /// A test backend with both a Metal device and a working shader converter.
@@ -662,7 +774,7 @@ impl Metal {
 
     /// Command buffers committed for submissions so far.
     pub fn command_buffers(&self) -> u64 {
-        self.committed.get()
+        self.committed.load(Ordering::Relaxed)
     }
 
     /// All residency through `MTLResidencySet` (`true`: the heaps' sets and the pool's on the
@@ -690,6 +802,14 @@ impl Metal {
     /// resident at once, in bytes (`recommendedMaxWorkingSetSize`).
     pub fn recommended_working_set(&self) -> u64 {
         self.dev.recommendedMaxWorkingSetSize()
+    }
+}
+
+impl Drop for Metal {
+    fn drop(&mut self) {
+        if !self.is_worker {
+            crate::gfx::encode_worker::drain();
+        }
     }
 }
 
@@ -982,7 +1102,12 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(
+            q,
+            std::sync::Arc::new(QueueFlag::new(ordered)),
+            order,
+            std::sync::Arc::new(QueueOrder::new(0)),
+        ))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -1037,6 +1162,8 @@ impl ComputeBackend for Metal {
             buf,
             base: ptr,
             pool: true,
+            packet_owned: false,
+            already_resident: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1075,6 +1202,8 @@ impl ComputeBackend for Metal {
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
+            packet_owned: true,
+            already_resident: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1111,6 +1240,8 @@ impl ComputeBackend for Metal {
                 // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
                 // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
                 pool: false,
+                packet_owned: true,
+                already_resident: false,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
@@ -1138,6 +1269,8 @@ impl ComputeBackend for Metal {
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
+            packet_owned: false,
+            already_resident: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1155,6 +1288,8 @@ impl ComputeBackend for Metal {
             buf,
             base,
             pool: false,
+            packet_owned: true,
+            already_resident: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1167,6 +1302,12 @@ impl ComputeBackend for Metal {
             return Ok(());
         }
         crate::run_guard::check(&self.dev, 0)?;
+        let queue_unattached = !queue.1.load(Ordering::Acquire);
+        let any_new = buffers.iter().any(|b| b.pool && !b.is_resident());
+        if !queue_unattached && !any_new {
+            return Ok(());
+        }
+        crate::gfx::encode_worker::drain();
         let set = {
             let mut slot = self.pool_set.borrow_mut();
             match &*slot {
@@ -1195,7 +1336,7 @@ impl ComputeBackend for Metal {
         if joined {
             set.commit();
         }
-        if !queue.1.replace(true) {
+        if !queue.1.swap(true, Ordering::AcqRel) {
             queue.0.addResidencySet(&set);
             self.count(|c| c.queues += 1);
         }
@@ -1214,7 +1355,10 @@ impl ComputeBackend for Metal {
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
-            self.pipe_names.borrow_mut().insert(key, name.to_string());
+            self.pipe_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, name.to_string());
         }
     }
 
@@ -1259,6 +1403,7 @@ impl ComputeBackend for Metal {
     }
 
     fn signal(&self, fence: &Fence, value: u64) {
+        crate::gfx::encode_worker::drain();
         let mut s = fence.1.lock().unwrap_or_else(|e| e.into_inner());
         s.gc_and_completed();
         let can_advance_in_place = s.epochs.len() == 1
@@ -1312,6 +1457,7 @@ impl ComputeBackend for Metal {
     }
 
     fn wait(&self, fence: &Fence, value: u64, timeout_ms: u64) -> bool {
+        crate::gfx::encode_worker::drain();
         let Some((event, raw)) = fence.encode_wait(value) else {
             return true;
         };
@@ -1319,6 +1465,7 @@ impl ComputeBackend for Metal {
     }
 
     fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
+        crate::gfx::encode_worker::drain();
         let Some((event, raw)) = fence.encode_wait(value) else {
             return Some(Box::new(|_| true));
         };

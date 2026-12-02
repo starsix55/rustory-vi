@@ -1162,6 +1162,7 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
             .collect()
     }
 
+    #[cfg(test)]
     fn views_of(&self, records: &[[u32; 3]]) -> Vec<Option<View>> {
         let needs_table = records
             .iter()
@@ -1379,12 +1380,6 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
 #[cfg(windows)]
 fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
     VIEWS.views_current(records)
-}
-
-/// For each record (tag, index, generation): the view it names if that is current, as [`view`]
-/// would find it at the record's slot (one shared lock at most).
-pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
-    VIEWS.views_of(records)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

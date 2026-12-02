@@ -222,16 +222,41 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, c.stride, c.image_word);
         }
-        if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
+        {
+            let mut unmapped = heap.unmapped.borrow_mut();
+            if !unmapped.is_empty() { unmapped.remove(&index); }
+        }
+        heap.shows_own(index, None);
+        if let Some(span) = c.span {
+            heap.spanned.borrow_mut().insert(index, span);
+        } else {
+            let mut spanned = heap.spanned.borrow_mut();
+            if !spanned.is_empty() { spanned.remove(&index); }
+        }
         if let Some(title) = c.title {
             heap.title_views.borrow_mut().insert(index, title);
         } else {
             let mut title = heap.title_views.borrow_mut();
             if !title.is_empty() { title.remove(&index); }
         }
-        if let Some(key) = c.twin_uav { heap.twin_uavs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key); }
-        if let Some(key) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key); }
+        if let Some(key) = c.twin_uav {
+            heap.twin_uavs.borrow_mut().insert(index, key);
+        } else {
+            let mut m = heap.twin_uavs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+        if let Some(key) = c.twin_srv {
+            heap.twin_srvs.borrow_mut().insert(index, key);
+        } else {
+            let mut m = heap.twin_srvs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+        if let Some(key) = c.depth_srv {
+            heap.depth_srvs.borrow_mut().insert(index, key);
+        } else {
+            let mut m = heap.depth_srvs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
         heap.shows(index, c.image);
         heap.typed_pending.borrow_mut().set(index, c.pending.0, c.pending.1);
         heap.mark_mirrored(index, (*c.stamp).clone());

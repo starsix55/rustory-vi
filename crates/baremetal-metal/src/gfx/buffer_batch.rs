@@ -58,9 +58,11 @@ impl Metal {
         if heap.set.is_some() {
             if change.added || change.retired {
                 heap.dirty.set(true);
+                heap.invalidate_sealed();
             }
             if retired_views > 0 {
                 heap.views_dirty.set(true);
+                heap.invalidate_sealed();
             }
             if (change.retired || retired_views > 0) && full {
                 if heap.dirty.get() {
@@ -69,6 +71,8 @@ impl Metal {
                     heap.flush_retired_views(self);
                 }
             }
+        } else {
+            heap.invalidate_sealed();
         }
     }
 
@@ -94,15 +98,20 @@ impl Metal {
         );
         if (!ro.is_empty() && ro.remove(&index)) || change.added || change.retired {
             heap.slices_dirty.set(true);
+            heap.invalidate_sealed();
+        } else if heap.set.is_none() {
+            heap.invalidate_sealed();
         }
         let retired_views = state.retired_views();
         let mut flush = false;
         if heap.set.is_some() {
             if change.added || change.retired {
                 heap.dirty.set(true);
+                heap.invalidate_sealed();
             }
             if retired_views > 0 {
                 heap.views_dirty.set(true);
+                heap.invalidate_sealed();
             }
             flush = (change.retired || retired_views > 0)
                 && state.retired() + retired_views > RETIRED_OBJECTS;

@@ -128,7 +128,10 @@ const CONSTANT_DWORD3: u32 = 0x0002_403C;
 /// [`buffer_view_words`] for `view`, when it is a buffer view (as [`decode`] takes them); a view
 /// of a whole buffer is raw, and a constant buffer view has the console's own words
 /// ([`constant_words`]).
-pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<[u32; 4]> {
+pub(super) fn buffer_words<T, S: std::hash::BuildHasher>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>, S>,
+) -> Option<[u32; 4]> {
     let raw = |addr: u64, size: u64| {
         let size = size.min(u64::from(u32::MAX)) as u32;
         [addr as u32, (addr >> 32) as u32 & 0xFFFF, size, buffer_dword3(true)]
@@ -338,7 +341,7 @@ fn note_unmapped(dxgi: u32, pc: u32) {
 /// buffer, else its format's element size; at least 1), with `VIEW_INTEGER` (and `VIEW_SIGNED`)
 /// for an integer format. Images have a zero stride with their component-kind bits; anything
 /// else decoded without a buffer has 0. A computed buffer index with zero stride reads null.
-pub(super) fn stride_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> u32 {
+pub(super) fn stride_word<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> u32 {
     use baremetal_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
     // Images carry only component-kind bits, never a buffer stride. Packed image stores
     // use these bits to distinguish integer channels from floats and normalized channels.
@@ -414,9 +417,9 @@ pub(super) fn swizzle(mapping: u32) -> [u8; 4] {
 
 /// Image metadata at `HEAP_VIEWS + i`: an SRV's explicit minimum LOD clamp, or a 3D
 /// UAV's W range. Other descriptors write zero.
-pub(super) fn image_word<T>(
+pub(super) fn image_word<T, S: std::hash::BuildHasher>(
     view: &View,
-    resources: &HashMap<usize, Res<T>>,
+    resources: &HashMap<usize, Res<T>, S>,
     dropped: impl FnOnce(usize) -> usize,
 ) -> u32 {
     let steps = baremetal_shader::emit::VIEW_MIN_LOD_STEPS as f32;
@@ -545,7 +548,7 @@ fn texture_view(
     })
 }
 
-pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<Decoded> {
+pub(super) fn decode<T, S: std::hash::BuildHasher>(view: &View, resources: &HashMap<usize, Res<T>, S>) -> Option<Decoded> {
     let buffer_base = |r: &usize| match resources.get(r)? {
         Res::Buffer(addr, _) => Some(*addr),
         Res::Texture(_) => None,
@@ -722,9 +725,9 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
 /// The `texture_buffer` `(format, writable, explicit)` of `view` when shaders may access it with
 /// `buffer_load_format_*` / `buffer_store_format_*` (`explicit` is `true` for typed buffer views
 /// with `stride == 0`, `false` for 4-, 8-, and 16-byte structured buffer views).
-pub(super) fn typed_buffer<T>(
+pub(super) fn typed_buffer<T, S: std::hash::BuildHasher>(
     view: &View,
-    resources: &HashMap<usize, Res<T>>,
+    resources: &HashMap<usize, Res<T>, S>,
 ) -> Option<(Format, bool, bool)> {
     let buffer = |r: &usize| matches!(resources.get(r), Some(Res::Buffer(..)));
     let (dxgi, stride, flags, writable) = match view {

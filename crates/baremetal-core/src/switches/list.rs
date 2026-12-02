@@ -565,6 +565,10 @@ super::switches! {
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
+    METAL_COMPLETION_THREAD: Bool = "off", Metal, Experimental, OnlyOne,
+        "Moves CPU fence recovery and Metal resource retirement to one thread (#745, expires 2026-12-16)";
+    METAL_ENCODE_WORKER: Bool = "off", Metal, Experimental, OnlyOne,
+        "Encodes ready pass packets and their sealed heap generations on a dedicated worker thread (#745)";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
         "Folds a full clear into the next draw pass when the attachments and order match (#23, review by 2026-12-15)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,

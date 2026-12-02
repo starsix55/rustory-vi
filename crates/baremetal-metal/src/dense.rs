@@ -12,7 +12,32 @@
 //!   [`Dense::finish_commit`], which the caller runs only after the set was published, so a
 //!   pending removal always names a live object and its address cannot be reused meanwhile.
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+#[derive(Default)]
+struct FxHash(u64);
+
+impl Hasher for FxHash {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (value as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHash>>;
 
 const PAGE: usize = 4096;
 
@@ -58,7 +83,7 @@ pub(crate) struct Dense<R, V> {
     /// Slot 0 is never used: id 0 means "names nothing".
     allocations: Vec<Option<Allocation<R>>>,
     free: Vec<u32>,
-    ids: HashMap<usize, u32>,
+    ids: FxMap<usize, u32>,
     recent: [u32; RECENT],
     entries: usize,
     typed: usize,
@@ -88,7 +113,7 @@ impl<R, V> Dense<R, V> {
             len,
             allocations: vec![None],
             free: Vec::new(),
-            ids: HashMap::new(),
+            ids: FxMap::default(),
             recent: [0; RECENT],
             entries: 0,
             typed: 0,

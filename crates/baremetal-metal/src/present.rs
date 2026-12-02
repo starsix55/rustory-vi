@@ -425,6 +425,7 @@ impl PresentBackend for Metal {
         };
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
+            crate::gfx::encode_worker::drain();
             self.wait_texture_uploads(None);
             self.note_texture_use();
             let target = drawable.texture();

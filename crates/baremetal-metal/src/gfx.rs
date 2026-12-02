@@ -5,7 +5,9 @@
 //! (`IRDescriptorTableSetBuffer` / `SetTexture` / `SetSampler`, 24-byte entries), so no Apple header
 //! is needed at build time.
 
-use crate::backend::{ComputeBackend, HeapAccess, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
+use crate::backend::{ComputeBackend, HeapAccess, RootArgs, STAGE_FIRST, STAGE_FRAGMENT};
+#[cfg(test)]
+use crate::backend::Heaps;
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
@@ -13,6 +15,16 @@ use crate::resources::*;
 pub(crate) mod ambient;
 mod buffer_batch;
 mod clear_fold;
+mod completion;
+pub(crate) mod encode_worker;
+mod owned_packet;
+mod pass_heaps;
+mod sealed_heap;
+pub use owned_packet::OwnedPassPacket;
+use pass_heaps::{EncoderHeap, EncoderHeaps};
+pub use pass_heaps::SealedHeaps;
+pub(crate) use sealed_heap::ResidencySet;
+pub use sealed_heap::SealedHeap;
 #[cfg(test)]
 mod gate_barrier_tests;
 mod root_replay;
@@ -72,13 +84,12 @@ impl ComputeBufferAccess {
 
 /// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
 /// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &crate::backend::Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
+fn compute_buffer_accesses(heap: Option<EncoderHeap<'_>>, access: HeapAccess<'_>, out: &mut Vec<ComputeBufferAccess>) {
+    let Some(heap) = heap else { return };
+    let entries = heap.buffer().contents().as_ptr().cast::<[u64; 3]>();
+    for range in access.ranges {
+        for index in range.start..range.end.min(heap.count()) {
+            // SAFETY: the entry lies in the heap. TITLE or the generation lease excludes writes.
             let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
             let size = u64::from(metadata as u32);
             if start != 0 && size != 0 {
@@ -299,15 +310,13 @@ pub struct Heap {
     alloc_slices: RefCell<(Vec<RawRes>, Vec<RawRes>)>,
     slices_dirty: Cell<bool>,
     /// Residency set holding the heap buffer and everything its entries name.
-    set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    set: Option<std::sync::Arc<ResidencySet>>,
     /// Committed allocations, excluding the heap buffer (which stays until Drop).
     in_set: RefCell<HashSet<usize>>,
     dirty: Cell<bool>,
     /// Overwritten or cleared typed views waiting to be handed to `keep_until_done` without
     /// triggering a full residency-set reconcile when membership did not change.
     views_dirty: Cell<bool>,
-    /// The set asked to stay resident (`BAREMETAL_METAL_REQUEST_RESIDENCY`): it ends that when dropped.
-    requested: bool,
     /// MTLResidencySet does not retain allocations, even while a removal awaits commit.
     retired: RefCell<HashMap<usize, Res>>,
     retired_views: RefCell<Vec<TextureObject>>,
@@ -317,6 +326,13 @@ pub struct Heap {
     dense: Option<RefCell<crate::dense::Dense<Res, TextureObject>>>,
     /// Per-heap commits, including creation, for residency lifetime regression tests.
     set_commits: Cell<u64>,
+    /// Set once the ordered encoder binds this heap directly, preventing destructive one-shot
+    /// `seal_heap` reuse after publication.
+    published: Cell<bool>,
+    /// Cached `SealedHeap` generation for non-destructive live publishing across submissions.
+    cached_sealed: RefCell<Option<SealedHeap>>,
+    cached_samplers_epoch: Cell<u64>,
+    sealed_valid: Cell<bool>,
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
@@ -332,8 +348,8 @@ pub(crate) struct KeptEntry {
 pub(crate) type KeptQueue = Rc<RefCell<std::collections::VecDeque<KeptEntry>>>;
 
 pub(crate) struct RetiredHeap {
-    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
-    requested: bool,
+    // Must drop before `_buf` and allocations so `ResidencySet::drop` detaches everything first.
+    _set: std::sync::Arc<ResidencySet>,
     _buf: Retained<ProtocolObject<dyn MTLBuffer>>,
     _dense: Option<crate::dense::Dense<Res, TextureObject>>,
     _refs: HashMap<usize, Rc<HeapRef>>,
@@ -343,18 +359,15 @@ pub(crate) struct RetiredHeap {
     _in_set: HashSet<usize>,
 }
 
-impl Drop for RetiredHeap {
-    fn drop(&mut self) {
-        // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `_buf` and allocations are dropped.
-        let Some(_changes) = RESIDENCY.changes() else { return };
-        if self.requested {
-            crate::metal::residency_timed("end", Some(&self.set), || self.set.endResidency());
-        }
-        self.set.removeAllAllocations();
-        let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
-        crate::metal::residency_timed("heap_commit", Some(&self.set), || self.set.commit());
+/// Metal residency sets do not retain allocations. Detach them while their owners are still live.
+pub(super) fn retire_residency_set(set: &ProtocolObject<dyn MTLResidencySet>, requested: bool) {
+    let Some(_changes) = RESIDENCY.changes() else { return };
+    if requested {
+        crate::metal::residency_timed("end", Some(set), || set.endResidency());
     }
+    set.removeAllAllocations();
+    let _commit = Timer::counted(Metric::SetCommit, Metric::SetCommits);
+    crate::metal::residency_timed("heap_commit", Some(set), || set.commit());
 }
 
 /// Prepared Metal descriptor words and ownership, independent of any heap slot. Sampler IDs
@@ -372,6 +385,16 @@ impl Heap {
     #[inline]
     fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
         self.buf.as_ref().expect("live heap")
+    }
+
+    #[inline]
+    pub(super) fn invalidate_sealed(&self) {
+        self.sealed_valid.set(false);
+    }
+
+    #[cfg(test)]
+    fn raw_set(&self) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        self.set.as_ref().map(|s| s.raw.clone())
     }
 
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
@@ -393,6 +416,7 @@ impl Heap {
     fn commit_set(&self, metal: &Metal) {
         if let Some(set) = &self.set {
             let Some(_changes) = RESIDENCY.changes() else { return };
+            let _guard = set.lock.lock().unwrap_or_else(|e| e.into_inner());
             let counts = self.alloc_counts.borrow();
             let mut in_set = self.in_set.borrow_mut();
             let mut retired = self.retired.borrow_mut();
@@ -507,6 +531,7 @@ impl Heap {
         let changed = if read_only { ro.insert(index) } else { !ro.is_empty() && ro.remove(&index) };
         if changed || allocations_changed {
             self.slices_dirty.set(true);
+            self.invalidate_sealed();
         }
     }
 
@@ -582,8 +607,7 @@ impl Drop for Heap {
         let Some(set) = self.set.take() else { return };
         let Some(buf) = self.buf.take() else { return };
         let retired = RetiredHeap {
-            set,
-            requested: self.requested,
+            _set: set,
             _buf: buf,
             _dense: self.dense.take().map(RefCell::into_inner),
             _refs: std::mem::take(self.refs.get_mut()),
@@ -670,6 +694,7 @@ impl Texture {
 
 pub struct Sampler(Retained<ProtocolObject<dyn MTLSamplerState>>);
 
+#[derive(Clone)]
 pub struct RenderPipeline {
     pso: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
@@ -696,6 +721,7 @@ pub struct RenderPipeline {
 /// parameters. Nothing wrote that address before: the shader read a sampler through whatever
 /// bytes followed the parameters, which sampled zeros on M1 and M2 (Apple7, Apple8) GPUs and
 /// left the window black at the title's present pass (Native-Baremetal-macOS #26).
+#[derive(Clone)]
 pub(crate) struct StaticSamplers {
     table: Retained<ProtocolObject<dyn MTLBuffer>>,
     offset: usize,
@@ -720,6 +746,7 @@ impl StaticSamplers {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MeshDispatch {
     threads: MTLSize,
     object_threads: MTLSize,
@@ -1191,7 +1218,7 @@ fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: 
 
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
-        self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind, entry.can_write);
+        self.heap_entry(heap, index, entry.words, entry.keep.as_ref(), entry.kind, entry.can_write);
     }
 
     fn heap_entry(
@@ -1199,34 +1226,34 @@ impl Metal {
         heap: &Heap,
         index: usize,
         words: [u64; 3],
-        keep: Option<Rc<HeapRef>>,
+        keep: Option<&Rc<HeapRef>>,
         kind: Metric,
         can_write: bool,
     ) {
         assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
         // SAFETY: index is inside the shared heap. The title must not change an entry while
         // the GPU reads it (D3D12 has the same rule).
-        let p = unsafe { heap.buf().contents().as_ptr().cast::<u64>().add(index * ENTRY / 8) };
+        let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
         let allocation = |r: &Rc<HeapRef>| (&*r.0 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-        let new_id = keep.as_ref().map(allocation);
+        let new_id = keep.map(allocation);
         if let Some(dense) = &heap.dense {
             let mut dense = dense.borrow_mut();
             let (old_id, old_view) = match dense.get(index) {
                 Some((id, _, view)) => (Some(id), view),
                 None => (None, None),
             };
-            let same_view = match (old_view, keep.as_ref().and_then(|r| r.1.as_ref())) {
+            let same_view = match (old_view, keep.and_then(|r| r.1.as_ref())) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
                 _ => false,
             };
             // SAFETY: all three words belong to the checked slot.
-            if old_id == new_id && same_view && unsafe { (0..3).all(|i| p.add(i).read_volatile() == words[i]) } {
+            if old_id == new_id && same_view && unsafe { p.read_volatile() } == words {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 return;
             }
             // SAFETY: same live slot, with descriptor-write exclusion as above.
-            unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
+            unsafe { p.write_volatile(words); }
             self.count(|c| c.entry_writes += 1);
             if heap.trace_mirrors { frame_time::count(kind, 1); }
             if old_id == new_id && same_view {
@@ -1236,7 +1263,7 @@ impl Metal {
             }
             // The slab takes its own reference only for an allocation the heap does not hold;
             // a changed offset, size or view of the same allocation changes no count.
-            let change = match &keep {
+            let change = match keep {
                 Some(r) => dense.set(index, new_id, || r.0.clone(), r.1.clone()),
                 None => dense.set(index, None, || unreachable!("nothing is named"), None),
             };
@@ -1244,6 +1271,7 @@ impl Metal {
             let retired_views = dense.retired_views();
             let full = dense.retired() + retired_views > RETIRED_OBJECTS;
             drop(dense);
+            heap.invalidate_sealed();
             heap.note_entry(index, keep.is_some() && !can_write, change.added || change.retired);
             if heap.set.is_some() {
                 if change.added || change.retired {
@@ -1266,18 +1294,18 @@ impl Metal {
         let old = refs.get(&index);
         let old_id = old.map(allocation);
         let same_allocation = old_id == new_id;
-        let same_view = match (old.and_then(|r| r.1.as_ref()), keep.as_ref().and_then(|r| r.1.as_ref())) {
+        let same_view = match (old.and_then(|r| r.1.as_ref()), keep.and_then(|r| r.1.as_ref())) {
             (None, None) => true,
             (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
             _ => false,
         };
         // SAFETY: all three words belong to the checked slot.
-        if same_allocation && same_view && unsafe { (0..3).all(|i| p.add(i).read_volatile() == words[i]) } {
+        if same_allocation && same_view && unsafe { p.read_volatile() } == words {
             if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             return;
         }
         // SAFETY: same live slot, with descriptor-write exclusion as above.
-        unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
+        unsafe { p.write_volatile(words); }
         self.count(|c| c.entry_writes += 1);
         if heap.trace_mirrors { frame_time::count(kind, 1); }
         if same_allocation && same_view {
@@ -1289,15 +1317,16 @@ impl Metal {
         // change residency. In particular raw -> typed -> raw never touches alloc_counts.
         let (added, retired) = if same_allocation { (false, None) } else {
             crate::residency::replace(&mut heap.alloc_counts.borrow_mut(), old_id,
-                keep.as_ref().map(|r| (new_id.expect("allocation"), &r.0)))
+                keep.map(|r| (new_id.expect("allocation"), &r.0)))
         };
         if let Some((id, _)) = &retired { heap.raw_buffers.borrow_mut().remove(id); }
-        let added_typed = keep.as_ref().is_some_and(|r| r.1.is_some());
+        let added_typed = keep.is_some_and(|r| r.1.is_some());
         let old = match keep {
-            Some(r) => refs.insert(index, r),
+            Some(r) => refs.insert(index, r.clone()),
             None => refs.remove(&index),
         };
         drop(refs);
+        heap.invalidate_sealed();
         heap.note_entry(index, new_id.is_some() && !can_write, added || retired.is_some());
         let removed_typed = old.as_ref().is_some_and(|r| r.1.is_some());
         if added_typed != removed_typed {
@@ -1352,7 +1381,10 @@ impl Metal {
                 .dev
                 .newResidencySetWithDescriptor_error(&d)
                 .map_err(|e| e.localizedDescription().to_string())?;
-            Some(track_residency_set(s))
+            Some(std::sync::Arc::new(ResidencySet::new(
+                track_residency_set(s),
+                self.request_residency,
+            )))
         } else {
             None
         };
@@ -1370,7 +1402,6 @@ impl Metal {
             read_only: RefCell::default(),
             alloc_slices: RefCell::default(),
             slices_dirty: Cell::new(false),
-            requested: set.is_some() && self.request_residency,
             set,
             in_set: RefCell::default(),
             dirty: Cell::new(false),
@@ -1378,6 +1409,10 @@ impl Metal {
             retired: RefCell::default(),
             retired_views: RefCell::default(),
             set_commits: Cell::new(0),
+            published: Cell::new(false),
+            cached_sealed: RefCell::default(),
+            cached_samplers_epoch: Cell::new(0),
+            sealed_valid: Cell::new(false),
             kept: Rc::downgrade(&self.kept_until_done),
         };
         heap.commit_set(self);
@@ -1410,7 +1445,7 @@ impl Metal {
         &self,
         queue: &Queue,
         waits: &[(&crate::metal::Fence, u64)],
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
         after: Option<(&ProtocolObject<dyn MTLSharedEvent>, u64)>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
         #[cfg(test)]
@@ -1439,10 +1474,11 @@ impl Metal {
     /// wired memory falls only after the host has committed no command buffer for a few seconds,
     /// this request does not stop that, and making the set resident again cost 0.1 to 0.3 s: the
     /// fall follows a stall, it does not cause it.
-    fn request(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
+    fn request(&self, set: &ResidencySet) {
         if self.request_residency {
             let Some(_changes) = RESIDENCY.changes() else { return };
-            crate::metal::residency_timed("request", Some(set), || set.requestResidency());
+            let _guard = set.lock.lock().unwrap_or_else(|e| e.into_inner());
+            crate::metal::residency_timed("request", Some(&**set), || set.requestResidency());
             self.count(|c| c.requests += 1);
         }
     }
@@ -1451,9 +1487,10 @@ impl Metal {
     fn use_heap_cb(
         &self,
         heap: &Heap,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
         attach: impl FnOnce(&ProtocolObject<dyn MTLResidencySet>),
     ) {
+        heap.published.set(true);
         if crate::run_guard::stopping() {
             return;
         }
@@ -1473,8 +1510,10 @@ impl Metal {
             } else if heap.views_dirty.get() {
                 heap.flush_retired_views(self);
             }
-            if !attached_heaps.contains(&std::ptr::from_ref(heap)) {
-                attached_heaps.push(heap);
+            let key = std::ptr::from_ref(heap) as usize;
+            if !attached_heaps.contains(&key) {
+                attached_heaps.push(key);
+                let _guard = set.lock.lock().unwrap_or_else(|e| e.into_inner());
                 attach(set);
             }
         }
@@ -1486,22 +1525,22 @@ impl Metal {
     /// entries as the world streams in, so frame time grew with play time.
     fn use_heaps_encoder<'a>(
         &self,
-        cmds: impl Iterator<Item = (&'a Heaps<'a, Metal>, HeapAccess<'a>, u8)>,
+        cmds: impl Iterator<Item = (EncoderHeaps<'a>, HeapAccess<'a>, u8)>,
         has_fragment: bool,
         mut use_batch: impl FnMut(&[RawRes], MTLResourceUsage, u8),
     ) {
         struct ResPlan<'a> {
-            heap: &'a Heap,
+            heap: EncoderHeap<'a>,
             full_stages: u8,
             full_writes: bool,
             ranges: Vec<(usize, usize, bool, u8)>,
         }
 
-        let mut samplers: Vec<(&'a Heap, u8)> = Vec::new();
+        let mut samplers: Vec<(EncoderHeap<'a>, u8)> = Vec::new();
         let mut resources: Vec<ResPlan<'a>> = Vec::new();
-        for (heaps, access, first_bit) in cmds {
-            if let Some(sh) = heaps.sampler
-                && sh.set.is_none()
+        for (EncoderHeaps([resource, sampler]), access, first_bit) in cmds {
+            if let Some(sh) = sampler
+                && !sh.has_residency_set()
             {
                 let st = if has_fragment {
                     first_bit | STAGE_BIT_FRAGMENT
@@ -1510,18 +1549,18 @@ impl Metal {
                 };
                 match samplers
                     .iter_mut()
-                    .find(|(h, _)| std::ptr::eq(*h, sh))
+                    .find(|(h, _)| h.key() == sh.key())
                 {
                     Some((_, s)) => *s |= st,
                     None => samplers.push((sh, st)),
                 }
             }
-            if let Some(rh) = heaps.resource
-                && rh.set.is_none()
+            if let Some(rh) = resource
+                && !rh.has_residency_set()
             {
                 let plan = match resources
                     .iter_mut()
-                    .find(|p| std::ptr::eq(p.heap, rh))
+                    .find(|p| p.heap.key() == rh.key())
                 {
                     Some(p) => p,
                     None => {
@@ -1544,8 +1583,8 @@ impl Metal {
                     plan.full_writes |= access.all_writes;
                 }
                 for r in access.ranges {
-                    let start = r.start.min(rh.count);
-                    let end = r.end.min(rh.count);
+                    let start = r.start.min(rh.count());
+                    let end = r.end.min(rh.count());
                     if start < end {
                         let st = if has_fragment && r.fragment {
                             STAGE_BIT_FRAGMENT
@@ -1559,7 +1598,7 @@ impl Metal {
         }
 
         for (sh, st) in samplers {
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**sh.buf()));
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**sh.buffer()));
             use_batch(std::slice::from_ref(&buf_ptr), MTLResourceUsage::Read, st);
             self.count(|c| c.heap_resources += 1);
         }
@@ -1573,9 +1612,8 @@ impl Metal {
                 .ranges
                 .iter()
                 .fold(plan.full_stages, |acc, r| acc | r.3);
-            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**rh.buf()));
-            let refs_len = rh.named_entries() as u64;
-            let allocs_len = rh.named_allocations() as u64;
+            let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**rh.buffer()));
+            let (refs_len, allocs_len) = rh.named_resources();
 
             if plan.full_stages != 0 {
                 use_batch(
@@ -1683,7 +1721,7 @@ impl Metal {
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         root: &'a RootArgs,
-        heaps: &Heaps<'_, Metal>,
+        heaps: EncoderHeaps<'_>,
         statics: Option<&StaticSamplers>,
         sent: &mut SentCompute<'a>,
     ) {
@@ -1698,18 +1736,12 @@ impl Metal {
                 sent.statics = Some(key);
             }
         }
-        for (i, (h, slot)) in [
-            (heaps.resource, HEAP_SLOT[0]),
-            (heaps.sampler, HEAP_SLOT[1]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, (h, slot)) in heaps.0.into_iter().zip(HEAP_SLOT).enumerate() {
             if let Some(h) = h {
-                let key = Retained::as_ptr(h.buf()) as *const u8 as usize;
+                let key = Retained::as_ptr(h.buffer()) as usize;
                 if sent.heaps[i] != Some(key) {
                     // SAFETY: a live buffer at an in-range slot.
-                    unsafe { e.setBuffer_offset_atIndex(Some(h.buf()), 0, slot) };
+                    unsafe { e.setBuffer_offset_atIndex(Some(h.buffer()), 0, slot) };
                     sent.heaps[i] = Some(key);
                 }
             }
@@ -1720,10 +1752,11 @@ impl Metal {
         &self,
         e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         d: &'a Draw<'_, Metal>,
+        heaps: EncoderHeaps<'_>,
         bound_heaps: &mut [Option<(usize, u8)>; 2],
         roots: &mut RootReplay<'a, 4>,
     ) {
-        let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
+        let (root, pipeline) = (&d.root, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
         let fragment = d.fragment_root.as_ref().unwrap_or(root);
         let object = d.object_root.as_ref().unwrap_or(root);
@@ -1749,25 +1782,19 @@ impl Metal {
         }
         // The stages a heap went to: vertex, mesh, or mesh and object.
         let stages = mesh.map_or(0, |m| 1 + u8::from(m.object));
-        for ((h, slot), bound) in [
-            (heaps.resource, HEAP_SLOT[0]),
-            (heaps.sampler, HEAP_SLOT[1]),
-        ]
-        .into_iter()
-        .zip(bound_heaps)
-        {
+        for ((h, slot), bound) in heaps.0.into_iter().zip(HEAP_SLOT).zip(bound_heaps) {
             if let Some(h) = h
-                && set_if_changed(bound, (Retained::as_ptr(h.buf()) as *const u8 as usize, stages))
+                && set_if_changed(bound, (Retained::as_ptr(h.buffer()) as usize, stages))
             {
                 // SAFETY: a live buffer at an in-range slot.
                 unsafe {
                     if let Some(m) = mesh {
-                        e.setMeshBuffer_offset_atIndex(Some(h.buf()), 0, slot);
-                        if m.object { e.setObjectBuffer_offset_atIndex(Some(h.buf()), 0, slot); }
+                        e.setMeshBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
+                        if m.object { e.setObjectBuffer_offset_atIndex(Some(h.buffer()), 0, slot); }
                     } else {
-                        e.setVertexBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                        e.setVertexBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
                     }
-                    e.setFragmentBuffer_offset_atIndex(Some(h.buf()), 0, slot);
+                    e.setFragmentBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
                 }
             }
         }
@@ -1775,7 +1802,7 @@ impl Metal {
 }
 
 fn emit_scoped_ranges(
-    rh: &Heap,
+    rh: EncoderHeap<'_>,
     mut ranges: Vec<(usize, usize, bool, u8)>,
     extra_first: Option<(RawRes, bool, u8)>,
     use_batch: &mut impl FnMut(&[RawRes], MTLResourceUsage, u8),
@@ -1796,16 +1823,17 @@ fn emit_scoped_ranges(
         }
         merged.push(r);
     }
-    let read_only = rh.read_only.borrow();
     let mut items: Vec<(usize, RawRes, bool, u8)> = Vec::new();
-    for &(start, end, writes, st) in &merged {
-        for idx in start..end {
-            if let Some(raw) = rh.entry_resource(idx) {
-                items.push((raw.as_ptr() as usize, raw, writes && !read_only.contains(&idx), st));
+    {
+        let resources = rh.scoped_resources();
+        for &(start, end, writes, st) in &merged {
+            for idx in start..end {
+                if let Some((raw, read_only)) = resources.entry(idx) {
+                    items.push((raw.as_ptr() as usize, raw, writes && !read_only, st));
+                }
             }
         }
     }
-    drop(read_only);
     items.sort_unstable_by_key(|x| x.0);
     items.dedup_by(|b, a| {
         if a.0 == b.0 {
@@ -1927,7 +1955,7 @@ impl ResourceBackend for Metal {
             }
         } else { Rc::new((allocation.retain(), None)) };
         // IRDescriptorTableSetBuffer(entry, gpu, metadata = size & 0xffffffff).
-        self.heap_entry(heap, index, words, Some(keep), kind, true);
+        self.heap_entry(heap, index, words, Some(&keep), kind, true);
     }
 
     fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
@@ -2035,7 +2063,7 @@ impl ResourceBackend for Metal {
                 heap,
                 index,
                 words,
-                Some(Rc::new((keep_buf, Some(tex)))),
+                Some(&Rc::new((keep_buf, Some(tex)))),
                 Metric::MirrorTyped,
                 true,
             );
@@ -2083,7 +2111,7 @@ impl ResourceBackend for Metal {
             heap,
             index,
             [gpu, tex_id, metadata],
-            Some(Rc::new((keep_buf, Some(tex)))),
+            Some(&Rc::new((keep_buf, Some(tex)))),
             Metric::MirrorTyped,
             true,
         );
@@ -2096,7 +2124,7 @@ impl ResourceBackend for Metal {
         let can_write = t.tex.usage().contains(MTLTextureUsage::ShaderWrite);
         let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
         // IRDescriptorTableSetTexture(entry, tex, minLODClamp, metadata = 0).
-        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new((keep, None))), Metric::MirrorImage, can_write);
+        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(&Rc::new((keep, None))), Metric::MirrorImage, can_write);
     }
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {
@@ -2533,6 +2561,7 @@ impl ResourceBackend for Metal {
             (t.tex.height() >> mip).max(1),
             (t.tex.depth() >> mip).max(1),
         );
+        encode_worker::drain();
         self.wait_texture_uploads(Some(t));
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
             return;
@@ -2575,6 +2604,7 @@ impl ResourceBackend for Metal {
             .newSamplerStateWithDescriptor(&sd)
             .ok_or("newSamplerState failed")?;
         self.samplers.borrow_mut().push((*d, s.clone()));
+        self.samplers_epoch.set(self.samplers_epoch.get().wrapping_add(1));
         Ok(Sampler(s))
     }
 }
@@ -2644,12 +2674,14 @@ impl GraphicsBackend for Metal {
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
-            self.pipe_names.borrow_mut().insert(key, name.to_string());
+            self.pipe_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, name.to_string());
         }
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
-        // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
         if !work.passes.is_empty() {
             self.wait_texture_uploads(None);
@@ -2657,6 +2689,46 @@ impl GraphicsBackend for Metal {
         }
         self.let_go_of_done();
         self.log_gate_stats();
+        if encode_worker::try_enqueue(self, queue, work)? {
+            return Ok(());
+        }
+        encode_worker::drain();
+        self.submit_passes_inner::<false>(queue, work, &[], None, None)
+    }
+}
+
+impl Metal {
+    /// Encode the ordered passes of a ready packet with its sealed descriptor generations.
+    /// Commands carry their ready-time argument bytes and have empty live heap bindings.
+    /// Supply one heap slice per pass and one entry per draw or dispatch in those slices.
+    pub fn submit_sealed_passes(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        generations: &[&[SealedHeaps]],
+    ) -> Result<(), SubmitFailure> {
+        pass_heaps::validate_generations(work.passes, generations)?;
+        self.submit_passes_inner::<true>(queue, work, generations, None, None)
+    }
+
+    pub(in crate::gfx) fn submit_passes_inner<const SEALED: bool>(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        generations: &[&[SealedHeaps]],
+        lease: Option<&std::sync::Arc<owned_packet::GpuLease>>,
+        mut reserved: Option<encode_worker::SerialLease>,
+    ) -> Result<(), SubmitFailure> {
+        // First, so it drains last, after every local, on each return.
+        let _pool = SubmitPool::push();
+        if reserved.is_none() {
+            if !work.passes.is_empty() {
+                self.wait_texture_uploads(None);
+                self.note_texture_use();
+            }
+            self.let_go_of_done();
+            self.log_gate_stats();
+        }
         if self.trace_fails {
             report_in_flight();
             self.trace_enc.borrow_mut().clear();
@@ -2677,8 +2749,19 @@ impl GraphicsBackend for Metal {
         } else {
             None
         };
+        let mut reserved_range = reserved
+            .as_ref()
+            .and_then(encode_worker::SerialLease::range)
+            .map(|(start, end)| start..end);
+        let mut next_serial = || {
+            reserved_range
+                .as_mut()
+                .map_or_else(|| SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), |r| {
+                    r.next().expect("reserved packet serial")
+                })
+        };
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
-        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut serial = next_serial();
         let mut label = String::new();
         if self.trace_fails {
             label = format!(
@@ -2705,10 +2788,9 @@ impl GraphicsBackend for Metal {
         let fence_on_barrier = *FENCE_ON_BARRIER.get_or_init(|| {
             std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
         });
-        let set_on_queue = queue.1.get();
+        let set_on_queue = queue.1.load(std::sync::atomic::Ordering::Acquire);
         let order = set_on_queue.then(|| {
-            let n = queue.3.get();
-            queue.3.set(n + 1);
+            let n = queue.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n > 0 {
                 cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
             }
@@ -2716,8 +2798,11 @@ impl GraphicsBackend for Metal {
         });
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
-        if !set_on_queue && queue.3.get() > 0 {
-            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+        if !set_on_queue {
+            let n = queue.3.load(std::sync::atomic::Ordering::Acquire);
+            if n > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+            }
         }
         let order = order.as_ref();
         // A pass that cannot be encoded must not take the submission's fence signals and
@@ -2773,6 +2858,7 @@ impl GraphicsBackend for Metal {
             if std::mem::take(&mut skip_folded_draw) {
                 continue;
             }
+            let sealed = if SEALED { generations[n] } else { &[] };
             // D3D12 keeps draws to the same render target in order without a barrier, so
             // consecutive render passes never share an unchained wave under FENCE_ON_BARRIER=1.
             let isolated = isolates_encoder_wave(pass);
@@ -2790,7 +2876,7 @@ impl GraphicsBackend for Metal {
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
-                    self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps)
+                    self.encode_compute::<SEALED>(&cb, dispatches, sealed, set_on_queue, order, &mut attached_heaps)
                 }
                 Pass::Ambient(pass) => {
                     if let Err(error) = self.encode_ambient(&cb, pass, order) {
@@ -2803,12 +2889,20 @@ impl GraphicsBackend for Metal {
                     if fold_clears
                         && let Some(Pass::Render(draw)) = work.passes.get(n + 1)
                         && let Some(loads) = clear_fold::loads(rp, draw)
-                        && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
+                        && self.encode_render::<SEALED>(
+                            &cb,
+                            draw,
+                            if SEALED { generations[n + 1] } else { &[] },
+                            set_on_queue,
+                            order,
+                            &mut attached_heaps,
+                            Some(&loads),
+                        ).is_ok()
                     {
                         skip_folded_draw = true;
                         Ok(())
                     } else {
-                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None)
+                        self.encode_render::<SEALED>(&cb, rp, sealed, set_on_queue, order, &mut attached_heaps, None)
                     }
                 }
                 Pass::Blit(ops) => {
@@ -2853,7 +2947,7 @@ impl GraphicsBackend for Metal {
                 let held = !refused_fills.is_empty()
                     && self.encode_blit(&cb, &refused_fills, order).is_err();
                 let owed = if held {
-                    let owed = Owed::of(Vec::new(), &work.passes[first..=n], 0);
+                    let owed = std::sync::Arc::new(Owed::of(Vec::new(), &work.passes[first..=n], 0));
                     owed.attach_refund(
                         std::mem::take(&mut refused_fills),
                         vec![(event.clone(), piece)],
@@ -2862,17 +2956,21 @@ impl GraphicsBackend for Metal {
                 } else {
                     refused_fills.clear();
                     cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
-                    Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0)
+                    std::sync::Arc::new(Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0))
                 };
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
-                let piece_owed = self.commit_piece(queue, &cb, owed, piece, tinfo);
+                if let Some(lease) = lease {
+                    lease.keep(&cb);
+                }
+                let piece_owed = self.commit_piece_with_serial(queue, &cb, owed, Some(serial), piece, tinfo);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => {
+                        serial = next_serial();
                         if let Some(o) = order {
                             o.reset_piece();
                         }
@@ -2899,7 +2997,7 @@ impl GraphicsBackend for Metal {
                         // for `recover_lost`, and a fence's waiters until the title's watchdog.
                         let mut events = Vec::with_capacity(work.signals.len() + 1);
                         if set_on_queue {
-                            events.push((queue.2.clone(), queue.3.get()));
+                            events.push((queue.2.clone(), queue.3.load(std::sync::atomic::Ordering::Acquire)));
                         }
                         let mut error = e;
                         for (f, v) in work.signals {
@@ -2930,18 +3028,21 @@ impl GraphicsBackend for Metal {
         // refund), none signalled on the GPU.
         let held =
             !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
-        if set_on_queue && !held {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
-        }
-        let mut events = Vec::with_capacity(work.signals.len() + 1);
-        if set_on_queue {
-            events.push((queue.2.clone(), queue.3.get()));
+        let q_order = if set_on_queue {
+            queue.3.load(std::sync::atomic::Ordering::Acquire)
         } else if held {
             // An unordered queue: its next command buffer waits for this order event, which the
             // handler raises after the fills (see the top, #478).
-            let n = queue.3.get() + 1;
-            queue.3.set(n);
-            events.push((queue.2.clone(), n));
+            queue.3.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        } else {
+            0
+        };
+        if set_on_queue && !held {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), q_order);
+        }
+        let mut events = Vec::with_capacity(work.signals.len() + 1);
+        if set_on_queue || held {
+            events.push((queue.2.clone(), q_order));
         }
         for (f, v) in work.signals {
             match f.encode_signal(&self.dev, *v) {
@@ -2967,19 +3068,21 @@ impl GraphicsBackend for Metal {
         let owed = if held {
             // Only in the refund, so a failed command buffer's recovery writes the fills first;
             // the refund's payment logs the signals, the recovery's line none.
-            let owed = Owed::of(Vec::new(), &work.passes[first..], 0);
+            let owed = std::sync::Arc::new(Owed::of(Vec::new(), &work.passes[first..], 0));
             owed.attach_refund(std::mem::take(&mut refused_fills), events);
             owed
         } else {
-            Owed::of(events, &work.passes[first..], work.signals.len())
+            std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()))
         };
-        let owed = std::sync::Arc::new(owed);
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        if let Some(mut lease) = reserved.take() {
+            lease.release();
+        }
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
         // the GPU left them, read when the command buffer completes, by pipeline name.
         let indirect_dispatches: Vec<(String, usize)> = match indirect_trace() {
             Some(filter) => {
-                let names = self.pipe_names.borrow();
+                let names = self.pipe_names.lock().unwrap_or_else(|e| e.into_inner());
                 work.passes
                     .iter()
                     .filter_map(|p| match p {
@@ -3039,7 +3142,8 @@ impl GraphicsBackend for Metal {
                 }
             }
             trace_done(serial, done);
-            landed(serial, queue_id, done.error().is_some());
+            let error = done.error();
+            completion::reported(&owed, serial, queue_id, error.is_some());
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
                 gated_args(*s, true);
@@ -3068,34 +3172,34 @@ impl GraphicsBackend for Metal {
                     }
                 }
             }
-            if let Some(e) = done.error() {
+            if let Some(e) = &error {
                 crate::run_guard::trip(format_args!(
                     "command buffer failed: {}",
                     e.localizedDescription()
                 ));
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
-                        trace_failure(done, &e);
+                        trace_failure(done, e);
                     } else {
                         eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
                     }
                 }
-                owed.recover();
             }
-            // Fills the GPU could not take, then the events behind them, failed or not (#478).
-            owed.completed.store(true, std::sync::atomic::Ordering::Release);
-            owed.pay_refund();
-            notify_completion();
+            completion::finish(&owed, serial, queue_id, error.is_some());
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        if let Some(lease) = lease {
+            lease.keep(&cb);
+        }
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
-        self.committed.set(self.committed.get() + 1);
+        self.committed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match first_error {
             Some(e) => Err(SubmitFailure {
                 committed: true,
@@ -3278,16 +3382,29 @@ impl Metal {
     /// piece waits for. One the GPU fails is logged as the last piece's failure is and pays that on
     /// the CPU, so the next piece runs. It is in flight as any command buffer is: one Metal never
     /// reports on is paid by [`recover_lost`].
+    #[cfg(test)]
     fn commit_piece(
         &self,
         queue: &Queue,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
-        owed: Owed,
+        owed: std::sync::Arc<Owed>,
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
     ) -> std::sync::Arc<Owed> {
-        let owed = std::sync::Arc::new(owed);
-        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.commit_piece_with_serial(queue, cb, owed, None, piece, tinfo)
+    }
+
+    fn commit_piece_with_serial(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        owed: std::sync::Arc<Owed>,
+        reserved_serial: Option<u64>,
+        piece: u64,
+        tinfo: Option<(String, Vec<(String, usize, usize)>)>,
+    ) -> std::sync::Arc<Owed> {
+        let serial = reserved_serial
+            .unwrap_or_else(|| SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // Tests: a piece the GPU drops, as one it fails (its passes and its event signal not run).
         #[cfg(test)]
@@ -3337,7 +3454,7 @@ impl Metal {
             }
             trace_done(serial, done);
             let error = done.error();
-            landed(serial, queue_id, dropped || error.is_some());
+            completion::reported(&owed, serial, queue_id, dropped || error.is_some());
             // A piece is traced as a whole command buffer is: slow ones, and what a failed one held
             // (a time-out carries no encoder states, so the label alone does not name the pass).
             if let Some(d) = &tinfo {
@@ -3368,15 +3485,7 @@ impl Metal {
                     }
                 }
             }
-            if dropped || error.is_some() {
-                owed.recover();
-            }
-            // The fills of passes a piece boundary stopped from encoding: paid once this
-            // command buffer's passes have run (completion), failed or not (#80). The flag goes
-            // up first, so an attach that races the completion sees it and pays at once.
-            owed.completed.store(true, std::sync::atomic::Ordering::Release);
-            owed.pay_refund();
-            notify_completion();
+            completion::finish(&owed, serial, queue_id, dropped || error.is_some());
             })
         };
         // SAFETY: the block is retained by Metal until it has run.
@@ -3387,7 +3496,8 @@ impl Metal {
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
-        self.committed.set(self.committed.get() + 1);
+        self.committed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         owed
     }
 
@@ -3712,6 +3822,7 @@ pub(crate) struct Owed {
     refund: std::sync::Mutex<Refund>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+    reported: std::sync::atomic::AtomicBool,
 }
 
 /// Fills (buffer, offset, length, byte) and then events (raised, never lowered) an [`Owed`] pays
@@ -3762,6 +3873,7 @@ impl Owed {
             signals,
             refund: std::sync::Mutex::default(),
             completed: std::sync::atomic::AtomicBool::new(false),
+            reported: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3771,7 +3883,7 @@ impl Owed {
     /// completion that already ran pays at once — its passes have run, so that is the order kept.
     #[allow(clippy::type_complexity)]
     pub(crate) fn attach_refund(
-        &self,
+        self: &std::sync::Arc<Self>,
         refund: Vec<BlitOp<'_, Metal>>,
         events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     ) {
@@ -3797,7 +3909,15 @@ impl Owed {
         // The completion handler already ran (the command buffer was done before this call): its
         // passes have run, so paying at once is the console's order. Else the handler pays.
         if self.completed.load(std::sync::atomic::Ordering::Acquire) {
-            self.pay_refund();
+            if completion::worker().is_some() {
+                let owed = self.clone();
+                completion::dispatch(move || {
+                    owed.pay_refund();
+                    notify_completion();
+                });
+            } else {
+                self.pay_refund();
+            }
         }
     }
 
@@ -3954,7 +4074,12 @@ impl Metal {
                 }
             }
         }
-        drop(done);
+        if completion::worker().is_some() {
+            for entry in done {
+                completion::retire(entry.resources, entry.views);
+                drop(entry.heaps);
+            }
+        }
     }
 }
 
@@ -3968,7 +4093,7 @@ pub(crate) fn work_mark() -> u64 {
 /// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
 /// that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
-    flights().iter().all(|f| f.serial >= mark)
+    encode_worker::all_above(mark) && flights().iter().all(|f| f.serial >= mark)
 }
 
 /// The host may subscribe to command-buffer completion to drive fence publication.
@@ -4030,12 +4155,14 @@ pub fn recover_lost() -> usize {
 }
 
 fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::Duration) -> usize {
+    encode_worker::drain();
     let failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let lost: Vec<Flight> = {
         let mut flying = flights();
         let is_lost = |f: &Flight| {
-            f.since.elapsed() >= anyway
-                || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure)
+            !f.owed.reported.load(std::sync::atomic::Ordering::Acquire)
+                && (f.since.elapsed() >= anyway
+                    || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure))
         };
         let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
         *flying = kept.into();
@@ -4183,6 +4310,7 @@ pub fn enable_run_guard(shutdown: fn()) -> std::io::Result<()> {
 /// finish and the process exits with nothing pending.
 pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usize, usize) {
     crate::run_guard::begin_shutdown();
+    encode_worker::drain();
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4191,6 +4319,7 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
         .filter_map(objc2::rc::Weak::load)
         .collect();
     let drained = wake_and_drain(&events, wait, longest);
+    completion::drain(wait);
     // Then what the residency sets keep resident is given back before the process goes, not left
     // to the driver's teardown: a run that hung the GPU at world entry with ~16 GB in its heaps'
     // sets left 19.7 GB "in use" after it exited (#357). Process exit skips `Heap`'s `Drop`.
@@ -4213,6 +4342,7 @@ fn wake_and_drain(
     wait: std::time::Duration,
     longest: std::time::Duration,
 ) -> (usize, usize) {
+    encode_worker::drain();
     let in_flight = flights().len();
     for e in events {
         if e.signaledValue() < STOP_VALUE {
@@ -4402,10 +4532,24 @@ std::thread_local! {
     static REFUSE_BLITS: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+pub(super) fn test_hooks_active() -> bool {
+    DROP_PIECE.with(|c| c.get().is_some())
+        || FAIL_AFTER_PIECE.with(|c| c.get().is_some())
+        || FAIL_PIECE_EVENT.with(|c| c.get())
+        || REFUSE_BLITS.with(|c| c.get() != 0)
+        || REFUSE_DEPTH_STATE.with(|c| c.get())
+}
+
 impl Metal {
     /// A pipeline's name (`name_pipeline`), or its address.
     fn pipe_name(&self, k: usize) -> String {
-        self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"))
+        self.pipe_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&k)
+            .cloned()
+            .unwrap_or_else(|| format!("{k:#x}"))
     }
 
     /// The capped label for an encoder, kept for the command buffer's description.
@@ -4817,7 +4961,7 @@ impl Metal {
         let Some((stats, last)) = &self.gate_stats else { return };
         let failed = std::mem::take(&mut *FAILED_PIPES.lock().unwrap_or_else(|e| e.into_inner()));
         if !failed.is_empty() {
-            let names = self.pipe_names.borrow();
+            let names = self.pipe_names.lock().unwrap_or_else(|e| e.into_inner());
             for (serial, pipes) in failed {
                 let list: Vec<String> = pipes
                     .iter()
@@ -4842,7 +4986,7 @@ impl Metal {
         let w: Vec<u32> = (0..GATE_STATS_WORDS).map(|k| unsafe { p.add(k).read_volatile() }).collect();
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(p, 0, GATE_STATS_WORDS) };
-        let names = self.pipe_names.borrow();
+        let names = self.pipe_names.lock().unwrap_or_else(|e| e.into_inner());
         let name = |id: u32| {
             names
                 .iter()
@@ -5126,7 +5270,8 @@ impl Metal {
         }
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
-        self.gate_dispatches.set(self.gate_dispatches.get() + 1);
+        self.gate_dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         gate_output_barrier(e, out, self.scoped_gate_output_barrier());
         Ok(())
     }
@@ -5218,7 +5363,8 @@ impl Metal {
         let width = records.len().min(64);
         e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
-        self.gate_dispatches.set(self.gate_dispatches.get() + 1);
+        self.gate_dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The compute gate only writes its private argument buffer. The input dependency
         // remains the full wave barrier before this batch. Render gates keep their scope.
         gate_output_barrier(e, out, pre_scope.is_none() && self.scoped_gate_output_barrier());
@@ -5235,13 +5381,14 @@ impl Metal {
         needed
     }
 
-    pub(crate) fn encode_compute(
+    pub(crate) fn encode_compute<const SEALED: bool>(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        sealed: &[SealedHeaps],
         set_on_queue: bool,
         order: Ordering<'_>,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
     ) -> Result<(), String> {
         static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5263,28 +5410,29 @@ impl Metal {
         let runs = |d: &crate::backend::Dispatch<'_, Metal>| {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
-        let mut active: Vec<(&crate::backend::Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
+        let mut active = Vec::with_capacity(dispatches.len());
         let mut carry_barrier = false;
         let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
         let mut dispatch_buffers = Vec::new();
-        for d in dispatches {
+        for (index, d) in dispatches.iter().enumerate() {
             carry_barrier |= d.barrier_before;
             if runs(d) {
                 let mut barrier = carry_barrier;
                 if buffer_barriers {
                     dispatch_buffers.clear();
-                    compute_buffer_accesses(d, &mut dispatch_buffers);
+                    let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index);
+                    compute_buffer_accesses(heaps.0[0], d.heap_access, &mut dispatch_buffers);
                     barrier = order_compute_buffers(&mut wave_buffers, &dispatch_buffers, barrier);
                 }
                 carry_barrier = false;
-                active.push((d, barrier && !active.is_empty()));
+                active.push((d, barrier && !active.is_empty(), index));
             }
         }
         if active.is_empty() {
             return Ok(());
         }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
-            let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
+            let ids = crate::pass_timing::tally(active.iter().map(|(d, _, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
             s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
         });
@@ -5301,18 +5449,18 @@ impl Metal {
         self.use_heaps_encoder(
             active
                 .iter()
-                .map(|(d, _)| (&d.heaps, d.heap_access, STAGE_BIT_VERTEX)),
+                .map(|&(d, _, index)| (EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index), d.heap_access, STAGE_BIT_VERTEX)),
             false,
             |slice, usage, _| {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
-                    // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
+                    // SAFETY: the heap binding retains every resource pointer in `slice`.
                     unsafe { e.useResources_count_usage(ptr, slice.len(), usage) };
                 }
             },
         );
         // Every indirect record goes through the gate: the count buffer's limit, and the most
         // groups a record may ask for. Their words share one buffer.
-        let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
+        let records = active.iter().filter(|(d, _, _)| d.indirect.is_some()).count();
         let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
         let mut gates = 0usize;
         let mut wave_end = 0usize;
@@ -5320,7 +5468,7 @@ impl Metal {
         let mut bound_pso: Option<usize> = None;
         let mut sent = SentCompute { heaps: [None; 2], statics: None, root: RootReplay::new() };
         let mut last_heaps = None;
-        for (idx, &(d, barrier_before)) in active.iter().enumerate() {
+        for (idx, &(d, barrier_before, command_index)) in active.iter().enumerate() {
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
                 if idx >= wave_end {
@@ -5333,7 +5481,7 @@ impl Metal {
                     }
                     if let Some(out) = &gate_out {
                         batch_records.clear();
-                        for &(bd, _) in &active[idx..end] {
+                        for &(bd, _, _) in &active[idx..end] {
                             if let Some(record) = bd.indirect {
                                 let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
                                 batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
@@ -5370,7 +5518,13 @@ impl Metal {
                 }
             };
             if let (true, Some((g, at))) = (self.trace_fails, &gated) {
-                let name = self.pipe_names.borrow().get(&pso_key).cloned().unwrap_or_else(|| format!("{pso_key:#x}"));
+                let name = self
+                    .pipe_names
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&pso_key)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{pso_key:#x}"));
                 self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize + at, 3));
             }
             if self.gate_stats.is_some() {
@@ -5380,13 +5534,12 @@ impl Metal {
                 e.setComputePipelineState(&d.pipeline.0);
                 bound_pso = Some(pso_key);
             }
-            if set_if_changed(&mut last_heaps, heap_key(&d.heaps)) {
-                for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
-                }
+            let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, command_index);
+            if set_if_changed(&mut last_heaps, heaps.key()) {
+                self.keep_heaps_for_buffer(cb, heaps, attached_heaps)?;
             }
             // The indirect gate changes the pipeline and slots 20–25, leaving the root at slot 2.
-            self.bind_root_compute(&e, &d.root, &d.heaps, d.pipeline.1.as_ref(), &mut sent);
+            self.bind_root_compute(&e, &d.root, heaps, d.pipeline.1.as_ref(), &mut sent);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -5410,7 +5563,7 @@ impl Metal {
             o.update_compute(&e);
         }
         if self.trace_fails {
-            let names = self.pipe_names.borrow();
+            let names = self.pipe_names.lock().unwrap_or_else(|e| e.into_inner());
             let mut l = String::from("compute: ");
             for d in dispatches.iter().filter(|d| runs(d)) {
                 let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
@@ -5443,7 +5596,7 @@ impl Metal {
         rects: &[ClearRect],
         set_on_queue: bool,
         order: Ordering<'_>,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
     ) -> Result<(), String> {
         let clip = |p, limit| usize::try_from(p).unwrap_or_default().min(limit);
         let (width, height) = (target.tex.width(), target.tex.height());
@@ -5489,7 +5642,7 @@ impl Metal {
             present_view: Default::default(),
             views: Default::default(),
         };
-        self.encode_render(
+        self.encode_render::<false>(
             cb,
             &RenderPass {
                 color: vec![ColorTarget { texture: &scratch, clear: Some(color) }],
@@ -5497,6 +5650,7 @@ impl Metal {
                 draws: vec![],
                 barrier_before: true,
             },
+            &[],
             set_on_queue,
             order,
             attached_heaps,
@@ -5522,13 +5676,14 @@ impl Metal {
         self.encode_blit(cb, &copies, order)
     }
 
-    fn encode_render(
+    fn encode_render<const SEALED: bool>(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         rp: &RenderPass<'_, Metal>,
+        sealed: &[SealedHeaps],
         set_on_queue: bool,
         order: Ordering<'_>,
-        attached_heaps: &mut Vec<*const Heap>,
+        attached_heaps: &mut Vec<usize>,
         folded: Option<&clear_fold::ClearLoads>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
@@ -5753,12 +5908,21 @@ impl Metal {
         self.use_heaps_encoder(
             rp.draws
                 .iter()
-                .filter_map(|d| active_draw(d).map(|fb| (&d.heaps, d.heap_access, fb))),
+                .enumerate()
+                .filter_map(|(index, d)| {
+                    active_draw(d).map(|fb| {
+                        (
+                            EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index),
+                            d.heap_access,
+                            fb,
+                        )
+                    })
+                }),
             true,
             |slice, usage, stage_bits| {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
                     let stages = render_stages(stage_bits);
-                    // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
+                    // SAFETY: the heap binding retains every resource pointer in `slice`.
                     unsafe { e.useResources_count_usage_stages(ptr, slice.len(), usage, stages) };
                 }
             },
@@ -5787,10 +5951,9 @@ impl Metal {
                 ONCE.call_once(|| eprintln!("metal: a draw whose pipeline and pass disagree about having targets is dropped"));
                 continue;
             }
-            if set_if_changed(&mut sent.heaps, heap_key(&d.heaps)) {
-                for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                    self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
-                }
+            let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, k);
+            if set_if_changed(&mut sent.heaps, heaps.key()) {
+                self.keep_heaps_for_buffer(cb, heaps, attached_heaps)?;
             }
             if d.topology == Topology::Rectangles && !matches!(d.call, DrawCall::Arrays { .. }) {
                 return Err("rectangle output expansion requires a non-indexed draw".into());
@@ -5902,7 +6065,7 @@ impl Metal {
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
             }
-            self.bind_root_render(&e, d, &mut sent.bound_heaps, &mut roots);
+            self.bind_root_render(&e, d, heaps, &mut sent.bound_heaps, &mut roots);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage_stages(
@@ -6107,7 +6270,7 @@ impl Metal {
         }
         if self.trace_fails {
             // Each distinct pipeline once, with its draw count: names the pass's shaders.
-            let names = self.pipe_names.borrow();
+            let names = self.pipe_names.lock().unwrap_or_else(|e| e.into_inner());
             let mut seen: Vec<(usize, usize)> = Vec::new();
             for d in &rp.draws {
                 let k = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
@@ -6293,11 +6456,6 @@ fn set_if_changed<T: PartialEq + Copy>(last: &mut Option<T>, v: T) -> bool {
     }
     *last = Some(v);
     true
-}
-
-/// Which heaps a draw or dispatch reads, as addresses (0: none).
-fn heap_key(h: &Heaps<'_, Metal>) -> [usize; 2] {
-    [h.resource, h.sampler].map(|h| h.map_or(0, |h| std::ptr::from_ref(h) as usize))
 }
 
 struct SentCompute<'a> {
@@ -6969,8 +7127,8 @@ mod owed_tests {
         let signals = [(&fence, 1)];
         let before = m.command_buffers();
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals }).unwrap();
-        assert_eq!(m.command_buffers() - before, 3, "21 passes, 8 to a command buffer");
         assert!(m.wait(&fence, 1, 5000), "the last piece signals");
+        assert_eq!(m.command_buffers() - before, 3, "21 passes, 8 to a command buffer");
         // SAFETY: inside the region; the GPU is done with it.
         let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 20 * 8) };
         assert_eq!(&bytes[..8], &[0xEE; 8], "the pieces ran in order");
@@ -6982,8 +7140,8 @@ mod owed_tests {
         let m = m.with_passes_per_buffer(0);
         let before = m.command_buffers();
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 2)] }).unwrap();
-        assert_eq!(m.command_buffers() - before, 1);
         assert!(m.wait(&fence, 2, 5000));
+        assert_eq!(m.command_buffers() - before, 1);
     }
 
     /// A piece of a split submission that cannot start (the queue gives no command buffer) loses
@@ -7617,7 +7775,7 @@ mod owed_tests {
         // SAFETY: inside the region; the GPU is idle.
         unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 16) };
         let event = m.dev.newSharedEvent().unwrap();
-        let owed = Owed::of(vec![], &[], 0);
+        let owed = std::sync::Arc::new(Owed::of(vec![], &[], 0));
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], vec![(event.clone(), 3)]);
         assert_eq!(event.signaledValue(), 0, "not paid while in flight");
         owed.recover();
@@ -7625,8 +7783,9 @@ mod owed_tests {
         assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x11; 8], "the refunded fill");
         assert_eq!(event.signaledValue(), 3, "the refunded signal");
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], vec![(event.clone(), 4)]);
-        // SAFETY: inside the region.
-        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add(8), 8) }, [0x22; 8], "paid at once after the recovery");
+        super::completion::drain(std::time::Duration::from_secs(5));
+        // SAFETY: the late refund is paid, and this range is inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr.add(8), 8) }, [0x22; 8], "paid after the recovery");
         assert_eq!(event.signaledValue(), 4);
     }
 
@@ -7654,9 +7813,10 @@ mod owed_tests {
 
         // An attach that races a finished completion pays at once (the order is the same).
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, unsafe { region.ptr.add(8) } as *const u8), len: 8, value: 0x22 }], Vec::new());
-        // SAFETY: inside the region.
+        super::completion::drain(std::time::Duration::from_secs(5));
+        // SAFETY: the late refund is paid, and this range is inside the region.
         let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 16) };
-        assert_eq!(&bytes[8..], &[0x22; 8], "paid at once past the completion");
+        assert_eq!(&bytes[8..], &[0x22; 8], "paid past the completion");
         // Paid once only: a second payment writes nothing.
         // SAFETY: inside the region.
         unsafe { std::ptr::write_bytes(region.ptr, 0x44, 16) };
@@ -7705,7 +7865,7 @@ mod owed_tests {
         unsafe { std::ptr::write_bytes(region.ptr, 0xEE, 16) };
         let q = m.create_queue().unwrap();
         let cb = m.new_command_buffer(&q).unwrap();
-        let owed = m.commit_piece(&q, &cb, Owed::of(vec![], &[], 0), 1, None);
+        let owed = m.commit_piece(&q, &cb, std::sync::Arc::new(Owed::of(vec![], &[], 0)), 1, None);
         owed.attach_refund(vec![BlitOp::Fill { dst: (&buf, region.ptr as *const u8), len: 8, value: 0x11 }], Vec::new());
         cb.waitUntilCompleted();
         // The handler raises the flag before it pays: wait for the bytes.
@@ -8471,7 +8631,7 @@ mod heap_set_tests {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
-        let Some(set) = heap.set.clone() else { return };
+        let Some(set) = heap.raw_set() else { return };
         let mut weak = Vec::new();
         for i in 0..4 {
             let texture = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
@@ -8592,7 +8752,7 @@ mod heap_set_tests {
             eprintln!("skipped: no residency sets on this system");
             return;
         };
-        let attaches = |heap: &Heap, attached_heaps: &mut Vec<*const Heap>| {
+        let attaches = |heap: &Heap, attached_heaps: &mut Vec<usize>| {
             let mut called = false;
             m.use_heap_cb(heap, attached_heaps, |_| called = true);
             assert_set_matches(heap);
@@ -8628,7 +8788,7 @@ mod heap_set_tests {
             return;
         }
         let q = m.create_queue().unwrap();
-        let attaches = |attached: &mut Vec<*const Heap>| {
+        let attaches = |attached: &mut Vec<usize>| {
             let mut called = false;
             m.use_heap_cb(&heap, attached, |_| called = true);
             called
@@ -8838,7 +8998,7 @@ mod heap_set_tests {
         let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
-        let Some(set) = heap.set.clone() else { return };
+        let Some(set) = heap.raw_set() else { return };
         let heap_buf_weak = objc2::rc::Weak::from_retained(heap.buf());
 
         let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
@@ -8860,7 +9020,7 @@ mod heap_set_tests {
         if let Some((ev, raw)) = gate.encode_wait(1) {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
         }
-        let _owed = m.commit_piece(&q, &cb, Owed::of(Vec::new(), &[], 0), 1, None);
+        let _owed = m.commit_piece(&q, &cb, std::sync::Arc::new(Owed::of(Vec::new(), &[], 0)), 1, None);
         assert_eq!(set.allocationCount(), 3);
 
         drop(heap);
@@ -8891,7 +9051,7 @@ mod heap_set_tests {
         // Case 1: Heap dropped while a CB is in flight, then Metal dropped before let_go_of_done.
         let m1 = Metal::new().unwrap().with_heap_sets();
         let heap1 = m1.create_heap(HeapKind::Resource, 1).unwrap();
-        let Some(set1) = heap1.set.clone() else { return };
+        let Some(set1) = heap1.raw_set() else { return };
         let tex1 = m1.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
         let tex1_weak = objc2::rc::Weak::from_retained(&tex1.tex);
         m1.write_texture(&heap1, 0, &tex1, 0.0);
@@ -8911,7 +9071,7 @@ mod heap_set_tests {
         // Case 2: Metal dropped before Heap is dropped.
         let m2 = Metal::new().unwrap().with_heap_sets();
         let heap2 = m2.create_heap(HeapKind::Resource, 1).unwrap();
-        let Some(set2) = heap2.set.clone() else { return };
+        let Some(set2) = heap2.raw_set() else { return };
         let tex2 = m2.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
         let tex2_weak = objc2::rc::Weak::from_retained(&tex2.tex);
         m2.write_texture(&heap2, 0, &tex2, 0.0);
