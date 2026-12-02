@@ -44,12 +44,169 @@ struct Across {
     writes: super::desc_sites::SpanGens,
 }
 
+type HeapKey = (*const (), usize, usize);
+
+const MIN_BUCKET_LEVEL: u8 = 4; // 16 slots
+const MAX_BUCKET_LEVEL: u8 = 30; // 2^30 slots; level 31 holds larger spans
+
+#[inline]
+fn level_of(first: usize, end: usize) -> u8 {
+    let width = end - first;
+    if width > (1usize << MAX_BUCKET_LEVEL) {
+        31
+    } else {
+        (width.next_power_of_two().trailing_zeros() as u8).clamp(MIN_BUCKET_LEVEL, MAX_BUCKET_LEVEL)
+    }
+}
+
+#[inline]
+fn bucket_range(lvl: u8, first: usize, end: usize) -> (usize, usize) {
+    if lvl == 31 {
+        (0, 0)
+    } else {
+        (first >> lvl, (end - 1) >> lvl)
+    }
+}
+
+#[derive(Default)]
+struct AcrossHeap {
+    tables: FxMap<HeapKey, Across>,
+    active_levels: u32,
+    level_counts: [u32; 32],
+    buckets: FxMap<(u8, usize), Vec<HeapKey>>,
+}
+
+impl AcrossHeap {
+    fn insert(&mut self, key: HeapKey, value: Across) {
+        if self.tables.insert(key, value).is_some() {
+            return;
+        }
+        let lvl = level_of(key.1, key.2);
+        self.active_levels |= 1u32 << lvl;
+        self.level_counts[lvl as usize] += 1;
+        let (b0, b1) = bucket_range(lvl, key.1, key.2);
+        self.buckets.entry((lvl, b0)).or_default().push(key);
+        if b1 != b0 {
+            self.buckets.entry((lvl, b1)).or_default().push(key);
+        }
+    }
+
+    fn remove_bucket_key(&mut self, lvl: u8, bucket: usize, key: HeapKey) {
+        let Some(entries) = self.buckets.get_mut(&(lvl, bucket)) else {
+            return;
+        };
+        if let Some(pos) = entries.iter().position(|&k| k == key) {
+            entries.swap_remove(pos);
+        }
+        if entries.is_empty() {
+            self.buckets.remove(&(lvl, bucket));
+        }
+    }
+
+    fn remove(&mut self, key: HeapKey) {
+        if self.tables.remove(&key).is_none() {
+            return;
+        }
+        let lvl = level_of(key.1, key.2);
+        let (b0, b1) = bucket_range(lvl, key.1, key.2);
+        self.remove_bucket_key(lvl, b0, key);
+        if b1 != b0 {
+            self.remove_bucket_key(lvl, b1, key);
+        }
+        self.level_counts[lvl as usize] -= 1;
+        if self.level_counts[lvl as usize] == 0 {
+            self.active_levels &= !(1u32 << lvl);
+        }
+    }
+
+    fn invalidate(&mut self, first: usize, end: usize) {
+        let mut mask = self.active_levels;
+        let mut to_remove: Vec<HeapKey> = Vec::new();
+        while mask != 0 {
+            let lvl = mask.trailing_zeros() as u8;
+            mask &= mask - 1;
+            let (b0, b1) = bucket_range(lvl, first, end);
+            if b1 - b0 + 1 > self.tables.len() {
+                to_remove.clear();
+                for &k @ (_, a, b) in self.tables.keys() {
+                    if !(end <= a || b <= first) {
+                        to_remove.push(k);
+                    }
+                }
+                for key in to_remove {
+                    self.remove(key);
+                }
+                return;
+            }
+            for b in b0..=b1 {
+                if let Some(keys) = self.buckets.get(&(lvl, b)) {
+                    for &k @ (_, a, b_end) in keys {
+                        if !(end <= a || b_end <= first) {
+                            to_remove.push(k);
+                        }
+                    }
+                }
+            }
+        }
+        for key in to_remove {
+            self.remove(key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct AcrossStore {
+    heaps: FxMap<u64, AcrossHeap>,
+}
+
+impl AcrossStore {
+    fn get(&self, (heap, id, first, end): Table) -> Option<&Across> {
+        self.heaps.get(&heap)?.tables.get(&(id, first, end))
+    }
+
+    fn insert(&mut self, (heap, id, first, end): Table, value: Across) {
+        self.heaps.entry(heap).or_default().insert((id, first, end), value);
+    }
+
+    fn invalidate(&mut self, heap: u64, first: usize, end: usize) {
+        if first >= end {
+            return;
+        }
+        if first == 0 && end == usize::MAX {
+            self.heaps.remove(&heap);
+            return;
+        }
+        let Some(entry) = self.heaps.get_mut(&heap) else {
+            return;
+        };
+        entry.invalidate(first, end);
+        if entry.tables.is_empty() {
+            self.heaps.remove(&heap);
+        }
+    }
+
+    fn prune_expired(&mut self, submission: u64) {
+        self.heaps.retain(|_, entry| {
+            let expired: Vec<HeapKey> = entry
+                .tables
+                .iter()
+                .filter(|(_, a)| submission.saturating_sub(a.marked) >= super::desc_sites::RESCAN_EVERY)
+                .map(|(&k, _)| k)
+                .collect();
+            for key in expired {
+                entry.remove(key);
+            }
+            !entry.tables.is_empty()
+        });
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
     entries: RefCell<FxMap<(u64, *const ()), Clean>>,
     scratch: RefCell<Vec<(usize, usize)>>,
-    across: RefCell<FxMap<Table, Across>>,
+    across: RefCell<AcrossStore>,
     submissions: Cell<u64>,
     skips: Cell<bool>,
 }
@@ -68,7 +225,11 @@ impl CleanTables {
         self.entries.borrow_mut().clear();
         self.active.set(enabled);
         self.skips.set(skips_scans);
-        self.submissions.set(self.submissions.get() + 1);
+        let sub = self.submissions.get() + 1;
+        self.submissions.set(sub);
+        if sub % super::desc_sites::RESCAN_EVERY == 0 {
+            self.across.borrow_mut().prune_expired(sub);
+        }
         Preparation(self)
     }
 
@@ -90,7 +251,7 @@ impl CleanTables {
             return gaps;
         }
         if self.skips.get()
-            && self.across.borrow().get(&table).is_some_and(|a| {
+            && self.across.borrow().get(table).is_some_and(|a| {
                 a.dependencies == dependencies
                     && self.submissions.get().saturating_sub(a.marked) < super::desc_sites::RESCAN_EVERY
                     && a.writes.current()
@@ -171,7 +332,7 @@ impl CleanTables {
 
     /// The table's surviving clean mark's write generations (`BAREMETAL_DESC_SITES=check`, #536).
     pub fn across_gens(&self, table: Table) -> Option<super::desc_sites::SpanGens> {
-        self.across.borrow().get(&table).map(|a| a.writes.clone())
+        self.across.borrow().get(table).map(|a| a.writes.clone())
     }
 
     pub(super) fn written(
@@ -204,9 +365,7 @@ impl CleanTables {
     }
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
-        self.across
-            .borrow_mut()
-            .retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
+        self.across.borrow_mut().invalidate(heap, first, end);
         if !self.active.get() {
             return;
         }
@@ -409,5 +568,57 @@ mod tests {
             let _begin = clean.begin(true, true);
             assert!(!clean.contains(table, deps));
         }
+    }
+
+    #[test]
+    fn across_buckets_handle_boundary_spans_wide_invalidates_and_expiry() {
+        let clean = CleanTables::default();
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let heap = std::ptr::dangling::<()>();
+        let range = baremetal_core::desc_writes::register(0x700_0000, 0x700_0000 + 256 * 4096)
+            .expect("a free slot");
+        let writes = |a, b| super::super::desc_sites::SpanGens::new(Some(range), a, b, 32).expect("inside");
+
+        let boundary = (0x700_0000, heap, 12, 20);
+        let wide = (0x700_0000, heap, 100, 200);
+        let expired = (0x700_0000, heap, 300, 308);
+        {
+            let _begin = clean.begin(true, true);
+            clean.mark(boundary, deps, Some(writes(12, 20)));
+            clean.mark(wide, deps, Some(writes(100, 200)));
+            clean.mark(expired, deps, Some(writes(300, 308)));
+        }
+
+        // Non-overlapping single-slot invalidation preserves every table cleanly.
+        clean.invalidate(0x700_0000, 11, 12);
+        clean.invalidate(0x700_0000, 20, 21);
+        {
+            let _begin = clean.begin(true, true);
+            assert!(clean.contains(boundary, deps));
+            assert!(clean.contains(wide, deps));
+        }
+
+        // Single-slot invalidation inside the second bucket of `boundary` drops only `boundary`.
+        clean.invalidate(0x700_0000, 17, 18);
+        {
+            let _begin = clean.begin(true, true);
+            assert!(!clean.contains(boundary, deps));
+            assert!(clean.contains(wide, deps));
+        }
+
+        // Wide partial invalidation overlapping `wide` drops `wide` and keeps `expired`.
+        clean.invalidate(0x700_0000, 50, 150);
+        {
+            let _begin = clean.begin(true, true);
+            assert!(!clean.contains(wide, deps));
+            assert!(clean.contains(expired, deps));
+        }
+
+        // Advancing cleanly across a periodic RESCAN_EVERY sweep prunes expired marks.
+        for _ in 0..(2 * super::super::desc_sites::RESCAN_EVERY) {
+            let _begin = clean.begin(true, true);
+        }
+        assert!(clean.across.borrow().heaps.is_empty());
+        baremetal_core::desc_writes::unregister(range, 0x700_0000);
     }
 }
