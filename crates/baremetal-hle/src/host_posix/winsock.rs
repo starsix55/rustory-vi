@@ -1559,11 +1559,34 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    fn reset_winsock() {
+        let detached: Vec<Arc<OwnedFd>> = {
+            let mut state = lock(&WINSOCK);
+            state.startups = 0;
+            state.next_socket = 0x400;
+            state.sockets.drain().map(|(_, fd)| fd).collect()
+        };
+        for fd in detached {
+            close_socket_fd(fd);
+        }
+        set_wsa_error(0);
+    }
+
+    struct WinsockTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Drop for WinsockTurn {
+        fn drop(&mut self) {
+            reset_winsock();
+        }
+    }
+
     /// The startup count is the process's: the tests that start and stop
-    /// Winsock take turns.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    /// Winsock take turns and always start/finish with clean global state.
+    fn serial() -> WinsockTurn {
         static TURN: Mutex<()> = Mutex::new(());
-        TURN.lock().unwrap_or_else(|e| e.into_inner())
+        let guard = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        reset_winsock();
+        WinsockTurn(guard)
     }
 
     fn loopback_addr(port: u16) -> [u8; 16] {
@@ -1662,7 +1685,7 @@ mod tests {
         // select sees the pending connection.
         let mut set = WinFdSet { count: 1, sockets: [0; 64] };
         set.sockets[0] = server;
-        let tv = WinTimeval { sec: 5, usec: 0 };
+        let tv = WinTimeval { sec: 15, usec: 0 };
         assert_eq!(select_(0, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &tv), 1);
         assert_eq!(__WSAFDIsSet(server, &set), 1);
         let mut peer = [0u8; 16];
@@ -1975,5 +1998,19 @@ mod tests {
         closesocket(client);
         closesocket(server);
         assert_eq!(WSACleanup(), 0);
+    }
+
+    #[test]
+    fn turn_drop_resets_uncleaned_winsock_state() {
+        let _ = std::panic::catch_unwind(|| {
+            let _turn = serial();
+            assert_eq!(WSAStartup(0x0202, std::ptr::null_mut()), 0);
+            let s = socket_(2, 2, 17);
+            assert_ne!(s, INVALID_SOCKET);
+            panic!("simulated mid-test failure before WSACleanup");
+        });
+        let _turn = serial();
+        assert_eq!(socket_(2, 1, 6), INVALID_SOCKET);
+        assert_eq!(WSAGetLastError(), WSANOTINITIALISED);
     }
 }

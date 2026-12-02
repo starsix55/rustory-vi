@@ -62,9 +62,14 @@ const SPLIT_FOR: Duration = Duration::from_secs(1);
 const MAX_WRITE: usize = 128;
 
 /// Most small archive files (those of runs with none of [`BIG_ARCHIVE_BYTES`]) [`Archive::open_in`]
-/// loads, whole runs, newest first (the newest run whatever its number); the rest are deleted. Each run with a miss writes a file, so many short runs left
-/// many small files, and every lookup searches all of them. Big files don't count (#207).
-const MAX_ARCHIVE_FILES: usize = 64;
+/// loads, whole runs; the rest are deleted. Each run with a miss writes a file, so many short
+/// runs left many small files, and every lookup searches all of them. Big files don't count (#207).
+const MAX_ARCHIVE_FILES: usize = 128;
+
+/// Runs totaling less than 1 MiB (e.g., 1–5 late pipeline writes) are dropped ahead of larger
+/// populated small runs when the small-file count cap is reached, so trickle writes never push
+/// out 30–72 MiB compute pipeline archives (#207, #275).
+const TINY_RUN_BYTES: u64 = 1024 * 1024;
 
 /// Most bytes of pipeline archives [`Archive::open_in`] loads; the rest are deleted. Because
 /// `metal/` outlives translator builds (#19), every translator change whose DXIL differs adds
@@ -97,12 +102,13 @@ struct Run {
 }
 
 /// Which of `runs` (newest first) the caps keep, each whole: big runs take the byte budget first,
-/// newest first; then small runs, newest first, while bytes are left, until one more would make
-/// the small runs' files more than `max_files` (the newest is kept whatever its number). Returns,
-/// in the input order, `None` for a run kept or why it is dropped. shortcut: the plan comes before
-/// loading, so a file Metal then refuses (another GPU or OS) still took its share of the bytes
-/// and may have pushed out one that would have fitted; it is deleted, so the next run plans
-/// without it.
+/// newest first; then populated small runs (`bytes >= TINY_RUN_BYTES`), newest first; then tiny
+/// trickle runs (`bytes < TINY_RUN_BYTES`), newest first, while bytes are left and until one more
+/// would make the small runs' files more than `max_files` (the newest kept run wins whatever its
+/// number). Returns, in the input order, `None` for a run kept or why it is dropped. shortcut: the
+/// plan comes before loading, so a file Metal then refuses (another GPU or OS) still took its
+/// share of the bytes and may have pushed out one that would have fitted; it is deleted, so the
+/// next run plans without it.
 fn keep_runs(runs: &[Run], max_bytes: u64, max_files: usize) -> Vec<Option<Dropped>> {
     let mut out = vec![None; runs.len()];
     let mut total = 0u64;
@@ -118,15 +124,22 @@ fn keep_runs(runs: &[Run], max_bytes: u64, max_files: usize) -> Vec<Option<Dropp
             *out = Some(Dropped::Bytes);
         }
     }
-    let (mut small, mut full) = (0usize, false);
-    for (run, out) in runs.iter().zip(&mut out).filter(|(run, _)| !run.big) {
-        full |= small > 0 && small + run.files > max_files;
-        if full {
-            *out = Some(Dropped::Count);
-        } else if fits(run.bytes) {
-            small += run.files;
-        } else {
-            *out = Some(Dropped::Bytes);
+    let mut small = 0usize;
+    for is_tiny in [false, true] {
+        let mut full = false;
+        for (run, out) in runs
+            .iter()
+            .zip(&mut out)
+            .filter(|(run, _)| !run.big && (run.bytes < TINY_RUN_BYTES) == is_tiny)
+        {
+            full |= small > 0 && small + run.files > max_files;
+            if full {
+                *out = Some(Dropped::Count);
+            } else if fits(run.bytes) {
+                small += run.files;
+            } else {
+                *out = Some(Dropped::Bytes);
+            }
         }
     }
     out
@@ -1882,6 +1895,24 @@ mod tests {
         assert_eq!(kept(&[30, 30, 10, 2]), 60, "a run that passes the cap goes whole, and so do older ones");
         assert_eq!(kept(&[1; 100]), 64, "runs of one file, as before");
         assert_eq!(kept(&[70, 1]), 70, "the newest run is kept");
+    }
+
+    #[test]
+    fn tiny_shards_do_not_evict_populated_small_run_archives() {
+        const MIB: u64 = 1 << 20;
+        let p = "pipelines-0123abcd";
+        let file = |run: u32, bytes: u64| {
+            (std::path::PathBuf::from(format!("/x/{p}-{run}-7-0.metalarchive")), bytes)
+        };
+        // Newest runs include 10 tiny <1 MiB shards, older runs hold 60 x 40 MiB archives (<2 GiB total
+        // if cap allows? Keep total under max_bytes via u64::MAX so count cap drives eviction).
+        let mut files: Vec<_> = (200..210).rev().map(|r| file(r, 128 * 1024)).collect();
+        files.extend((100..160).rev().map(|r| file(r, 40 * MIB)));
+        let kept = keep_files(&files, p, u64::MAX, 64);
+        assert!(kept[..4].iter().all(Option::is_none), "newest 4 tiny shards fill spare slots");
+        assert!(kept[4..10].iter().all(|k| *k == Some(Dropped::Count)), "older tiny shards drop first");
+        assert!(kept[10..].iter().all(Option::is_none), "all 60 populated archives stay");
+        assert_eq!(MAX_ARCHIVE_FILES, 128);
     }
 
     /// Review of #275: a run that misses a little all the time makes fewer files as it goes on.
