@@ -25,7 +25,7 @@ pub struct Metal {
     /// The set of the title's pool buffers, made when the first one is.
     pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
-    pub(crate) counts: std::cell::Cell<ResidencyCounts>,
+    pub(crate) counts: std::sync::Arc<AtomicCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
     pub(crate) archive: std::cell::OnceCell<Option<std::sync::Arc<crate::archive::Archive>>>,
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
@@ -192,6 +192,84 @@ pub struct ResidencyCounts {
     pub requests: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct AtomicCounts {
+    entry_writes: AtomicU64,
+    set_adds: AtomicU64,
+    set_removes: AtomicU64,
+    use_resource: AtomicU64,
+    heap_resources: AtomicU64,
+    heap_entries: AtomicU64,
+    heap_allocations: AtomicU64,
+    heap_set_bytes: AtomicU64,
+    added: AtomicU64,
+    queues: AtomicU64,
+    requests: AtomicU64,
+}
+
+impl AtomicCounts {
+    pub(crate) fn snapshot(&self) -> ResidencyCounts {
+        ResidencyCounts {
+            entry_writes: self.entry_writes.load(Ordering::Relaxed),
+            set_adds: self.set_adds.load(Ordering::Relaxed),
+            set_removes: self.set_removes.load(Ordering::Relaxed),
+            use_resource: self.use_resource.load(Ordering::Relaxed),
+            heap_resources: self.heap_resources.load(Ordering::Relaxed),
+            heap_entries: self.heap_entries.load(Ordering::Relaxed),
+            heap_allocations: self.heap_allocations.load(Ordering::Relaxed),
+            heap_set_bytes: self.heap_set_bytes.load(Ordering::Relaxed),
+            added: self.added.load(Ordering::Relaxed),
+            queues: self.queues.load(Ordering::Relaxed),
+            requests: self.requests.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn add_entry_writes(&self, n: u64) {
+        self.entry_writes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_use_resource(&self, n: u64) {
+        self.use_resource.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_heap_resources(&self, n: u64) {
+        self.heap_resources.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_requests(&self, n: u64) {
+        self.requests.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_added(&self, n: u64) {
+        self.added.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_queues(&self, n: u64) {
+        self.queues.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_set_ops(&self, adds: u64, removes: u64) {
+        if adds != 0 {
+            self.set_adds.fetch_add(adds, Ordering::Relaxed);
+        }
+        if removes != 0 {
+            self.set_removes.fetch_add(removes, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_heap_set(&self, entries: u64, allocations: u64, set_bytes: u64) {
+        self.heap_entries.fetch_max(entries, Ordering::Relaxed);
+        self.heap_allocations.fetch_max(allocations, Ordering::Relaxed);
+        self.heap_set_bytes.fetch_max(set_bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_heap_use(&self, resources: u64, entries: u64, allocations: u64) {
+        self.heap_resources.fetch_add(resources, Ordering::Relaxed);
+        self.heap_entries.fetch_max(entries, Ordering::Relaxed);
+        self.heap_allocations.fetch_max(allocations, Ordering::Relaxed);
+    }
+}
+
 impl Metal {
     /// Whether residency sets are in use (macOS 15 and later, unless switched off).
     pub fn residency_sets(&self) -> bool {
@@ -205,13 +283,8 @@ impl Metal {
     }
 
     pub fn residency_counts(&self) -> ResidencyCounts {
-        self.counts.get()
-    }
-
-    pub(crate) fn count(&self, f: impl FnOnce(&mut ResidencyCounts)) {
-        let mut c = self.counts.get();
-        f(&mut c);
-        self.counts.set(c);
+        crate::gfx::encode_worker::drain();
+        self.counts.snapshot()
     }
 }
 
@@ -701,7 +774,7 @@ impl Metal {
             residency_sets: self.residency_sets,
             pool_sets: self.pool_sets,
             pool_set: Default::default(),
-            counts: Default::default(),
+            counts: self.counts.clone(),
             archive,
             compiling: Default::default(),
             compiling_render: Default::default(),
@@ -1330,7 +1403,7 @@ impl ComputeBackend for Metal {
         for b in buffers.iter().filter(|b| b.pool && !b.is_resident()) {
             set.addAllocation(ProtocolObject::from_ref(&*b.buf));
             *b.resident.borrow_mut() = Some(set.clone());
-            self.count(|c| c.added += 1);
+            self.counts.add_added(1);
             joined = true;
         }
         if joined {
@@ -1338,7 +1411,7 @@ impl ComputeBackend for Metal {
         }
         if !queue.1.swap(true, Ordering::AcqRel) {
             queue.0.addResidencySet(&set);
-            self.count(|c| c.queues += 1);
+            self.counts.add_queues(1);
         }
         Ok(())
     }

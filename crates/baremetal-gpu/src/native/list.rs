@@ -2256,9 +2256,14 @@ impl<B: GraphicsBackend> NativeList<B> {
             return;
         }
         if super::textures::bake::record_sources() && !self.may_bake {
-            self.may_bake = insertions.iter().any(|(_, cmd)| {
-                matches!(cmd, Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. }
-                    if super::textures::bake::is_heap_draw(b))
+            self.may_bake = insertions.iter().any(|(_, cmd)| match cmd {
+                Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. } => {
+                    super::textures::bake::is_heap_draw(b)
+                }
+                Cmd::Dispatch { pso, heaps: (Some(_), _), .. } => {
+                    pso.binding.as_ref().is_some_and(super::textures::bake::is_heap_draw)
+                }
+                _ => false,
             });
         }
         if self.cmds.is_empty() {
@@ -2478,6 +2483,10 @@ impl<B: GraphicsBackend> NativeList<B> {
             .ok_or("dispatch without a compute pipeline")?;
         if indirect.is_none() && skip_direct_dispatch(groups) {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::record_sources() && self.state.heaps.0.is_some() {
+            self.may_bake |= pso.binding.as_ref().is_some_and(super::textures::bake::is_heap_draw);
         }
         let recorded = super::recorded_root::RecordedArgs::capture(
             pso.binding.as_ref(),

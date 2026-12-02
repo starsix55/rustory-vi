@@ -434,10 +434,7 @@ impl Heap {
             };
             adds += more_adds;
             removes += more_removes;
-            metal.count(|c| {
-                c.set_adds += adds;
-                c.set_removes += removes;
-            });
+            metal.counts.add_set_ops(adds, removes);
             frame_time::count(Metric::SetAdds, adds);
             frame_time::count(Metric::SetRemoves, removes);
             if adds != 0 || removes != 0 {
@@ -1254,7 +1251,7 @@ impl Metal {
             }
             // SAFETY: same live slot, with descriptor-write exclusion as above.
             unsafe { p.write_volatile(words); }
-            self.count(|c| c.entry_writes += 1);
+            self.counts.add_entry_writes(1);
             if heap.trace_mirrors { frame_time::count(kind, 1); }
             if old_id == new_id && same_view {
                 drop(dense);
@@ -1306,7 +1303,7 @@ impl Metal {
         }
         // SAFETY: same live slot, with descriptor-write exclusion as above.
         unsafe { p.write_volatile(words); }
-        self.count(|c| c.entry_writes += 1);
+        self.counts.add_entry_writes(1);
         if heap.trace_mirrors { frame_time::count(kind, 1); }
         if same_allocation && same_view {
             drop(refs);
@@ -1479,7 +1476,7 @@ impl Metal {
             let Some(_changes) = RESIDENCY.changes() else { return };
             let _guard = set.lock.lock().unwrap_or_else(|e| e.into_inner());
             crate::metal::residency_timed("request", Some(&**set), || set.requestResidency());
-            self.count(|c| c.requests += 1);
+            self.counts.add_requests(1);
         }
     }
 
@@ -1502,11 +1499,11 @@ impl Metal {
                 }
                 heap.commit_set(self);
                 self.request(set);
-                self.count(|c| {
-                    c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
-                    c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
-                    c.heap_set_bytes = c.heap_set_bytes.max(set.allocatedSize());
-                });
+                self.counts.record_heap_set(
+                    heap.named_entries() as u64,
+                    heap.named_allocations() as u64,
+                    set.allocatedSize(),
+                );
             } else if heap.views_dirty.get() {
                 heap.flush_retired_views(self);
             }
@@ -1600,7 +1597,7 @@ impl Metal {
         for (sh, st) in samplers {
             let buf_ptr = NonNull::from(ProtocolObject::from_ref(&**sh.buffer()));
             use_batch(std::slice::from_ref(&buf_ptr), MTLResourceUsage::Read, st);
-            self.count(|c| c.heap_resources += 1);
+            self.counts.add_heap_resources(1);
         }
 
         for plan in resources {
@@ -1642,11 +1639,7 @@ impl Metal {
                 if !overrides.is_empty() {
                     emit_scoped_ranges(rh, overrides, None, &mut use_batch);
                 }
-                self.count(|c| {
-                    c.heap_resources += 1 + allocs_len;
-                    c.heap_entries = c.heap_entries.max(refs_len);
-                    c.heap_allocations = c.heap_allocations.max(allocs_len);
-                });
+                self.counts.record_heap_use(1 + allocs_len, refs_len, allocs_len);
             } else {
                 let distinct = emit_scoped_ranges(
                     rh,
@@ -1654,11 +1647,7 @@ impl Metal {
                     Some((buf_ptr, false, buf_stages)),
                     &mut use_batch,
                 );
-                self.count(|c| {
-                    c.heap_resources += 1 + distinct;
-                    c.heap_entries = c.heap_entries.max(refs_len);
-                    c.heap_allocations = c.heap_allocations.max(allocs_len);
-                });
+                self.counts.record_heap_use(1 + distinct, refs_len, allocs_len);
             }
         }
     }
@@ -1908,7 +1897,7 @@ impl ResourceBackend for Metal {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             } else {
                 unsafe { p.write_volatile(words); }
-                self.count(|c| c.entry_writes += 1);
+                self.counts.add_entry_writes(1);
                 if heap.trace_mirrors { frame_time::count(kind, 1); }
             }
             if same {
@@ -1934,7 +1923,7 @@ impl ResourceBackend for Metal {
                     if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 } else {
                     unsafe { p.write_volatile(words); }
-                    self.count(|c| c.entry_writes += 1);
+                    self.counts.add_entry_writes(1);
                     if heap.trace_mirrors { frame_time::count(kind, 1); }
                 }
                 if heap.trace_mirrors { frame_time::count(Metric::BufferFast, 1); }
@@ -2050,7 +2039,7 @@ impl ResourceBackend for Metal {
                 }
                 // SAFETY: same live slot and unchanged backing/view; only offset/size words changed.
                 unsafe { p.write_volatile(words); }
-                self.count(|c| c.entry_writes += 1);
+                self.counts.add_entry_writes(1);
                 if heap.trace_mirrors { frame_time::count(Metric::MirrorTyped, 1); }
                 drop(views);
                 heap.note_entry(index, false, false);
@@ -5376,7 +5365,7 @@ impl Metal {
     fn names(&self, b: &Buffer, set_on_queue: bool) -> bool {
         let needed = !(set_on_queue && b.is_resident());
         if needed {
-            self.count(|c| c.use_resource += 1);
+            self.counts.add_use_resource(1);
         }
         needed
     }

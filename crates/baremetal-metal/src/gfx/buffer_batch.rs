@@ -193,7 +193,7 @@ impl Metal {
             heap.typed_views.set(state.typed());
             drop(ro);
             drop(state);
-            self.count(|c| c.entry_writes += written);
+            self.counts.add_entry_writes(written);
             if heap.trace_mirrors {
                 frame_time::count(Metric::EntrySame, same_count);
                 frame_time::count(Metric::BufferFast, fast);
@@ -261,7 +261,7 @@ impl Metal {
                 (w + written, s + same, n + null)
             })
         });
-        self.count(|c| c.entry_writes += written);
+        self.counts.add_entry_writes(written);
         if heap.trace_mirrors {
             frame_time::count(Metric::EntrySame, entries.len() as u64 - written);
             frame_time::count(Metric::BufferFast, same);

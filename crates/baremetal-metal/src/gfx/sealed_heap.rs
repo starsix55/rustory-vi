@@ -210,11 +210,11 @@ impl Metal {
             heap.commit_set(self);
             if let Some(set) = &heap.set {
                 self.request(set);
-                self.count(|c| {
-                    c.heap_entries = c.heap_entries.max(heap.named_entries() as u64);
-                    c.heap_allocations = c.heap_allocations.max(heap.named_allocations() as u64);
-                    c.heap_set_bytes = c.heap_set_bytes.max(set.allocatedSize());
-                });
+                self.counts.record_heap_set(
+                    heap.named_entries() as u64,
+                    heap.named_allocations() as u64,
+                    set.allocatedSize(),
+                );
             }
         } else if heap.views_dirty.get() {
             heap.flush_retired_views(self);
