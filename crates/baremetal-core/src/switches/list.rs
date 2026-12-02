@@ -629,6 +629,8 @@ super::switches! {
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 24 GiB+, pool 48 GiB+";
+    METALFX_FRAME_INTERPOLATION: Bool = "off", Metal, Experimental, OnlyOne,
+        "Enables MetalFX frame interpolation scaffolding at 25 real FPS or more (#745; review by 2026-12-16)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_GPU_FAMILY: Enum = "off", Metal, Experimental, Value,
