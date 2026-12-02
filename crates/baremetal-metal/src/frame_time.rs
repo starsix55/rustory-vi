@@ -315,6 +315,11 @@ metrics! {
     AllocMib => ("alloc_mib", Count),
     PrivateStage => ("private_stage", Ms),
     PrivateStages => ("private_stages", Count),
+    // #745 C1.2: render pass boundaries between draws on the same texture levels through
+    // different view objects (one pass with `BAREMETAL_MERGE_SAME_TARGETS=1`), and render passes
+    // on the targets of the render pass before them with other passes between.
+    RpSameSubresource => ("rp_same_subresource", Count),
+    RpRepeatTargets => ("rp_repeat_targets", Count),
 }
 
 impl Metric {
