@@ -40,6 +40,7 @@ impl Hasher for FxHash {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHash>>;
 
 const PAGE: usize = 4096;
+const ALLOC_CHUNK: usize = 64;
 
 /// Pages and their bytes made by every live heap (`BAREMETAL_TRACE_MEMORY`).
 static PAGES: AtomicUsize = AtomicUsize::new(0);
@@ -96,6 +97,10 @@ pub(crate) struct Dense<R, V> {
     /// Whether retired allocations wait for a commit (a residency set exists). Without one they
     /// are released at once, as the per-encoder naming needs nothing kept.
     keep_retired: bool,
+    /// Dirty 64-slot allocation chunks whose live membership changed since last snapshot sync.
+    dirty_alloc_chunks: Vec<bool>,
+    /// Dirty 4096-slot pages whose typed view set changed since last snapshot sync.
+    dirty_view_pages: Vec<bool>,
 }
 
 impl<R, V> Drop for Dense<R, V> {
@@ -108,8 +113,9 @@ impl<R, V> Drop for Dense<R, V> {
 
 impl<R, V> Dense<R, V> {
     pub fn new(len: usize, keep_retired: bool) -> Self {
+        let pages = len.div_ceil(PAGE);
         Self {
-            pages: std::iter::repeat_with(|| None).take(len.div_ceil(PAGE)).collect(),
+            pages: std::iter::repeat_with(|| None).take(pages).collect(),
             len,
             allocations: vec![None],
             free: Vec::new(),
@@ -121,6 +127,18 @@ impl<R, V> Dense<R, V> {
             retired: 0,
             views: Vec::new(),
             keep_retired,
+            dirty_alloc_chunks: Vec::new(),
+            dirty_view_pages: vec![false; pages],
+        }
+    }
+
+    #[inline]
+    fn mark_alloc_chunk(&mut self, id: u32) {
+        let chunk = id as usize / ALLOC_CHUNK;
+        if chunk >= self.dirty_alloc_chunks.len() {
+            self.dirty_alloc_chunks.resize(chunk + 1, true);
+        } else {
+            self.dirty_alloc_chunks[chunk] = true;
         }
     }
 
@@ -236,12 +254,15 @@ impl<R, V> Dense<R, V> {
         let new_id = if old_key == key { old_id } else { key.map_or(0, |k| self.id(k, make)) };
         let mut change = Change::default();
         if old_id != new_id {
+            let mut added_id = None;
+            let mut retired_id = None;
             if new_id != 0 {
                 let a = self.allocations[new_id as usize].as_mut().expect("named allocation");
                 if a.count == 0 {
                     self.retired -= 1;
                     self.live += 1;
                     change.added = true;
+                    added_id = Some(new_id);
                 }
                 a.count += 1;
             }
@@ -252,15 +273,24 @@ impl<R, V> Dense<R, V> {
                     self.retired += 1;
                     self.live -= 1;
                     change.retired = true;
+                    retired_id = Some(old_id);
                 }
+            }
+            if let Some(id) = added_id {
+                self.mark_alloc_chunk(id);
+            }
+            if let Some(id) = retired_id {
+                self.mark_alloc_chunk(id);
             }
             self.entries = self.entries + usize::from(new_id != 0) - usize::from(old_id != 0);
         }
-        let slot = &mut self.pages[index / PAGE].as_mut().expect("made")[index % PAGE];
+        let page_idx = index / PAGE;
+        let slot = &mut self.pages[page_idx].as_mut().expect("made")[index % PAGE];
         slot.allocation = new_id;
         if slot.view.is_some() || view.is_some() {
             self.typed = self.typed + usize::from(view.is_some()) - usize::from(slot.view.is_some());
             let old_view = std::mem::replace(&mut slot.view, view);
+            self.dirty_view_pages[page_idx] = true;
             // Any overwritten or cleared view waits for the commit when residency sets are on,
             // even if another entry still keeps its backing allocation resident.
             if self.keep_retired && let Some(old_view) = old_view {
@@ -273,6 +303,7 @@ impl<R, V> Dense<R, V> {
 
     /// Slab slot `id` has no entry and nothing pending in Metal: the heap lets the object go.
     fn release(&mut self, id: u32) -> R {
+        self.mark_alloc_chunk(id);
         let a = self.allocations[id as usize].take().expect("a retired allocation");
         assert!(a.count == 0 && !a.committed, "only an allocation Metal no longer holds is released");
         self.ids.remove(&a.key);
@@ -326,6 +357,90 @@ impl<R, V> Dense<R, V> {
     /// residency-set membership changed).
     pub fn take_retired_views(&mut self) -> Vec<V> {
         std::mem::take(&mut self.views)
+    }
+
+    /// Refreshes only the 64-allocation chunks whose live membership changed since the last sync,
+    /// returning immutable per-chunk slices and the total live allocation count.
+    pub fn sync_alloc_chunks(
+        &mut self,
+        cache: &mut Vec<std::sync::Arc<[R]>>,
+    ) -> (Box<[std::sync::Arc<[R]>]>, usize)
+    where
+        R: Clone,
+    {
+        let chunks = self.allocations.len().div_ceil(ALLOC_CHUNK);
+        let prev = cache.len();
+        if cache.len() < chunks {
+            cache.resize_with(chunks, || std::sync::Arc::from([]));
+        }
+        if self.dirty_alloc_chunks.len() < chunks {
+            self.dirty_alloc_chunks.resize(chunks, true);
+        }
+        let mut total = 0usize;
+        for (c, slot) in cache.iter_mut().enumerate().take(chunks) {
+            if c >= prev || self.dirty_alloc_chunks[c] {
+                let start = c * ALLOC_CHUNK;
+                let end = ((c + 1) * ALLOC_CHUNK).min(self.allocations.len());
+                let rebuilt: Vec<R> = self.allocations[start..end]
+                    .iter()
+                    .flatten()
+                    .filter(|a| a.count != 0)
+                    .map(|a| a.resource.clone())
+                    .collect();
+                *slot = std::sync::Arc::from(rebuilt);
+                self.dirty_alloc_chunks[c] = false;
+            }
+            total += slot.len();
+        }
+        (cache[..chunks].to_vec().into_boxed_slice(), total)
+    }
+
+    /// Refreshes only the 4096-slot pages whose typed view set changed since the last sync.
+    pub fn sync_view_pages(
+        &mut self,
+        cache: &mut Vec<std::sync::Arc<[V]>>,
+        mut key: impl FnMut(&V) -> usize,
+    ) -> Box<[std::sync::Arc<[V]>]>
+    where
+        V: Clone,
+    {
+        if self.typed == 0 {
+            self.dirty_view_pages.fill(false);
+            return Box::default();
+        }
+        let pages = self.pages.len();
+        if cache.len() < pages {
+            cache.resize_with(pages, || std::sync::Arc::from([]));
+        }
+        for (p, slot) in cache.iter_mut().enumerate().take(pages) {
+            if self.dirty_view_pages[p] {
+                let rebuilt = match &self.pages[p] {
+                    Some(page_slots) => {
+                        let mut seen = std::collections::HashSet::with_hasher(
+                            std::hash::BuildHasherDefault::<FxHash>::default(),
+                        );
+                        let mut views = Vec::new();
+                        for s in page_slots.iter() {
+                            if let Some(view) = &s.view
+                                && seen.insert(key(view))
+                            {
+                                views.push(view.clone());
+                            }
+                        }
+                        views
+                    }
+                    None => Vec::new(),
+                };
+                *slot = std::sync::Arc::from(rebuilt);
+                self.dirty_view_pages[p] = false;
+            }
+        }
+        let non_empty: Vec<std::sync::Arc<[V]>> = cache[..pages]
+            .iter()
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .collect();
+        non_empty.into_boxed_slice()
     }
 }
 

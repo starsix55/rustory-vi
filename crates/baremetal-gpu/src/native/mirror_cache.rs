@@ -223,11 +223,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let changed = (self.cache_keep && since < generation && !self.memory.released_pending())
             .then(|| self.memory.changed_since(since))
             .flatten();
+        let spans = self.spans.borrow();
         self.mirror_cache.borrow_mut().retain(|record, c| {
-            let mut keep = c.current_memory(generation);
+            let span_live = !c.span.is_some_and(|(key, version)| {
+                spans.get(&key).is_none_or(|s| s.version != version)
+            });
+            let mut keep = span_live && c.current_memory(generation);
             // One whose resource was registered again since can never replay: it goes too, so
             // that it does not hold the old texture or buffer until its record comes round again.
             if !keep
+                && span_live
                 && let Some(changed) = &changed
                 && c.untouched(changed)
                 && c.stamp.resources.is_none_or(|(key, version)| self.resource_version(key) == version)
@@ -238,7 +243,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(*record, keep);
             keep
         });
-        self.forget_stale_spans();
     }
 
     pub(super) fn forget_stale_spans(&self) {

@@ -1280,22 +1280,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if self.ensure_memo.len() > 1 << 16 {
             self.ensure_memo.clear();
         }
+        let readable = memo.is_some().then(|| self.host.records_readable(heap));
         for &index in indices {
             let mut memoed = false;
-            if memo.is_some() {
-                let record = self.host.entry_record(heap, index);
-                memoed = self.ensure_memo.get(&(heap.start, index)).is_some_and(|m| {
-                    m.record == record
-                        && self.sync_serial.saturating_sub(m.serial) < MEMO_KEEP
-                        && m.shown.is_none_or(|(key, version)| {
-                            heap.shows_at(index) == Some(key)
-                                && self.host.resource_version(key) == version
-                                && self.host.mirror_carries(heap, index, &record, key, version)
-                        })
-                });
+            if let Some(readable) = readable {
+                let mut memo_has_tex = false;
+                if let Some(m) = self.ensure_memo.get(&(heap.start, index))
+                    && self.sync_serial.saturating_sub(m.serial) < MEMO_KEEP
+                {
+                    let record = self.host.entry_record_with(heap, index, readable);
+                    if m.record == record && self.host.entry_memo_matches(heap, index, &record, m.shown) {
+                        memoed = true;
+                        memo_has_tex = m.shown.is_some();
+                    }
+                }
                 if memoed && memo == Some(false) {
                     found.memo_hits += 1;
-                    found.textures += usize::from(self.ensure_memo[&(heap.start, index)].shown.is_some());
+                    found.textures += usize::from(memo_has_tex);
                     continue;
                 }
             }

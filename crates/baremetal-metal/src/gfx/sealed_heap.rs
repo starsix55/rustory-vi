@@ -69,19 +69,22 @@ struct Slot {
 // SAFETY: `raw_res` points into objects held alive in `_allocations` for the entire lifetime of
 // `Generation`.
 struct Generation {
-    // Must drop before `buffer`, `_allocations`, `_views`, and `_samplers` so allocations remain
-    // valid until `ResidencySet` detaches them.
+    // Must drop before `buffer`, `_alloc_chunks`, `_allocations`, `_view_pages`, `_views`, and
+    // `_samplers` so allocations remain valid until `ResidencySet` detaches them.
     set: Option<Arc<ResidencySet>>,
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     gpu_address: u64,
     kind: HeapKind,
     count: usize,
+    alloc_count: usize,
     slots: Box<[Slot]>,
     read_only_resources: Box<[RawRes]>,
     writable_resources: Box<[RawRes]>,
-    _allocations: Box<[Res]>,
-    _views: Box<[TextureObject]>,
-    _samplers: Box<[SamplerObject]>,
+    _alloc_chunks: Box<[Arc<[Res]>]>,
+    _allocations: Option<Arc<[Res]>>,
+    _view_pages: Box<[Arc<[TextureObject]>]>,
+    _views: Option<Arc<[TextureObject]>>,
+    _samplers: Arc<[SamplerObject]>,
 }
 
 // SAFETY: The generation contains no Rust state shared with its writable heap. Metal handles
@@ -97,8 +100,6 @@ fn build_generation(
     set: Option<Arc<ResidencySet>>,
     always_build_slots: bool,
 ) -> Generation {
-    let mut allocations = Vec::with_capacity(heap.named_allocations());
-    heap.each_allocation(|_, allocation| allocations.push(allocation.clone()));
     let need_slices = set.is_none();
     let (read_only_resources, writable_resources) = if need_slices {
         heap.with_slices(|ro, rw| (Box::from(ro), Box::from(rw)))
@@ -108,24 +109,44 @@ fn build_generation(
 
     let need_slots = always_build_slots || need_slices;
     let need_views = need_slots || heap.typed_views.get() > 0;
-    let mut views = Vec::new();
+
+    let (alloc_chunks, allocations, alloc_count) = match &heap.dense {
+        Some(dense) => {
+            let mut cache = heap.cached_alloc_chunks.borrow_mut();
+            let (chunks, total) = dense.borrow_mut().sync_alloc_chunks(&mut cache);
+            (chunks, None, total)
+        }
+        None => {
+            if always_build_slots
+                || heap.alloc_cache_dirty.replace(false)
+                || heap.cached_allocations.borrow().is_none()
+            {
+                let mut list = Vec::with_capacity(heap.named_allocations());
+                heap.each_allocation(|_, allocation| list.push(allocation.clone()));
+                *heap.cached_allocations.borrow_mut() = Some(Arc::from(list));
+            }
+            let cached = heap.cached_allocations.borrow().as_ref().expect("cached").clone();
+            let count = cached.len();
+            (Box::default(), Some(cached), count)
+        }
+    };
+
     let mut slots = Vec::new();
-    if need_views {
+    let (view_pages, views) = if need_slots {
+        let mut collected_views = Vec::new();
         let mut seen_views = HashSet::with_hasher(FxBuild::default());
         let read_only = heap.read_only.borrow();
         let mut record = |index: usize, allocation: &Res, view: Option<&TextureObject>| {
             if let Some(view) = view
                 && seen_views.insert(Retained::as_ptr(view) as usize)
             {
-                views.push(view.clone());
+                collected_views.push(view.clone());
             }
-            if need_slots {
-                slots.push(Slot {
-                    index,
-                    allocation: NonNull::from(&**allocation),
-                    read_only: read_only.contains(&index),
-                });
-            }
+            slots.push(Slot {
+                index,
+                allocation: NonNull::from(&**allocation),
+                read_only: read_only.contains(&index),
+            });
         };
         if let Some(dense) = &heap.dense {
             for (index, _, allocation, view) in dense.borrow().iter() {
@@ -133,34 +154,59 @@ fn build_generation(
             }
         } else {
             let refs = heap.refs.borrow();
-            if need_slots {
-                let mut entries: Vec<_> = refs.iter().collect();
-                entries.sort_unstable_by_key(|&(&index, _)| index);
-                for (&index, entry) in entries {
-                    record(index, &entry.0, entry.1.as_ref());
-                }
-            } else {
-                for (&index, entry) in refs.iter() {
-                    if let Some(view) = &entry.1
-                        && seen_views.insert(Retained::as_ptr(view) as usize)
-                    {
-                        views.push(view.clone());
-                    }
-                    let _ = index;
-                }
+            let mut entries: Vec<_> = refs.iter().collect();
+            entries.sort_unstable_by_key(|&(&index, _)| index);
+            for (&index, entry) in entries {
+                record(index, &entry.0, entry.1.as_ref());
             }
         }
-    }
+        (Box::default(), Some(Arc::from(collected_views)))
+    } else if need_views {
+        match &heap.dense {
+            Some(dense) => {
+                let mut cache = heap.cached_view_pages.borrow_mut();
+                let pages = dense
+                    .borrow_mut()
+                    .sync_view_pages(&mut cache, |view| Retained::as_ptr(view) as usize);
+                (pages, None)
+            }
+            None => {
+                if heap.view_cache_dirty.replace(false) || heap.cached_views.borrow().is_none() {
+                    let mut seen_views = HashSet::with_hasher(FxBuild::default());
+                    let mut collected = Vec::new();
+                    for entry in heap.refs.borrow().values() {
+                        if let Some(view) = &entry.1
+                            && seen_views.insert(Retained::as_ptr(view) as usize)
+                        {
+                            collected.push(view.clone());
+                        }
+                    }
+                    *heap.cached_views.borrow_mut() = Some(Arc::from(collected));
+                }
+                (Box::default(), heap.cached_views.borrow().clone())
+            }
+        }
+    } else {
+        (Box::default(), None)
+    };
 
     let samplers = if heap.kind == HeapKind::Sampler {
-        metal
-            .samplers
-            .borrow()
-            .iter()
-            .map(|(_, s)| s.clone())
-            .collect()
+        let epoch = metal.samplers_epoch.get();
+        let mut cached = heap.cached_samplers.borrow_mut();
+        if always_build_slots || cached.0 != epoch {
+            let list: Arc<[SamplerObject]> = Arc::from(
+                metal
+                    .samplers
+                    .borrow()
+                    .iter()
+                    .map(|(_, s)| s.clone())
+                    .collect::<Vec<_>>(),
+            );
+            *cached = (epoch, list);
+        }
+        cached.1.clone()
     } else {
-        Box::default()
+        Arc::from([])
     };
 
     Generation {
@@ -169,11 +215,14 @@ fn build_generation(
         buffer,
         kind: heap.kind,
         count: heap.count,
+        alloc_count,
         slots: slots.into_boxed_slice(),
         read_only_resources,
         writable_resources,
-        _allocations: allocations.into_boxed_slice(),
-        _views: views.into_boxed_slice(),
+        _alloc_chunks: alloc_chunks,
+        _allocations: allocations,
+        _view_pages: view_pages,
+        _views: views,
         _samplers: samplers,
     }
 }
@@ -294,7 +343,7 @@ impl SealedHeap {
     }
 
     pub(super) fn named_resources(&self) -> (usize, usize) {
-        (self.0.slots.len(), self.0._allocations.len())
+        (self.0.slots.len(), self.0.alloc_count)
     }
 
     pub(super) fn has_residency_set(&self) -> bool {
@@ -410,7 +459,7 @@ mod tests {
             let generation = metal.seal_heap(heap).ok().unwrap();
             drop(buffer);
             assert_eq!(generation.slot_allocation(0), generation.slot_allocation(1));
-            assert_eq!(generation.0._allocations.len(), 1);
+            assert_eq!(generation.0.alloc_count, 1);
             assert!(buffer_ref.load().is_some() && view_ref.load().is_some());
             drop(generation);
             (buffer_ref, view_ref)

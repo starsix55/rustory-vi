@@ -281,6 +281,14 @@ pub struct Heap {
     cached_sealed: RefCell<Option<SealedHeap>>,
     cached_samplers_epoch: Cell<u64>,
     sealed_valid: Cell<bool>,
+    /// Chunked allocation and typed-view snapshots shared across generations when unchanged.
+    cached_alloc_chunks: RefCell<Vec<std::sync::Arc<[Res]>>>,
+    cached_allocations: RefCell<Option<std::sync::Arc<[Res]>>>,
+    alloc_cache_dirty: Cell<bool>,
+    cached_view_pages: RefCell<Vec<std::sync::Arc<[TextureObject]>>>,
+    cached_views: RefCell<Option<std::sync::Arc<[TextureObject]>>>,
+    view_cache_dirty: Cell<bool>,
+    cached_samplers: RefCell<(u64, std::sync::Arc<[Retained<ProtocolObject<dyn MTLSamplerState>>]>)>,
     /// Weak reference to [`Metal::kept_until_done`] so dropping a heap while command buffers
     /// referencing its residency set are in flight defers teardown until `work_done`.
     kept: std::rc::Weak<RefCell<std::collections::VecDeque<KeptEntry>>>,
@@ -1221,7 +1229,9 @@ impl Metal {
             let retired_views = dense.retired_views();
             let full = dense.retired() + retired_views > RETIRED_OBJECTS;
             drop(dense);
-            heap.invalidate_sealed();
+            if heap.set.is_none() || change.added || change.retired || !same_view {
+                heap.invalidate_sealed();
+            }
             heap.note_entry(index, keep.is_some() && !can_write, change.added || change.retired);
             if heap.set.is_some() {
                 if change.added || change.retired {
@@ -1276,8 +1286,17 @@ impl Metal {
             None => refs.remove(&index),
         };
         drop(refs);
-        heap.invalidate_sealed();
-        heap.note_entry(index, new_id.is_some() && !can_write, added || retired.is_some());
+        let alloc_changed = added || retired.is_some();
+        if alloc_changed {
+            heap.alloc_cache_dirty.set(true);
+        }
+        if !same_view {
+            heap.view_cache_dirty.set(true);
+        }
+        if heap.set.is_none() || alloc_changed || !same_view {
+            heap.invalidate_sealed();
+        }
+        heap.note_entry(index, new_id.is_some() && !can_write, alloc_changed);
         let removed_typed = old.as_ref().is_some_and(|r| r.1.is_some());
         if added_typed != removed_typed {
             let n = heap.typed_views.get();
@@ -1363,6 +1382,13 @@ impl Metal {
             cached_sealed: RefCell::default(),
             cached_samplers_epoch: Cell::new(0),
             sealed_valid: Cell::new(false),
+            cached_alloc_chunks: RefCell::default(),
+            cached_allocations: RefCell::default(),
+            alloc_cache_dirty: Cell::new(true),
+            cached_view_pages: RefCell::default(),
+            cached_views: RefCell::default(),
+            view_cache_dirty: Cell::new(true),
+            cached_samplers: RefCell::new((u64::MAX, std::sync::Arc::from([]))),
             kept: Rc::downgrade(&self.kept_until_done),
         };
         heap.commit_set(self);

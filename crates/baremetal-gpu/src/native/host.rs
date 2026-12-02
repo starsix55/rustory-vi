@@ -437,6 +437,13 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
+    /// #533: pool-backed blocks held from the title's allocator until the fence of their release
+    /// (`BAREMETAL_HOLD_UNTIL_FENCE`), in their own fence-ordered queue
+    /// ([`hold_until_fence::FenceHolds`]) so a title-lock drop that reclaims memory pays one
+    /// fence check, not a walk of every held block. Declared before [`Self::held_memory`], whose
+    /// `Drop` frees what it can first.
+    #[cfg(target_os = "macos")]
+    fence_holds: RefCell<super::hold_until_fence::FenceHolds>,
     /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
     /// were still live in Metal. Declared last so all host-held buffers, caches, and heaps drop
     /// before [`HeldMemories::drop`] frees any backing memory.
@@ -541,7 +548,7 @@ pub(super) type SpanRef = ((usize, usize), u64);
 
 /// The longest title range one span buffer covers.
 const SPAN_LIMIT: usize = 1 << 30;
-const IDLE_SPANS: usize = 64;
+const IDLE_SPANS: usize = 1024;
 
 struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
@@ -914,6 +921,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            fence_holds: RefCell::default(),
             #[cfg(target_os = "macos")]
             held_memory: RefCell::default(),
             #[cfg(target_os = "macos")]
@@ -2472,20 +2481,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
         acc
     }
 
-    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
-    /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
+    /// Whether `shown` still describes the resource currently mirrored at entry `index` of `heap`.
     #[cfg(target_os = "macos")]
-    pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
+    pub(crate) fn entry_memo_matches(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: &[u8; 12],
+        shown: Option<(usize, u64)>,
+    ) -> bool {
+        let Some((key, version)) = shown else {
+            return true;
+        };
+        heap.shows_at(index) == Some(key)
+            && self.resource_version(key) == version
+            && self.mirror_carries(heap, index, record, key, version)
+    }
+
+    /// Reads the title's 12-byte record in entry `index` using a prechecked `readable` flag.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_record_with(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> [u8; 12] {
         if index >= heap.count {
             return [0; 12];
         }
         let handle = heap.start + index as u64 * Self::step(heap.kind);
-        if self.records_readable(heap) {
-            // SAFETY: the heap's whole range is readable, and `index` is inside it.
+        if readable {
+            // SAFETY: the heap's whole range was verified readable, and `index` is inside it.
             unsafe { record_loaded(handle) }
         } else {
             record_at(handle)
         }
+    }
+
+    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
+    /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
+        self.entry_record_with(heap, index, self.records_readable(heap))
     }
 
     /// Title address and byte length of a buffer view in entry `index` of `heap`.
@@ -2954,6 +2986,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             None
         };
+        if waits.is_empty() {
+            // #533: a pool-backed block with no wrap of its own waits in its own fence-ordered
+            // queue, where the front's fence decides for everything: the walk of every held
+            // block this queue used to join cost the first A/B of this change (PR #836) about
+            // 39% of a world frame. A block with overlapping wraps keeps the `HeldMemory` path,
+            // whose `pool_mark` makes the same fence part of its wait.
+            return match pool_mark {
+                Some(mark) if !self.backend.work_done(mark) => {
+                    self.fence_holds.borrow_mut().push(raw, mark);
+                    None
+                }
+                _ => Some(raw),
+            };
+        }
         let entry = HeldMemory { memory: raw, waits, pool_mark };
         if entry.is_ready(&self.backend) {
             return Some(entry.memory);
@@ -2968,11 +3014,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn take_ready_memory(&self) -> Vec<crate::resource::RawMemory> {
         self.refresh_pending_own();
+        // #533: the pool holds first, decided by the front's fence alone; only a wrap-carrying
+        // block remains for the per-entry scan below.
+        let mut ready = self
+            .fence_holds
+            .borrow_mut()
+            .take_ready(|mark| self.backend.work_done(mark));
         let mut held = self.held_memory.borrow_mut();
         if held.0.is_empty() {
-            return Vec::new();
+            return ready;
         }
-        let mut ready = Vec::new();
         let mut keep = Vec::with_capacity(held.0.len());
         for entry in held.0.drain(..) {
             if entry.is_ready(&self.backend) {
@@ -3250,7 +3301,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// over the heap's whole range in this preparation scope (one query a heap and scope instead
     /// of a kernel read a table). Otherwise records are read through the kernel, which cannot
     /// fault.
-    fn records_readable(&self, heap: &NativeHeap<B>) -> bool {
+    pub(crate) fn records_readable(&self, heap: &NativeHeap<B>) -> bool {
         use super::list::Records;
         if !self.record_loads || !self.dense_entries { return false; }
         let scope = self.prep_scope.get();
@@ -3926,16 +3977,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 return key;
             }
-            let slot_idx = named_slot_index(record);
-            let slot = &mut cache[slot_idx];
-            if slot.state != 0 && slot.record == record && slot.epoch == epoch {
-                let key = (slot.state == 2).then_some(slot.key);
+            let pair = named_slot_index(record) & !1;
+            if cache[pair].state != 0 && cache[pair].record == record && cache[pair].epoch == epoch {
+                let key = (cache[pair].state == 2).then_some(cache[pair].key);
+                last = Some((record, key));
+                return key;
+            }
+            if cache[pair + 1].state != 0 && cache[pair + 1].record == record && cache[pair + 1].epoch == epoch {
+                cache.swap(pair, pair + 1);
+                let key = (cache[pair].state == 2).then_some(cache[pair].key);
                 last = Some((record, key));
                 return key;
             }
             let views = views.get_or_insert_with(crate::descriptor::view_records);
             let key = views.census_key(record, self.census_cache);
-            *slot = match key {
+            cache[pair + 1] = cache[pair];
+            cache[pair] = match key {
                 Some(k) => NamedSlot { record, epoch, state: 2, key: k },
                 None => NamedSlot { record, epoch, state: 1, key: 0 },
             };
@@ -3966,24 +4023,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             true
         };
-        let mut first = 0;
-        while let Some(&(hi, start, mut end)) = tables.get(first) {
-            let mut next = first + 1;
-            // Overlapping tables across shaders may have different lengths but name the same
-            // entries. Read their union once, falling back to each table if a page is unmapped.
-            while let Some(&(next_hi, next_start, next_end)) = tables.get(next) {
-                if next_hi != hi || next_start > end {
-                    break;
-                }
-                end = end.max(next_end);
-                next += 1;
-            }
-            if !scan(hi, start, end) && next - first > 1 {
-                for &(hi, start, end) in &tables[first..next] {
-                    scan(hi, start, end);
-                }
-            }
-            first = next;
+        for &(hi, start, end) in &tables {
+            scan(hi, start, end);
         }
         named
     }
@@ -4315,12 +4356,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _typed_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepTyped));
         let memory = self.memory.generation();
-        let promote = |h: &NativeHeap<B>, index: usize| {
+        let promote = |h: &NativeHeap<B>, index: usize, explicit: bool| {
             let handle = h.start + index as u64 * Self::step(h.kind);
             // Same descriptor-write exclusion as descriptor::view: the title supplied this
             // live slot, and must not rewrite it while its command is being prepared.
-            // SAFETY: this is the live heap slot the old promotion path read via view(handle).
-            let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+            let (record, read) = if self.records_readable(h) {
+                // SAFETY: the heap's whole range is readable, and `index` is inside it.
+                (unsafe { record_loaded(handle) }, true)
+            } else {
+                record_read(handle)
+            };
+            if !read {
+                // Unreadable title memory: not promoted, and pending again for a later draw.
+                h.typed_pending.borrow_mut().set(index, true, explicit);
+                return;
+            }
             if self.cached_typed(h, index, record, memory, self.resources_epoch.get()) { return; }
             let Some(view) = crate::descriptor::view_record(record) else { return };
             let resources = self.resources.borrow();
@@ -4367,7 +4417,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 indices.clear();
                 h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
                 for &index in &indices {
-                    promote(h, index);
+                    promote(h, index, false);
                 }
             }
         }
@@ -4377,7 +4427,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             indices.clear();
             h.typed_pending.borrow_mut().drain_explicit(&mut indices);
             for &index in &indices {
-                promote(h, index);
+                promote(h, index, true);
             }
         }
     }

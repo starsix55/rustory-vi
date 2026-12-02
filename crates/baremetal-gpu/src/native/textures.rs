@@ -85,6 +85,7 @@ pub(super) mod switch {
         | BAKE_SOURCES
         | REMIRROR
         | TABLE_TEXTURE_INDICES
+        | TABLE_TEXTURE_INDICES_FROM_VIEWS
         | PROBE_PER_FRAME
         | LOAD_BEFORE_WRITE
         | PROBE_ONCE_A_FRAME
@@ -120,7 +121,7 @@ pub(super) mod switch {
     /// `BAREMETAL_BAKE_DISPATCH_SOURCES` (on unless `0`; needs `BAKE_SOURCES`): the same for
     /// compute dispatches that take textures from the heap (`bake.rs`, #696).
     pub const BAKE_DISPATCH_SOURCES: u32 = 2048;
-    /// `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS=1` (experiment, #230): also follow texture
+    /// `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` (on unless `0`, #230): also follow texture
     /// indices whose raw buffer offset is a dword of another raw table view (a character's
     /// per-figure block offset), so their textures (metalness among them) are made before the draw.
     pub const TABLE_TEXTURE_INDICES_FROM_VIEWS: u32 = 4096;
@@ -172,6 +173,16 @@ pub(super) mod switch {
 
     #[cfg(test)]
     thread_local! { static FORCED_OFF: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+    /// Each switch here is on by default exactly when its registry row says so (#230).
+    #[test]
+    fn defaults_match_the_switch_registry() {
+        for (name, bit) in NAMES {
+            let row = baremetal_core::switches::find(name)
+                .unwrap_or_else(|| panic!("{name} has no row in the switch registry"));
+            assert_eq!(DEFAULT_ON & bit != 0, row.default == "on", "{name}: default is not the registry's");
+        }
+    }
 
     /// Restores a thread's forced switches when it goes ([`force`], [`force_off`]).
     #[cfg(all(test, target_os = "macos"))]

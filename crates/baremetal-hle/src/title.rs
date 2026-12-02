@@ -142,9 +142,9 @@ pub mod arm64 {
         // instrument is on (`descriptor_sites::interposed`). Lifted code calls them through thunks,
         // which marshal by the signature recorded here.
         for (f, sig) in [
-            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as usize, "iip>i"),
-            (baremetal_loader::native::descriptor_sites::memmove_wrapped as usize, "iip>i"),
-            (baremetal_loader::native::descriptor_sites::memset_wrapped as usize, "iii>i"),
+            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as *const () as usize, "iip>i"),
+            (baremetal_loader::native::descriptor_sites::memmove_wrapped as *const () as usize, "iip>i"),
+            (baremetal_loader::native::descriptor_sites::memset_wrapped as *const () as usize, "iii>i"),
         ] {
             abi::record(f, sig);
         }
