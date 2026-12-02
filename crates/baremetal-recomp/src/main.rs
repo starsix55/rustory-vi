@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use baremetal_recomp::{analyze, coverage, image::Image, lift_image};
+use baremetal_recomp::{analyze, coverage, image::Image};
 
 const USAGE: &str = "usage: baremetal-recomp analyze <pe> | coverage <pe> | unsupported <pe> | lift <pe> <out.c> | lift-split <pe> <outdir> <funcs-per-unit> | flatten <pe> <out.bin> | exports <pe>";
 
@@ -34,6 +34,15 @@ fn main() -> Result<()> {
             baremetal_recomp::desc::parse(&text).map_err(|e| anyhow::anyhow!("{f}: {e}"))?
         }
         None => baremetal_recomp::desc::DescSites::new(vec![]),
+    };
+    // `--host-lib <off|on|check>`: L2 native host replacements for signature-matched library routines.
+    let host_lib_mode = match args.iter().position(|a| a == "--host-lib") {
+        Some(k) => {
+            let v = args.get(k + 1).context("--host-lib needs off, on, or check")?.clone();
+            args.drain(k..k + 2);
+            baremetal_recomp::host_lib::HostLibMode::parse(&v)?
+        }
+        None => baremetal_recomp::host_lib::HostLibMode::Off,
     };
     let path = args.get(2).context(USAGE)?;
     let data = std::fs::read(path)?;
@@ -86,7 +95,7 @@ fn main() -> Result<()> {
                 bail!("{} hard findings in the static checks (each traps if reached); fix them or list them with --known", checks.hard_errors(&known));
             }
             let t = std::time::Instant::now();
-            let (n, ok, stub, units) = baremetal_recomp::lift_image_split(&img, &dir, per, &extra, &desc_sites)?;
+            let (n, ok, stub, units) = baremetal_recomp::lift_image_split_with_host_lib(&img, &dir, per, &extra, &desc_sites, host_lib_mode)?;
             eprintln!(
                 "{n} functions, {ok} lifted, {} stubbed, {units} units in {:.1}s",
                 stub.len(),
@@ -202,7 +211,7 @@ fn main() -> Result<()> {
         }
         "lift" => {
             let out = args.get(3).context(USAGE)?;
-            let u = lift_image(&img)?;
+            let u = baremetal_recomp::lift_image_with_host_lib(&img, host_lib_mode)?;
             std::fs::write(out, &u.c)?;
             eprintln!(
                 "lifted {} functions, {} stubbed",
@@ -211,6 +220,15 @@ fn main() -> Result<()> {
             );
             for (va, e) in &u.failed {
                 eprintln!("  stub {:#x}: {e}", va - img.info.image_base);
+            }
+        }
+        "host-lib" => {
+            let funcs = baremetal_recomp::groups(&img, &[])?;
+            let entries = baremetal_recomp::inner_entries(&img, &funcs, &[]);
+            let mut found: Vec<_> = baremetal_recomp::host_lib::scan(&img, &funcs, &entries).into_values().collect();
+            found.sort_by_key(|m| m.rva);
+            for m in found {
+                println!("{:#x} {} {}", m.rva, m.sig.routine.c_suffix(), m.sig.name);
             }
         }
         "flatten" => {

@@ -35,6 +35,8 @@ super::switches! {
         "1 compiles the main executable's lifted units with its preferred ImageBase as a constant, eliminating IMG reloads (#745, expires 2026-12-16)";
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
+    LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
+        "1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
         "Path to a linker symbol order file (-Wl,-order_file) for arm64 lifted dylibs; hot units also drop -disable-machine-sink and -enable-misched=false (#745, expires 2026-12-16)";
     LIFT_PGO: String = "unset", App, Experimental, Value,

@@ -41,6 +41,7 @@ done
 if [[ ! -s "$3/tu_00000.c" ]]; then printf 'void f_1000(Cpu *c) {}\n' > "$3/tu_00000.c"; fi
 if [[ ! -s "$3/tu_00001.c" ]]; then printf 'void f_2000(Cpu *c) {}\n' > "$3/tu_00001.c"; fi
 if [[ "${5:-}" == *.txt ]]; then cat "$5" > "$fixture/$(basename "$3").seeds"; fi
+printf '%s\n' "$*" >> "$fixture/recomp.log"
 FIXTURE
 cat > "$tmp/bin/clang" <<'FIXTURE'
 #!/bin/bash
@@ -313,6 +314,22 @@ grep -F -- "-Wl,-order_file,$tmp/pgo dir a/hot order.txt" "$tmp/clang.log" >/dev
 refute grep -E -- "-disable-machine-sink.*-c .*/sample/tu_00000\.c" "$tmp/clang.log"
 grep -E -- "-disable-machine-sink.*-c .*/sample/tu_00001\.c" "$tmp/clang.log" >/dev/null
 refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_ORDER_FILE="$tmp/no such.order" "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/bad order" 1 >/dev/null 2>&1
+
+# L2: BAREMETAL_LIFT_HOST_LIB passes --host-lib to baremetal-recomp and separates store keys.
+rm -f "$tmp/recomp.log" "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=1 run_store "$repo" "$links/hl on"
+hl_on=$(readlink "$links/hl on")
+[[ $hl_on != "$sixth" ]]
+grep -F -- "--host-lib on" "$tmp/recomp.log" >/dev/null
+rm -f "$tmp/recomp.log" "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=check run_store "$repo" "$links/hl check"
+hl_check=$(readlink "$links/hl check")
+[[ $hl_check != "$hl_on" && $hl_check != "$sixth" ]]
+grep -F -- "--host-lib check" "$tmp/recomp.log" >/dev/null
+rm -f "$tmp/clang.log"
+BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=1 run_store "$repo" "$links/hl on reuse"
+[[ $(readlink "$links/hl on reuse") == "$hl_on" && ! -f "$tmp/clang.log" ]]
+refute env BAREMETAL_OUTPUT=5120x2880 BAREMETAL_LIFT_HOST_LIB=bogus "$repo/tools/macos/lift-all.sh" "$dump" --store "$store" --link "$links/hl bad" 1 >/dev/null 2>&1
 
 # An interrupted first lift preserves finished atomic objects and resumes only missing units.
 lift2="$tmp/lift resume"
