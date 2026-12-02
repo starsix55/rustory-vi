@@ -345,6 +345,12 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// Cache key matching all fields that affect target view creation (`resource`, `described`, `desc`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cache_key(&self) -> (usize, u32, [u32; 6]) {
+        (self.resource as usize, self.described, self.desc)
+    }
+
     /// The native clear command addresses mip 0 of a single-sampled 1D or 2D texture.
     #[cfg(target_os = "macos")]
     pub(crate) fn native_dsv_base_view(&self) -> bool {

@@ -11,10 +11,12 @@
 //!   list-local binds and commands under `TITLE` before `segments` snapshots the list.
 
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use baremetal_backend::resources::{DrawCall, DrawState, Format, GraphicsBackend, Topology};
+use baremetal_backend::resources::{
+    DrawCall, DrawState, Format, GraphicsBackend, ResourceBackend, Topology,
+};
 use baremetal_metal::metal::Metal;
 
 use super::pipeline_trace::{self, Skip, Work};
@@ -25,9 +27,11 @@ use super::list::{
 use super::recorded_root::{Input as RootInput, Layout as RootLayout, RecordedArgs};
 use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
 use super::{FxMap, FxSet};
+use crate::descriptor::RtvRecord;
 use crate::object::This;
 
 type MetalRenderPipeline = <Metal as GraphicsBackend>::RenderPipeline;
+type MetalTexture = <Metal as ResourceBackend>::Texture;
 
 /// `BAREMETAL_LIST_BINDS_LOCAL`: on unless `0` (also off when `BAREMETAL_LIST_LOCAL=0`).
 pub(super) fn enabled() -> bool {
@@ -47,6 +51,8 @@ enum Retired {
     Render(Rc<MetalRenderPipeline>),
     Binding(Rc<Binding>),
     Root(Root<Metal>),
+    Texture(Rc<MetalTexture>),
+    Targets(Targets<Metal>),
 }
 
 // SAFETY: `Retired` values are moved by value into `RETIRED` without cloning, dropping, or
@@ -79,6 +85,16 @@ pub(super) fn retire_list(list: MetalList) {
 
 pub(super) fn retire_root(root: Root<Metal>) {
     retire(Retired::Root(root));
+}
+
+fn retire_texture(rc: Rc<MetalTexture>) {
+    retire(Retired::Texture(rc));
+}
+
+pub(super) fn retire_targets(targets: Targets<Metal>) {
+    if !targets.color.is_empty() || targets.depth.is_some() {
+        retire(Retired::Targets(targets));
+    }
 }
 
 /// Drops all retired `Rc`-bearing objects. Caller MUST hold `TITLE`.
@@ -315,6 +331,8 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>, ambient: Option<super::ambient:
 pub(super) fn reset_all() {
     PUBLISHED_HEAPS.write().unwrap_or_else(|e| e.into_inner()).clear();
     *PUBLISHED_PIPES.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner()) = None;
+    HAS_PUBLISHED_TARGETS.store(false, Ordering::Release);
 }
 
 pub(super) fn forget_pipeline(key: usize) {
@@ -429,6 +447,172 @@ fn lookup_graphics(
     }
 }
 
+type TexHandle<B> = Arc<TitleOwned<<B as ResourceBackend>::Texture>>;
+
+struct FastTargets<B: GraphicsBackend> {
+    color: Vec<TexHandle<B>>,
+    depth: Option<TexHandle<B>>,
+}
+
+impl<B: GraphicsBackend> Clone for FastTargets<B> {
+    fn clone(&self) -> Self {
+        Self { color: self.color.clone(), depth: self.depth.clone() }
+    }
+}
+
+impl<B: GraphicsBackend> FastTargets<B> {
+    fn is_empty(&self) -> bool {
+        self.color.is_empty() && self.depth.is_none()
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.color.len() == other.color.len()
+            && self.color.iter().zip(&other.color).all(|(a, b)| Arc::ptr_eq(a, b))
+            && match (&self.depth, &other.depth) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl FastTargets<Metal> {
+    fn from_targets(t: &MetalTitle, targets: Targets<Metal>) -> Self {
+        Self {
+            color: targets
+                .color
+                .into_iter()
+                .map(|tex| TitleOwned::new(t, tex, retire_texture, ()))
+                .collect(),
+            depth: targets.depth.map(|tex| TitleOwned::new(t, tex, retire_texture, ())),
+        }
+    }
+
+    fn to_targets(&self, t: &MetalTitle) -> Targets<Metal> {
+        Targets {
+            color: self.color.iter().map(|h| h.get(t).clone()).collect(),
+            depth: self.depth.as_ref().map(|h| h.get(t).clone()),
+        }
+    }
+
+    fn matches_targets(&self, t: &MetalTitle, cur: &Targets<Metal>) -> bool {
+        self.color.len() == cur.color.len()
+            && self.color.iter().zip(&cur.color).all(|(a, b)| Rc::ptr_eq(a.get(t), b))
+            && match (&self.depth, &cur.depth) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a.get(t), b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+type RtvTargetKey = (usize, u32, [u32; 6], bool);
+type DsvTargetKey = (usize, u32, [u32; 6], bool);
+
+#[derive(Default)]
+struct PublishedTargets {
+    keys: FxSet<usize>,
+    rtvs: FxMap<RtvTargetKey, (TexHandle<Metal>, Format)>,
+    dsvs: FxMap<DsvTargetKey, (TexHandle<Metal>, Option<Format>)>,
+}
+
+static PUBLISHED_TARGETS: RwLock<Option<PublishedTargets>> = RwLock::new(None);
+static HAS_PUBLISHED_TARGETS: AtomicBool = AtomicBool::new(false);
+
+fn rtv_cache_key(record: RtvRecord, extended: bool) -> RtvTargetKey {
+    let (resource, described, desc) = record.cache_key();
+    (resource, described, desc, extended)
+}
+
+fn dsv_cache_key(record: RtvRecord, subresources: bool) -> DsvTargetKey {
+    let (resource, described, desc) = record.cache_key();
+    if subresources {
+        (resource, described, desc, true)
+    } else {
+        (resource, 0, [0; 6], false)
+    }
+}
+
+pub(super) fn forget_texture(key: usize) {
+    if !HAS_PUBLISHED_TARGETS.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let guard = PUBLISHED_TARGETS.read().unwrap_or_else(|e| e.into_inner());
+        if !guard.as_ref().is_some_and(|p| p.keys.contains(&key)) {
+            return;
+        }
+    }
+    let mut guard = PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = guard.as_mut() else { return };
+    if !p.keys.remove(&key) {
+        return;
+    }
+    p.rtvs.retain(|k, _| k.0 != key);
+    p.dsvs.retain(|k, _| k.0 != key);
+}
+
+fn lookup_rtv_target(record: RtvRecord, extended: bool) -> Option<(TexHandle<Metal>, Format)> {
+    if !HAS_PUBLISHED_TARGETS.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = PUBLISHED_TARGETS.read().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.rtvs.get(&rtv_cache_key(record, extended)).cloned()
+}
+
+fn lookup_dsv_target(
+    record: RtvRecord,
+    subresources: bool,
+) -> Option<(TexHandle<Metal>, Option<Format>)> {
+    if !HAS_PUBLISHED_TARGETS.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = PUBLISHED_TARGETS.read().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.dsvs.get(&dsv_cache_key(record, subresources)).cloned()
+}
+
+pub(super) fn publish_rtv_target(
+    t: &MetalTitle,
+    record: RtvRecord,
+    extended: bool,
+    tex: &Rc<MetalTexture>,
+    format: Format,
+) {
+    let key = rtv_cache_key(record, extended);
+    let mut guard = PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner());
+    let p = guard.get_or_insert_with(Default::default);
+    if p.rtvs
+        .get(&key)
+        .is_some_and(|(h, f)| *f == format && Rc::ptr_eq(h.get(t), tex))
+    {
+        return;
+    }
+    p.keys.insert(key.0);
+    p.rtvs.insert(key, (TitleOwned::new(t, tex.clone(), retire_texture, ()), format));
+    HAS_PUBLISHED_TARGETS.store(true, Ordering::Release);
+}
+
+pub(super) fn publish_dsv_target(
+    t: &MetalTitle,
+    record: RtvRecord,
+    subresources: bool,
+    tex: &Rc<MetalTexture>,
+    format: Option<Format>,
+) {
+    let key = dsv_cache_key(record, subresources);
+    let mut guard = PUBLISHED_TARGETS.write().unwrap_or_else(|e| e.into_inner());
+    let p = guard.get_or_insert_with(Default::default);
+    if p.dsvs
+        .get(&key)
+        .is_some_and(|(h, f)| *f == format && Rc::ptr_eq(h.get(t), tex))
+    {
+        return;
+    }
+    p.keys.insert(key.0);
+    p.dsvs.insert(key, (TitleOwned::new(t, tex.clone(), retire_texture, ()), format));
+    HAS_PUBLISHED_TARGETS.store(true, Ordering::Release);
+}
+
 /// The compute pipeline, scalar roots and table slots an ambient pass after a dispatch reads.
 type AmbientCompute<B> = (ComputeHandle<B>, Vec<Option<Root<B>>>, Vec<Option<(u32, usize)>>);
 
@@ -467,6 +651,16 @@ enum FastCmd<B: GraphicsBackend> {
         compute: Option<AmbientCompute<B>>,
         targets: u32,
     },
+    ClearRtv {
+        target: TexHandle<B>,
+        color: [f32; 4],
+        rects: Vec<crate::list::Rect>,
+    },
+    ClearDsv {
+        target: TexHandle<B>,
+        depth: Option<f32>,
+        stencil: Option<u8>,
+    },
 }
 
 struct FastRecording<B: GraphicsBackend> {
@@ -481,7 +675,7 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     bound_heaps: Option<(Option<u32>, Option<u32>)>,
     compute_tables: Vec<Option<(u32, usize)>>,
     graphics_tables: Vec<Option<(u32, usize)>>,
-    target_sets: Vec<Targets<B>>,
+    target_sets: Vec<FastTargets<B>>,
     current_targets: u32,
     /// Pending commands in recording order.
     cmds: Vec<FastRecording<B>>,
@@ -546,7 +740,7 @@ impl FastState<Metal> {
                 [u32::MAX; 3],
                 state.quad_sample_mask,
             ),
-            FastCmd::Ambient { .. } => {
+            FastCmd::Ambient { .. } | FastCmd::ClearRtv { .. } | FastCmd::ClearDsv { .. } => {
                 self.cmds.push(FastRecording { segment, position, cmd, args: None });
                 return;
             }
@@ -632,6 +826,40 @@ impl FastState<Metal> {
     }
 }
 
+fn resolve_target_set(target_sets: &[FastTargets<Metal>], targets: u32, t: &MetalTitle) -> Targets<Metal> {
+    if targets == u32::MAX {
+        Targets { color: Vec::new(), depth: None }
+    } else {
+        target_sets[targets as usize].to_targets(t)
+    }
+}
+
+fn clear_rtv_cmd(
+    target: &TexHandle<Metal>,
+    color: [f32; 4],
+    rects: &[crate::list::Rect],
+    t: &MetalTitle,
+) -> Cmd<Metal> {
+    Cmd::Clear {
+        color: Some((target.get(t).clone(), color.map(f64::from))),
+        depth: None,
+        rects: (!rects.is_empty()).then(|| Rc::from(rects)),
+    }
+}
+
+fn clear_dsv_cmd(
+    target: &TexHandle<Metal>,
+    depth: Option<f32>,
+    stencil: Option<u8>,
+    t: &MetalTitle,
+) -> Option<Cmd<Metal>> {
+    (depth.is_some() || stencil.is_some()).then(|| Cmd::Clear {
+        color: None,
+        depth: Some((target.get(t).clone(), depth, stencil)),
+        rects: None,
+    })
+}
+
 impl FastCmd<Metal> {
     fn to_cmd(
         &self,
@@ -683,11 +911,7 @@ impl FastCmd<Metal> {
                 recorded,
                 root: FastState::resolve_roots_ref(&fast.heaps, t, scalars, tables),
                 heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
-                targets: if *targets == u32::MAX {
-                    Targets { color: Vec::new(), depth: None }
-                } else {
-                    fast.target_sets[*targets as usize].clone()
-                },
+                targets: resolve_target_set(&fast.target_sets, *targets, t),
                 vertex: vertex.clone(),
                 index: *index,
                 state: *state,
@@ -698,6 +922,12 @@ impl FastCmd<Metal> {
             },
             FastCmd::Ambient { role, compute, targets } => {
                 return ambient_cmd(fast, t, *role, compute.as_ref(), *targets);
+            }
+            FastCmd::ClearRtv { target, color, rects } => {
+                clear_rtv_cmd(target, *color, rects, t)
+            }
+            FastCmd::ClearDsv { target, depth, stencil } => {
+                return clear_dsv_cmd(target, *depth, *stencil, t);
             }
         })
     }
@@ -714,7 +944,7 @@ fn ambient_cmd(
     let pso = compute.map(|c| c.0.get(t).clone());
     let request = super::ambient::request(role, pso.as_deref())?;
     if request.stage.is_sky() {
-        let sky = fast.target_sets.get(targets as usize)?.color.first()?.clone();
+        let sky = fast.target_sets.get(targets as usize)?.color.first()?.get(t).clone();
         return Some(Cmd::Ambient { request, root: Vec::new(), sky: Some(sky) });
     }
     let (_, scalars, tables) = compute?;
@@ -858,7 +1088,9 @@ pub(super) fn keep_named_for_lists(
                 FastCmd::Draw { binding, tables, .. } => {
                     (tables, binding.as_ref().map(|b| &**b.get(t)))
                 }
-                FastCmd::Ambient { .. } => continue,
+                FastCmd::Ambient { .. } | FastCmd::ClearRtv { .. } | FastCmd::ClearDsv { .. } => {
+                    continue
+                }
             };
             for (slot, entry) in f_tables.iter().enumerate() {
                 let Some((th_slot, at)) = entry else { continue };
@@ -873,16 +1105,16 @@ pub(super) fn keep_named_for_lists(
     t.keep_named_tables(&heaps, tables)
 }
 
-/// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
-pub(super) fn sync_targets(l: &mut MetalList) {
+/// Moves current render targets out of `l.list.state` into `l.fast` under `TITLE`.
+pub(super) fn sync_targets(t: &MetalTitle, l: &mut MetalList) {
     if !enabled() {
         return;
     }
-    let cur = l.list.current_targets();
+    let cur = l.list.take_targets();
     if cur.color.is_empty() && cur.depth.is_none() {
         l.fast.current_targets = u32::MAX;
-    } else if l.fast.target_sets.last().is_none_or(|prev| !prev.same(cur)) {
-        l.fast.target_sets.push(l.list.clone_targets());
+    } else if l.fast.target_sets.last().is_none_or(|prev| !prev.matches_targets(t, &cur)) {
+        l.fast.target_sets.push(FastTargets::from_targets(t, cur));
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
     } else {
         l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
@@ -891,6 +1123,14 @@ pub(super) fn sync_targets(l: &mut MetalList) {
 
 /// Materializes pending list-local binds and commands into `l.done` and `l.list` under `TITLE`.
 pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
+    if enabled() {
+        if l.fast.current_targets == u32::MAX {
+            let _ = l.list.take_targets();
+        } else {
+            let restored = l.fast.target_sets[l.fast.current_targets as usize].to_targets(t);
+            l.list.set_render_targets(&restored.color, restored.depth.as_ref());
+        }
+    }
     if let Some(pair) = l.fast.bound_heaps {
         let (res, samp) = FastState::resolve_heaps(&l.fast.heaps, t, pair);
         l.list.set_heaps(res.as_ref(), samp.as_ref());
@@ -958,11 +1198,7 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
                 recorded: args,
                 root: FastState::resolve_roots(&l.fast.heaps, t, scalars, tables),
                 heaps: FastState::resolve_heaps(&l.fast.heaps, t, heaps),
-                targets: if targets == u32::MAX {
-                    Targets { color: Vec::new(), depth: None }
-                } else {
-                    l.fast.target_sets[targets as usize].clone()
-                },
+                targets: resolve_target_set(&l.fast.target_sets, targets, t),
                 vertex,
                 index,
                 state,
@@ -973,6 +1209,13 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
             },
             FastCmd::Ambient { role, compute, targets } => {
                 let Some(cmd) = ambient_cmd(&l.fast, t, role, compute.as_ref(), targets) else { continue };
+                cmd
+            }
+            FastCmd::ClearRtv { target, color, rects } => {
+                clear_rtv_cmd(&target, color, &rects, t)
+            }
+            FastCmd::ClearDsv { target, depth, stencil } => {
+                let Some(cmd) = clear_dsv_cmd(&target, depth, stencil, t) else { continue };
                 cmd
             }
         };
@@ -1006,7 +1249,113 @@ pub(super) fn dematerialize_state(t: &MetalTitle, l: &mut MetalList) {
         let h_slot = l.fast.intern_heap_rc(t, rc);
         l.fast.set_table(false, slot, Some((h_slot, idx)));
     }
-    sync_targets(l);
+    sync_targets(t, l);
+}
+
+pub(super) fn try_targets(
+    this: This,
+    color: &[u64],
+    depth: u64,
+    subresources: bool,
+    drop_depth: bool,
+) -> bool {
+    if !glue::fast_recording_allowed() {
+        return false;
+    }
+    let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
+    let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+    let depth_view = crate::descriptor::dsv_record(depth);
+    let mut color_hits = Vec::with_capacity(views.len());
+    for slot in &views {
+        let Some(r) = slot else { return false };
+        let Some(hit) = lookup_rtv_target(*r, extended) else { return false };
+        color_hits.push(hit);
+    }
+    let depth_hit = match depth_view {
+        Some(r) => {
+            let Some((tex, Some(fmt))) = lookup_dsv_target(r, subresources) else {
+                return false;
+            };
+            Some((tex, fmt))
+        }
+        None => None,
+    };
+    let mut target_keys: Vec<usize> = views.iter().flatten().map(|r| r.resource as usize).collect();
+    if let Some(d) = depth_view {
+        target_keys.push(d.resource as usize);
+    }
+    let mut target_formats = TargetFormats {
+        color: color_hits.iter().map(|(_, f)| *f).collect(),
+        depth: depth_hit.as_ref().map(|(_, f)| *f),
+    };
+    if drop_depth {
+        target_formats.depth = None;
+    }
+    let next_fast = FastTargets {
+        color: color_hits.into_iter().map(|(h, _)| h).collect(),
+        depth: depth_hit.filter(|_| !drop_depth).map(|(h, _)| h),
+    };
+    let _ = glue::with_plain_list_inner(this, |l| {
+        retire_targets(l.list.take_targets());
+        l.target_keys = target_keys;
+        l.targets_ready = true;
+        l.targets = target_formats;
+        if next_fast.is_empty() {
+            l.fast.current_targets = u32::MAX;
+        } else {
+            if l.fast.target_sets.last().is_none_or(|prev| !prev.same(&next_fast)) {
+                l.fast.target_sets.push(next_fast);
+            }
+            l.fast.current_targets = (l.fast.target_sets.len() - 1) as u32;
+        }
+    });
+    true
+}
+
+pub(super) fn try_clear_rtv(
+    this: This,
+    record: RtvRecord,
+    color: [f32; 4],
+    rects: &[crate::list::Rect],
+) -> bool {
+    if !glue::fast_recording_allowed() {
+        return false;
+    }
+    let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
+    let Some((target, _)) = lookup_rtv_target(record, extended) else {
+        return false;
+    };
+    let _ = glue::with_plain_list_inner(this, |l| {
+        glue::trace_bump(record.resource as usize, 1);
+        let (seg, pos) = (l.done.len(), l.list.cmds_len());
+        l.fast.record((
+            seg,
+            pos,
+            FastCmd::ClearRtv { target, color, rects: rects.to_vec() },
+        ));
+    });
+    true
+}
+
+pub(super) fn try_clear_dsv(
+    this: This,
+    record: RtvRecord,
+    subresources: bool,
+    depth: Option<f32>,
+    stencil: Option<u8>,
+) -> bool {
+    if !glue::fast_recording_allowed() {
+        return false;
+    }
+    let Some((target, _)) = lookup_dsv_target(record, subresources) else {
+        return false;
+    };
+    let _ = glue::with_plain_list_inner(this, |l| {
+        glue::trace_bump(record.resource as usize, 1);
+        let (seg, pos) = (l.done.len(), l.list.cmds_len());
+        l.fast.record((seg, pos, FastCmd::ClearDsv { target, depth, stencil }));
+    });
+    true
 }
 
 pub(super) fn set_root_constants(l: &mut MetalList, compute: bool, slot: usize, offset: usize, words: &[u32]) {
@@ -2148,6 +2497,79 @@ mod tests {
         assert_eq!(materialized_seq, vec!["d1", "barrier", "d2", "barrier", "d3"]);
 
         glue::pipeline_released(pso_key as This);
+        crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn warm_targets_and_clears_record_without_title_lock_and_invalidate_on_release() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let rt_heap = crate::descriptor::test_heap(false, 4);
+        let dsv_heap = crate::descriptor::test_heap(false, 4);
+        let rtv_handle = slot::<extern "system" fn(This) -> u64>(rt_heap, 0x48)(rt_heap);
+        let dsv_handle = slot::<extern "system" fn(This) -> u64>(dsv_heap, 0x48)(dsv_heap);
+
+        let rt_mem = vec![0u8; 64 * 1024];
+        let ds_mem = vec![0u8; 64 * 1024];
+        let rt = crate::resource::test_texture_at(
+            rt_mem.as_ptr() as u64,
+            (16, 16),
+            1,
+            28,
+            Swizzle::SW_64KB_R_X.0,
+            1,
+        );
+        let ds = crate::resource::test_texture_at(
+            ds_mem.as_ptr() as u64,
+            (16, 16),
+            1,
+            40,
+            Swizzle::SW_64KB_D.0,
+            2,
+        );
+        crate::descriptor::create_rtv(std::ptr::null(), rt, std::ptr::null(), rtv_handle);
+        crate::descriptor::create_dsv(std::ptr::null(), ds, std::ptr::null(), dsv_handle);
+
+        let warm_list = crate::list::new_for_native_test();
+        let list = crate::list::new_for_native_test();
+        glue::targets(warm_list, &[rtv_handle], dsv_handle);
+
+        let list_addr = list as usize;
+        let bound = run_while_title_held(move || {
+            let l = list_addr as This;
+            glue::targets(l, &[rtv_handle], dsv_handle);
+            glue::clear_rtv(l, rtv_handle, [0.25, 0.5, 0.75, 1.0], &[]);
+            glue::clear_dsv(l, dsv_handle, 1, 0.5, 0, 0);
+            let bound = glue::with_plain_list_inner(l, |ml| {
+                (ml.targets_ready, ml.targets.color.clone(), ml.targets.depth, ml.target_keys.clone(), ml.fast.cmds.len())
+            })
+            .expect("inspected plain list");
+            glue::targets(l, &[], 0);
+            bound
+        });
+        assert!(bound.0);
+        assert_eq!(bound.1, vec![Format::Rgba8Unorm]);
+        assert!(bound.2.is_some());
+        assert_eq!(bound.3, vec![rt as usize, ds as usize]);
+        assert_eq!(bound.4, 2);
+
+        glue::with_list(list, |_, l| {
+            assert_eq!(l.list.cmds.len(), 2, "fast clears materialized into list commands");
+            assert!(l.list.color_targets().is_empty(), "trailing unbind cleared materialized color targets");
+            assert!(l.list.depth_target().is_none(), "trailing unbind cleared materialized depth target");
+        })
+        .expect("materialized list");
+
+        let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
+        let rtv_rec = crate::descriptor::rtv_record(rtv_handle).unwrap();
+        assert!(lookup_rtv_target(rtv_rec, extended).is_some());
+        glue::resource_released(rt);
+        glue::resource_released(ds);
+        assert!(lookup_rtv_target(rtv_rec, extended).is_none(), "release must drop cached RTV handle");
+
+        glue::with_title(|_| {});
+        crate::list::free_for_native_test(warm_list);
         crate::list::free_for_native_test(list);
     }
 }

@@ -1665,6 +1665,12 @@ pub struct Targets<B: GraphicsBackend> {
     pub depth: Option<Rc<B::Texture>>,
 }
 
+impl<B: GraphicsBackend> Default for Targets<B> {
+    fn default() -> Self {
+        Self { color: Vec::new(), depth: None }
+    }
+}
+
 impl<B: GraphicsBackend> Clone for Targets<B> {
     fn clone(&self) -> Self {
         Targets {
@@ -2172,13 +2178,8 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn current_targets(&self) -> &Targets<B> {
-        &self.state.targets
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn clone_targets(&self) -> Targets<B> {
-        self.state.targets.clone()
+    pub(super) fn take_targets(&mut self) -> Targets<B> {
+        std::mem::take(&mut self.state.targets)
     }
 
     #[cfg(target_os = "macos")]

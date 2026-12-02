@@ -829,7 +829,11 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 enum Job {
     /// The lists' recordings, moved out of the title's lists: `(list, Some(recording))`, or
     /// `(list, None)` for a list executed again, whose recording the thread kept ([`Kept`]).
-    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)> },
+    Submit {
+        queue: usize,
+        lists: Vec<(usize, Option<MetalList>)>,
+        drew: Option<DrewBatch>,
+    },
     /// The list was reset or released: its kept recording goes.
     ForgetList(usize),
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
@@ -979,11 +983,11 @@ fn flush(w: &Fifo<Queued>) {
 
 fn run_job(job: Job) {
     match job {
-        Job::Submit { queue, lists } => KEPT.with_borrow_mut(|kept| {
+        Job::Submit { queue, lists, drew } => KEPT.with_borrow_mut(|kept| {
             let (keys, replaced) = kept.store(lists);
             replaced.into_iter().for_each(super::list_local::retire_list);
             let recordings: Vec<&MetalList> = keys.iter().filter_map(|k| kept.0.get(k)).collect();
-            submit_now(queue as This, &Lists::Owned(&recordings));
+            submit_now(queue as This, &Lists::Owned(&recordings), drew);
         }),
         Job::ForgetList(list) => {
             if let Some(recording) = KEPT.with_borrow_mut(|kept| kept.0.remove(&list)) {
@@ -1042,6 +1046,31 @@ fn the_submit_queue_runs_jobs_in_order_and_counts_them() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn drew_batch_filters_superseded_keys_for_older_async_submits() {
+    let mut drew = DrewState::default();
+    drew.keys.insert(0x100);
+    drew.keys.insert(0x200);
+    drew.keys.insert(0x300);
+    let b0 = drew.take_submit_batch().expect("batch 0");
+    assert_eq!(drew.in_flight.len(), 1);
+
+    // Simulates resource release (`0x100`) and CPU unmap write (`0x200`) arriving while batch 0 is queued.
+    drew.supersede(0x100, true);
+    drew.supersede(0x200, false);
+
+    // A later submission records a fresh draw to a reused address at `0x100`.
+    drew.keys.insert(0x100);
+    let b1 = drew.take_submit_batch().expect("batch 1");
+    assert_eq!(drew.in_flight.len(), 2);
+
+    assert_eq!(drew.finish_submit_batch(b0), vec![0x300]);
+    assert_eq!(drew.finish_submit_batch(b1), vec![0x100]);
+    assert!(drew.in_flight.is_empty());
+    assert!(drew.superseded_at.is_empty());
+}
+
 /// Where a submission's lists are: the title's, locked one at a time, or ones the submit thread owns.
 pub(super) enum Lists<'a> {
     Live(&'a [This]),
@@ -1087,12 +1116,13 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 (l as usize, Some(recording))
             })
             .collect();
-        // What these draws wrote is the GPU's now, before a CPU write that follows (`texture_cpu_written`).
-        apply_drew();
-        enqueue(w, Job::Submit { queue: queue as usize, lists: taken });
+        // What these draws wrote is applied at the top of `submit_now` without locking `TITLE` here.
+        let drew = take_drew_for_submit();
+        enqueue(w, Job::Submit { queue: queue as usize, lists: taken, drew });
         return;
     }
-    submit_now(queue, &Lists::Live(lists));
+    let drew = take_drew_for_submit();
+    submit_now(queue, &Lists::Live(lists), drew);
 }
 
 /// A list's kept recording goes when the list is reset or released.
@@ -1106,15 +1136,19 @@ pub(crate) fn forget_list(this: This) {
     }
 }
 
-/// Makes the textures drawn so far the GPU's.
-fn apply_drew() {
-    let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
-    if !drew.is_empty() {
-        with_title_kind(Metric::HoldSubmit, |t| drew.into_iter().for_each(|key| t.gpu_written(key)));
+fn take_drew_for_submit() -> Option<DrewBatch> {
+    DREW.lock().unwrap_or_else(|e| e.into_inner()).take_submit_batch()
+}
+
+fn apply_drew_batch(t: &mut MetalTitle, batch: Option<DrewBatch>) {
+    let Some(batch) = batch else { return };
+    let keys = DREW.lock().unwrap_or_else(|e| e.into_inner()).finish_submit_batch(batch);
+    for key in keys {
+        t.gpu_written(key);
     }
 }
 
-fn submit_now(queue: This, lists: &Lists) {
+fn submit_now(queue: This, lists: &Lists, mut drew: Option<DrewBatch>) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -1145,6 +1179,7 @@ fn submit_now(queue: This, lists: &Lists) {
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
+            apply_drew_batch(t, drew.take());
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
@@ -1230,8 +1265,9 @@ fn submit_now(queue: This, lists: &Lists) {
         }
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
-        let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
-        for key in drew.into_iter().chain(t.host.take_gpu_written()) {
+        apply_drew_batch(t, drew.take());
+        let extra_drew = std::mem::take(&mut DREW.lock().unwrap_or_else(|e| e.into_inner()).keys);
+        for key in extra_drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
         // Textures made while this submission read title memory off the lock: their first upload
@@ -1369,9 +1405,62 @@ static DROP_REASONS: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
 static DROP_PIPES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 static DROPPED_OPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+struct DrewBatch {
+    seq: u64,
+    keys: Vec<usize>,
+}
+
+#[derive(Default)]
+struct DrewState {
+    keys: std::collections::BTreeSet<usize>,
+    next_seq: u64,
+    in_flight: std::collections::VecDeque<u64>,
+    superseded_at: std::collections::BTreeMap<usize, u64>,
+}
+
+impl DrewState {
+    fn supersede(&mut self, key: usize, drop_pending: bool) {
+        if drop_pending {
+            self.keys.remove(&key);
+        }
+        if let Some(&latest) = self.in_flight.back() {
+            self.superseded_at.insert(key, latest);
+        }
+    }
+
+    fn take_submit_batch(&mut self) -> Option<DrewBatch> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let keys = std::mem::take(&mut self.keys).into_iter().collect();
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.in_flight.push_back(seq);
+        Some(DrewBatch { seq, keys })
+    }
+
+    fn finish_submit_batch(&mut self, mut batch: DrewBatch) -> Vec<usize> {
+        self.in_flight.retain(|&s| s != batch.seq);
+        if !self.superseded_at.is_empty() {
+            batch.keys.retain(|k| self.superseded_at.get(k).is_none_or(|&s| s < batch.seq));
+            if let Some(&oldest) = self.in_flight.front() {
+                self.superseded_at.retain(|_, &mut s| s >= oldest);
+            } else {
+                self.superseded_at.clear();
+            }
+        }
+        batch.keys
+    }
+}
+
 /// Textures a recorded draw or clear writes, made the GPU's ([`Title::gpu_written`]) at the next
 /// submission.
-static DREW: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+static DREW: Mutex<DrewState> = Mutex::new(DrewState {
+    keys: std::collections::BTreeSet::new(),
+    next_seq: 0,
+    in_flight: std::collections::VecDeque::new(),
+    superseded_at: std::collections::BTreeMap::new(),
+});
 
 /// Textures marked GPU-owned by an enhanced barrier (`UNDEFINED` or `DISCARD`) while recording,
 /// drained before `sync_jobs` so `Watch` and `unloaded` skip them.
@@ -1417,6 +1506,11 @@ pub(crate) fn texture_cpu_written(resource: This, unmapped: bool) {
     }
     let key = resource as usize;
     // A draw recorded but not yet submitted still runs after this CPU write: `DREW` keeps it.
+    // An async submit batch already queued before `Unmap` must not mark the texture GPU-written
+    // after `cpu_wrote_texture` clears ownership.
+    if unmapped {
+        DREW.lock().unwrap_or_else(|e| e.into_inner()).supersede(key, false);
+    }
     BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     with_title_kind(Metric::HoldResource, |t| t.cpu_wrote_texture(key, unmapped));
 }
@@ -1427,15 +1521,15 @@ pub(super) fn mark_targets_drawn(keys: &[usize]) {
     }
     let mut drew = DREW.lock().unwrap_or_else(|e| e.into_inner());
     for &k in keys {
-        drew.insert(k);
+        drew.keys.insert(k);
     }
 }
 
 /// Counts texture `key` for the frame trace: `which` 0 drawn or copied into, 1 cleared, 2 a draw
 /// into it dropped. Drawn and cleared, it is also the GPU's from the next submission on ([`DREW`]).
-fn trace_bump(key: usize, which: usize) {
+pub(super) fn trace_bump(key: usize, which: usize) {
     if which < 2 {
-        DREW.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        DREW.lock().unwrap_or_else(|e| e.into_inner()).keys.insert(key);
     }
     if tracing_targets() {
         TRACE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry(key).or_default()[which] += 1;
@@ -2490,7 +2584,8 @@ pub(crate) fn pipeline_released(pipeline: This) {
 pub(crate) fn resource_released(res: This) {
     let key = res as usize;
     BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-    DREW.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    DREW.lock().unwrap_or_else(|e| e.into_inner()).supersede(key, true);
+    super::list_local::forget_texture(key);
     with_title_kind(Metric::HoldResource, |t| {
         t.host.release_resource(key);
         t.texture_released(key);
@@ -2527,13 +2622,22 @@ pub(crate) fn texture_created(res: This) {
     }
 }
 
+fn debug_no_depth_attach() -> bool {
+    env_set!("BAREMETAL_DEBUG_NO_DEPTH_ATTACH")
+}
+
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
+    let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
+    let drop_depth = debug_no_depth_attach();
+    if super::list_local::try_targets(this, color, depth, subresources, drop_depth) {
+        return;
+    }
     with_list_raw_kind(Metric::HoldListTargets, this, |t, l| {
+        let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
         let depth_view = crate::descriptor::dsv_record(depth);
         let depth_key = depth_view.map(|r| r.resource as usize);
-        let subresources = baremetal_core::switch_on!(baremetal_core::switches::DSV_SUBRESOURCES);
         let depth = if subresources {
             depth_view.and_then(|record| t.depth_target_of(record))
         } else {
@@ -2551,23 +2655,33 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
             l.targets = TargetFormats::default();
             l.target_keys.clear();
             l.list.set_render_targets(&[], None);
-            super::list_local::sync_targets(l);
+            if !pass_on() {
+                super::list_local::sync_targets(t, l);
+            }
             warn_once("a render target the host cannot make; the passes that use it are refused");
             return;
         };
+        for (slot, (tex, fmt)) in views.iter().zip(&made) {
+            if let Some(record) = slot {
+                super::list_local::publish_rtv_target(t, *record, extended, tex, *fmt);
+            }
+        }
+        if let (Some(record), Some((tex, fmt))) = (depth_view, &depth) {
+            super::list_local::publish_dsv_target(t, record, subresources, tex, Some(*fmt));
+        }
         l.targets_ready = true;
         l.targets = TargetFormats {
             color: made.iter().map(|(_, format)| *format).collect(),
             depth: depth.as_ref().map(|(_, format)| *format),
         };
         let color: Vec<_> = made.into_iter().map(|(texture, _)| texture).collect();
-        // Debugging: no depth attachment at all.
-        let drop_depth = env_set!("BAREMETAL_DEBUG_NO_DEPTH_ATTACH");
         if drop_depth {
             l.targets.depth = None;
         }
         l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth).map(|(texture, _)| texture));
-        super::list_local::sync_targets(l);
+        if !pass_on() {
+            super::list_local::sync_targets(t, l);
+        }
     });
 }
 
@@ -2651,10 +2765,16 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
 
 /// `ClearRenderTargetView` against the attachment named by the descriptor.
 pub(crate) fn clear_rtv(this: This, handle: u64, color: [f32; 4], rects: &[crate::list::Rect]) {
+    let Some(record) = crate::descriptor::rtv_record(handle) else {
+        return;
+    };
+    if super::list_local::try_clear_rtv(this, record, color, rects) {
+        return;
+    }
+    let extended = baremetal_core::switch_on!(baremetal_core::switches::RTV_VIEWS);
     with_list_raw_kind(Metric::HoldListClearRtv, this, |t, l| {
-        if let Some(record) = crate::descriptor::rtv_record(handle)
-            && let Some((texture, _)) = t.target_of(record)
-        {
+        if let Some((texture, format)) = t.target_of(record) {
+            super::list_local::publish_rtv_target(t, record, extended, &texture, format);
             trace_bump(record.resource as usize, 1);
             if pass_on() {
                 pass_note_op(l, &format!("clear-rtv {color:?} rects={}", rects.len()), None, Some(record.resource as usize));
@@ -2696,23 +2816,26 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     {
         return;
     }
+    let depth_val = (flags & 1 != 0).then_some(depth);
+    let stencil_val = (flags & 2 != 0).then_some(stencil);
+    if super::list_local::try_clear_dsv(this, record, subresources, depth_val, stencil_val) {
+        return;
+    }
     with_list_raw_kind(Metric::HoldListClearDsv, this, |t, l| {
-        let tex = if subresources {
-            t.depth_target_of(record).map(|(texture, _)| texture)
+        let (tex, fmt) = if subresources {
+            let Some((texture, fmt)) = t.depth_target_of(record) else { return };
+            (texture, Some(fmt))
         } else {
-            t.texture_of(record.resource as usize)
+            let key = record.resource as usize;
+            let Some(texture) = t.texture_of(key) else { return };
+            (texture, t.format_of(key))
         };
-        if let Some(tex) = tex {
-            trace_bump(record.resource as usize, 1);
-            if pass_on() {
-                pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));
-            }
-            l.list.clear_depth_stencil(
-                &tex,
-                (flags & 1 != 0).then_some(depth),
-                (flags & 2 != 0).then_some(stencil),
-            );
+        super::list_local::publish_dsv_target(t, record, subresources, &tex, fmt);
+        trace_bump(record.resource as usize, 1);
+        if pass_on() {
+            pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));
         }
+        l.list.clear_depth_stencil(&tex, depth_val, stencil_val);
     });
 }
 

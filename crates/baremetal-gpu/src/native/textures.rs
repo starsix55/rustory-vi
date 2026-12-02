@@ -2250,7 +2250,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             0
         };
         let partial = dropped > info.dropped_levels();
-        self.textures.insert(
+        let replaced = self.textures.insert(
             key,
             Tracked {
                 #[cfg(target_os = "macos")]
@@ -2280,6 +2280,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 last_named_epoch: 0,
             },
         );
+        #[cfg(target_os = "macos")]
+        if replaced.is_some() {
+            super::list_local::forget_texture(key);
+        }
         if switch::on(switch::REMIRROR) {
             self.host.remirror_shown(key);
         }
@@ -2682,6 +2686,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == owner).map(|(&k, _)| k));
         keys.extend(self.shared.get(&owner).into_iter().flatten().map(|&(_, k, _)| k));
         for k in keys {
+            #[cfg(target_os = "macos")]
+            super::list_local::forget_texture(k);
             self.full.insert(k);
             self.host.register_texture(k, &tex);
             self.host.set_dropped_levels(k, 0, desc.mips);
@@ -2755,6 +2761,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        #[cfg(target_os = "macos")]
+        super::list_local::forget_texture(key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
@@ -3514,6 +3522,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for (key, info) in stale {
             self.copies_of.remove(&key);
             self.host.evict_texture(key);
+            #[cfg(target_os = "macos")]
+            super::list_local::forget_texture(key);
             self.pending.insert(key, info);
             self.realize(key);
         }
@@ -3581,6 +3591,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
             keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
             for k in keys {
+                #[cfg(target_os = "macos")]
+                super::list_local::forget_texture(k);
                 self.host.register_texture(k, &new_tex);
                 self.host.set_dropped_levels(k, new_dropped, new_desc.mips);
                 self.host.remirror_shown(k);
