@@ -625,7 +625,7 @@ fn install_sse4a(base: usize, len: usize, sites: &[usize]) -> Option<(usize, usi
 /// Allocates `size` writable bytes within `rel32` reach of every byte in
 /// `base..base + image_len`.
 #[cfg(target_arch = "x86_64")]
-fn alloc_stubs_near(base: usize, image_len: usize, size: usize) -> Option<usize> {
+pub(crate) fn alloc_stubs_near(base: usize, image_len: usize, size: usize) -> Option<usize> {
     const MAX_DIST: usize = 0x7FFF_0000;
     let page = mem::page_size();
     let image_end = base.saturating_add(image_len);

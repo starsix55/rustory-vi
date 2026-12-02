@@ -341,6 +341,67 @@ pub fn run(
                 None if exit.is_some() => println!("lookup exit    off (BAREMETAL_LOOKUP_EXIT)"),
                 None => {}
             }
+            // `BAREMETAL_DESC_SITES` (#536): the title's own descriptor-record
+            // stores and bulk-copy imports announce their writes at record
+            // time, so the host stops discovering them by rescanning every
+            // bound table at submission. Disarm when install is off/unmatched so
+            // scans are never skipped without complete store-site coverage.
+            if matches!(
+                baremetal_core::switches::DESC_SITES.var().as_deref(),
+                Ok("1") | Ok("check")
+            ) {
+                use baremetal_loader::native::descriptor_sites as sites;
+                let armed = if let Some(map) = known.and_then(|b| b.descriptor_sites) {
+                    let stores: Vec<sites::Store> = map
+                        .stores
+                        .iter()
+                        .map(|s| sites::Store {
+                            rva: s.rva,
+                            original: s.original,
+                            base: s.base,
+                            index: s.index,
+                            disp: s.disp,
+                        })
+                        .collect();
+                    let bulk: Vec<sites::Bulk> = map
+                        .bulk
+                        .iter()
+                        .map(|b| sites::Bulk {
+                            kind: match b.kind {
+                                baremetal_game::BulkKind::Memcpy => sites::BulkKind::Memcpy,
+                                baremetal_game::BulkKind::Memmove => sites::BulkKind::Memmove,
+                                baremetal_game::BulkKind::Memset => sites::BulkKind::Memset,
+                            },
+                            thunk: b.thunk,
+                            thunk_original: b.thunk_original,
+                            iat: b.iat,
+                        })
+                        .collect();
+                    match sites::install(&image, &stores, &bulk) {
+                        Ok(sites::Installed::On { stores }) => {
+                            println!(
+                                "desc sites     {stores} stores + {} bulk imports announce writes",
+                                bulk.len()
+                            );
+                            true
+                        }
+                        Ok(sites::Installed::Off(why)) => {
+                            println!("desc sites     off: {why}");
+                            false
+                        }
+                        Err(error) => {
+                            println!("desc sites     off: {error}");
+                            false
+                        }
+                    }
+                } else {
+                    println!("desc sites     off: this build's site map is not known");
+                    false
+                };
+                baremetal_core::desc_writes::set_armed(armed);
+            } else {
+                baremetal_core::desc_writes::set_armed(false);
+            }
             if let Some(build) = known {
                 let sites: Vec<native::dump::SpinSite> = build
                     .spin_sites
@@ -357,7 +418,18 @@ pub fn run(
         // The recompiled code was compiled from the file: patches written into the mapped image do
         // not reach it. They take effect only through a lift of the patched copy (`examples/lift_input`).
         #[cfg(target_arch = "aarch64")]
-        println!("patches below  apply to lifted code only if the lift was made with examples/lift_input");
+        {
+            baremetal_core::desc_writes::set_armed(false);
+            if matches!(
+                baremetal_core::switches::DESC_SITES.var().as_deref(),
+                Ok("1") | Ok("check")
+            ) {
+                println!(
+                    "desc sites     off: recompiled arm64 units keep descriptor writes unpatched"
+                );
+            }
+            println!("patches below  apply to lifted code only if the lift was made with examples/lift_input");
+        }
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
             resolution::apply_requested(
@@ -599,5 +671,76 @@ mod tests {
             absent_title_dlls(&stubbed_from, &|d| !ours(d), &mapped),
             ["bink2scarlett.dll", "msvcp140.dll"]
         );
+    }
+}
+
+/// The site map and its installer exist only on the x86-64 host, whose loader
+/// patches the title's code; the recompiled arm64 host has no sites to check.
+#[cfg(all(test, target_arch = "x86_64"))]
+mod descriptor_site_tests {
+    use super::*;
+
+    /// The descriptor-site map must match the user's copy of the title before it
+    /// can announce anything (#536): `BAREMETAL_TEST_GAME_EXE` names the
+    /// executable (`game_scarlett_master.exe`); the test skips when unset.
+    /// Mapping verifies every store's bytes; `install` patches the mapped
+    /// image, which nothing runs.
+    #[test]
+    fn the_known_builds_site_map_matches_its_executable() {
+        let Ok(exe) = std::env::var("BAREMETAL_TEST_GAME_EXE") else {
+            return;
+        };
+        let bytes = std::fs::read(&exe).unwrap_or_else(|e| panic!("reading {exe}: {e}"));
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let Some(build) = baremetal_game::identify(&hash) else {
+            panic!("the executable at {exe} is not a build the site map knows: {hash}");
+        };
+        let Some(map) = build.descriptor_sites else {
+            panic!("build {} has no descriptor site map", build.label);
+        };
+        let image = NativeImage::map(&bytes, None).expect("mapping the executable");
+        let stores: Vec<baremetal_loader::native::descriptor_sites::Store> = map
+            .stores
+            .iter()
+            .map(|s| baremetal_loader::native::descriptor_sites::Store {
+                rva: s.rva,
+                original: s.original,
+                base: s.base,
+                index: s.index,
+                disp: s.disp,
+            })
+            .collect();
+        let bulk: Vec<baremetal_loader::native::descriptor_sites::Bulk> = map
+            .bulk
+            .iter()
+            .map(|b| baremetal_loader::native::descriptor_sites::Bulk {
+                kind: match b.kind {
+                    baremetal_game::BulkKind::Memcpy => {
+                        baremetal_loader::native::descriptor_sites::BulkKind::Memcpy
+                    }
+                    baremetal_game::BulkKind::Memmove => {
+                        baremetal_loader::native::descriptor_sites::BulkKind::Memmove
+                    }
+                    baremetal_game::BulkKind::Memset => {
+                        baremetal_loader::native::descriptor_sites::BulkKind::Memset
+                    }
+                },
+                thunk: b.thunk,
+                thunk_original: b.thunk_original,
+                iat: b.iat,
+            })
+            .collect();
+        assert_eq!(stores.len(), 32, "the map holds every record-copying store");
+        assert_eq!(bulk.len(), 3, "and the three bulk-copy imports");
+        match baremetal_loader::native::descriptor_sites::install(&image, &stores, &bulk)
+            .expect("installing the site map")
+        {
+            baremetal_loader::native::descriptor_sites::Installed::On { stores } => {
+                assert_eq!(stores, 32, "every record-copying store was patched");
+            }
+            baremetal_loader::native::descriptor_sites::Installed::Off(why) => {
+                panic!("the site map does not match this executable: {why}")
+            }
+        }
     }
 }

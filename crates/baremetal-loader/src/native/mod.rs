@@ -22,6 +22,8 @@ mod bind;
 #[cfg(target_arch = "x86_64")]
 pub mod bridge;
 #[cfg(target_arch = "x86_64")]
+pub mod descriptor_sites;
+#[cfg(target_arch = "x86_64")]
 pub mod dump;
 mod run;
 #[cfg(target_arch = "aarch64")]
