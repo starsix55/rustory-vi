@@ -2558,9 +2558,10 @@ fn present_now(
     keys: &[usize],
     lease: Option<baremetal_core::frame_overlap::Lease>,
 ) -> bool {
+    let mut records = None;
     let shown = with_title(|t| {
         super::ic_trace::present(t);
-        super::rec_trace::present(t);
+        records = super::rec_trace::present(t);
         let _ = t.ensure_queue(queue);
         if let Some(lease) = &lease {
             lease.with_present_keys(keys.iter().copied(), |leased| {
@@ -2570,6 +2571,9 @@ fn present_now(
             t.present(queue, keys, None)
         }
     });
+    if let Some(records) = records {
+        records.log();
+    }
     if let Some(lease) = &lease {
         lease.seal();
     }
