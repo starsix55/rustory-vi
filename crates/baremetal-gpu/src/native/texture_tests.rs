@@ -5471,7 +5471,8 @@ fn zero_copy_linear_expanded_formats_match_reference_upload() {
                 t.texture_released(key);
             }).unwrap();
         }
-    }
+    });
+}
 
 /// `BAREMETAL_TARGETS_IN_TITLE` (#500, #8): a single-level 2D colour render target is made over its
 /// own title memory, so the host keeps no copy of it, and what lands in the host texture is in
