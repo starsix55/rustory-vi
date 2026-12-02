@@ -86,7 +86,7 @@ Exit: 10 of 10 scripted 30-minute world runs on a 16 GB Mac end without a crash,
 
 Owner: unowned, wanted.
 
-- [#54](../../../issues/54) Interiors get no indirect light: the structure builder is off and the irradiance cache stays empty
+- [#54](../../../issues/54) Interiors get no indirect light: the structure builder is off and the irradiance cache stays empty *(coherent BVH builder title memory [`BAREMETAL_BUILDER_COHERENT`](switches.md) landed in `e16c90c5` for `#227` testing; builder stays off by default until `#329` white-screen and live M3 GPU cost are verified)*
 - [#329](../../../issues/329) The house scene can still turn white with the builder enabled
 - [#496](../../../issues/496) Check the compacted-size read-back for overflows into title memory
 
@@ -96,14 +96,14 @@ Exit: the structure builder is on by default; the irradiance cache is non-empty 
 
 Owner: unowned, wanted. *(Verified host/Metal speedups below are wired into `--max-fps` in `tools/macos/run-native.sh`; live `bench.sh` measurement and default promotion remain open.)*
 
-- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold *(open)*
+- [#19](../../../issues/19) The world takes minutes to appear, and every translator change makes the next run cold *(partially mitigated — dead-lanes retry caching `#815` and binding-only pipeline keys `#821` landed in `649d8a54`, plus startup pipeline warm memory cap; cross-version cold-start cache persistence remains open)*
 - [#23](../../../issues/23) Tracker: measure where a frame goes, then speed it up *(in progress; awaiting fresh `bench.sh` run after `4eb6cb54..6e3327e1`)*
 - [#128](../../../issues/128) Texture sync under the host lock *(lock breakup, queue wait reduction, background encode/completion, and off-lock texture bake prep landed in `1f6fdfb4`, `9acad01c`, `4eb6cb54`)*
 - [#202](../../../issues/202) Command recording stalls under the lock *(off-lock recording + clear folding, Metal CB coalescing & compute barrier cuts landed in `1f6fdfb4`, `9acad01c`, `fcc3f020`)*
-- [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs *(open; heaps still use 24-byte `IRDescriptorTableEntry`)*
-- [#283](../../../issues/283) MetalFX for the output *(Spatial `8` and Temporal `9` / `9-check` wired in `64aa74b7`; awaiting live visual/FPS comparison and default promotion)*
-- [#487](../../../issues/487) `one_rect_indices` allocates the title's whole index buffer before it checks the count *(open)*
-- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures *(`BAREMETAL_TEXTURE_OVER_MEMORY`, `16 KiB` page sizing, auto budget, idle span pruning & LUT/twin/residency trims landed in `eaa7e383`, `f1634726`; multi-mip/tiled copies remain)*
+- [#280](../../../issues/280) Descriptor heap entries as 8-byte gpuResourceIDs *(Stage 1 view-indexed resource heap `BAREMETAL_HEAP_VIEW_INDEX=on|check` landed in `33065623`; shrinking `IRDescriptorTableEntry` from 24 bytes to 8 bytes in the shader ABI remains open)*
+- [#283](../../../issues/283) MetalFX for the output *(Spatial `8` and Temporal `9` / `9-check` wired in `64aa74b7`, plus constant-sky `BAREMETAL_AMBIENT_SKY_ONCE` in `d59ba398` under `--max-fps`; awaiting live visual/FPS comparison and default promotion)*
+- [#487](../../../issues/487) `one_rect_indices` checks index count against stack buffer before allocating *(landed in `8636e654`)*
+- [#500](../../../issues/500) Zero-copy textures for linear single-mip textures *(`BAREMETAL_TEXTURE_OVER_MEMORY` expanded in `b992bb79` to all uncompressed linear single-mip 2D color formats — 18 tested formats — alongside `16 KiB` page sizing, auto budget, idle span pruning & twin/LUT trims; multi-mip and Xbox-tiled `_X`/`_T` textures still use `BAREMETAL_TEXTURE_UPLOAD_RING=1` staged blits and rely on `--low-memory` caps)*
 - [#537](../../../issues/537) About 40k plain-store descriptor writes a frame *(`BAREMETAL_DESC_SITES` `#536` with lifted guard + clean-table/page-live fast paths landed in `3d6158a7`)*
 
 Candidate levers, closed into #23 until the frame budget shows their phase in the top five: #493, #494, #498, #502.
@@ -116,7 +116,7 @@ Exit (proposal): world scene median 15 fps at native output without an upscaler 
 
 Owner: unowned, wanted.
 
-- [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory *(L1 dispatch cache `rt_l1`, direct switch-table tail calls, and plain immutable read-only section loads under `RT_TSO` landed in `4d0b820b`; existing lift directories need `tools/macos/lift-all.sh` rebuild; mutable `ldar`/`stlr`, `5,868` untabled `jmp reg`, chained `.pdata`, parity & M2 stability remain open)*
+- [#196](../../../issues/196) Tracker: arm64 (no Rosetta), stability and memory *(L1 dispatch cache `rt_l1`, direct switch-table tail calls, arbitrary-depth `group_chained`, 8/16-bit & pre-shifted `scale == 1` jump tables + `cmp + jbe/jb` block bounds, RCpc `ldapr`, and plain `rsp`/frame-pointer `rbp`/`[rip+disp]` RO loads under `RT_TSO` landed through `2f7e9597`; existing lift directories need `tools/macos/lift-all.sh` rebuild; shared mutable `ldapr`/`stlr`, remaining untabled `jmp reg`, parity & M2 stability remain open)*
 - [#543](../../../issues/543) arm64 recompiled path: open risks
 
 No other issue yet; issues open when the harness runs on it.
