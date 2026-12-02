@@ -541,7 +541,7 @@ pub(crate) enum View {
     Placed(bool, [u32; 14], [u32; 16]),
 }
 
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is [`VIEW_TAG`] and two words, `i` and `generation` (kept by the host as one 64-bit
 /// key per slot). The top two bits of `generation` name the payload kind of the remaining 62 bits:
@@ -977,6 +977,10 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
+                #[cfg(target_os = "macos")]
+                if view.resources() != [0, 0] {
+                    crate::native::host::view_heap::dirtied(i, self.current[i as usize]);
+                }
                 self.index.insert(view, i);
                 i
             }
@@ -1253,6 +1257,8 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
             // Wrap within `1..=GENERATIONS` so a recycled entry never sets `0` or spills into the
             // top two kind bits.
             views.current[i as usize] = next_generation(generation);
+            #[cfg(target_os = "macos")]
+            crate::native::host::view_heap::dirtied(i, 0);
             views.used[i as usize].store(FREED, std::sync::atomic::Ordering::Relaxed);
             // The view's other resource (a counter) keeps a stale entry, which `forget` of that
             // resource skips.
@@ -1263,6 +1269,38 @@ impl<const SLAB_BITS: u32, const SLAB_LEN: usize, const MAX_SLABS: usize>
             std::sync::atomic::Ordering::Relaxed,
         );
     }
+}
+
+/// The entries of views of a resource object, of views without one (kept in `list` until swept),
+/// and the freed entries waiting for reuse (#280's report).
+#[cfg(target_os = "macos")]
+pub(crate) fn view_counts() -> (usize, usize, usize) {
+    let views = VIEWS.read_state();
+    let mut freed = vec![false; views.list.len()];
+    for &i in &views.free {
+        if let Some(slot) = freed.get_mut(i as usize) {
+            *slot = true;
+        }
+    }
+    let mut with_resource = 0usize;
+    let mut plain = 0usize;
+    for (view, is_free) in views.list.iter().zip(freed) {
+        if is_free {
+            continue;
+        }
+        if view.resources() != [0, 0] {
+            with_resource += 1;
+        } else {
+            plain += 1;
+        }
+    }
+    (with_resource, plain, views.free.len())
+}
+
+/// Whether `record` names a resource-object view covered by the view-indexed heap (#280).
+#[cfg(target_os = "macos")]
+pub(crate) fn is_resource_view_record(record: [u8; 12]) -> bool {
+    view_records().is_resource_view_record(record)
 }
 
 impl View {
@@ -1529,6 +1567,21 @@ impl ViewRecords {
                 .ok_or(RecordError::Stale),
             _ => Err(RecordError::Stale),
         }
+    }
+
+    /// Whether `record` names a resource-object view index covered by the view heap (#280).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_resource_view_record(&self, record: [u8; 12]) -> bool {
+        let [tag, i, generation] = std::array::from_fn(|n| {
+            u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+        });
+        if tag != VIEW_TAG || (generation >> KIND_SHIFT) != 0 {
+            return false;
+        }
+        self.0
+            .list
+            .get(i as usize)
+            .is_some_and(|v| v.resources() != [0, 0])
     }
 }
 

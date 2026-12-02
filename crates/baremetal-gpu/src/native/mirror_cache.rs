@@ -21,6 +21,8 @@ pub trait DescriptorBackend: GraphicsBackend {
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
+    /// Whether two snapshots hold the same entry (#280's check); a backend that cannot tell says no.
+    fn same_descriptor(&self, _: &Self::Descriptor, _: &Self::Descriptor) -> bool { false }
 }
 
 #[cfg(target_os = "macos")]
@@ -41,6 +43,7 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
     }
+    fn same_descriptor(&self, a: &Self::Descriptor, b: &Self::Descriptor) -> bool { a == b }
 }
 
 pub(super) const CACHE_LIMIT: usize = 8192;

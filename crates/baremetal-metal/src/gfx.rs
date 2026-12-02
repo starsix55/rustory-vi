@@ -329,6 +329,11 @@ pub struct Descriptor {
     can_write: bool,
 }
 
+/// The same entry words: what a shader reads (#280 compares a slot's entry with its view's).
+impl PartialEq for Descriptor {
+    fn eq(&self, other: &Self) -> bool { self.words == other.words }
+}
+
 impl Heap {
     #[inline]
     fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {

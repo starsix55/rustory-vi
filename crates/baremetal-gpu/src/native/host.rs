@@ -265,6 +265,8 @@ mod note_written;
 mod quick_run;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[path = "view_heap.rs"]
+pub(crate) mod view_heap;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -358,6 +360,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// (levels dropped, levels the host texture has).
     dropped: RefCell<super::FxMap<usize, (usize, usize)>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
+    view_heap: view_heap::ViewHeap<B>,
     contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
@@ -874,6 +877,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             resource_versions: RefCell::default(),
             dropped: RefCell::default(),
             heaps: RefCell::default(),
+            view_heap: Default::default(),
             contract: RefCell::default(),
             spans: RefCell::default(),
             retired_spans: RefCell::default(),
@@ -2709,6 +2713,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        self.views_changed(key);
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
         let resources = self.resources.borrow();
@@ -5662,6 +5667,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 #[cfg(target_os = "macos")]
                 let s_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepSyncTables));
                 check.sync_tables(self, root, pso.binding.as_ref());
+                self.check_views(root, pso.binding.as_ref());
                 #[cfg(target_os = "macos")]
                 drop(s_timer);
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
@@ -5745,6 +5751,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 #[cfg(target_os = "macos")]
                 let s_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepSyncTables));
                 check.sync_tables(self, root, binding.as_deref());
+                self.check_views(root, binding.as_deref());
                 #[cfg(target_os = "macos")]
                 drop(s_timer);
                 super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
@@ -5938,6 +5945,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // The `check` counts of the submission that just ended (#536).
         desc_sites::report(self.submissions.get());
         self.prep_scope.set(self.prep_scope.get() + 1);
+        self.publish_views();
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
         // waits for one of those then holds everything behind it for good. (What the console
