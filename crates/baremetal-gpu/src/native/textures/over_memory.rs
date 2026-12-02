@@ -60,7 +60,8 @@ impl Mapping {
     }
 }
 
-// Restrict the first rollout to formats that use the same native byte layout in both paths.
+// Any uncompressed 2D single-mip linear color format whose texel layout matches Metal's
+// row-major linear buffer layout (`blocks == 1`, non-depth/stencil) can back title pages directly.
 fn row_pitch(info: &TextureInfo, desc: &TextureDesc) -> Option<usize> {
     if info.dimension != Dimension::Tex2d
         || info.depth_or_layers != 1
@@ -77,10 +78,8 @@ fn row_pitch(info: &TextureInfo, desc: &TextureDesc) -> Option<usize> {
         || desc.width != info.width as usize
         || desc.height != info.height.max(1) as usize
         || info.flags & (super::RENDER_TARGET | super::DEPTH_STENCIL | super::UNORDERED_ACCESS) != 0
-        || !matches!(
-            desc.format,
-            Format::R8Unorm | Format::Rg8Unorm | Format::Rgba8Unorm | Format::Bgra8Unorm
-        )
+        || desc.format.is_depth()
+        || desc.format == Format::X32Stencil8
     {
         return None;
     }
@@ -227,7 +226,8 @@ pub(in crate::native) fn compared_bytes(
     info: &TextureInfo,
 ) -> u64 {
     let desc = info.desc().unwrap();
-    let direct = candidate(backend, pools, info, &desc).expect("eligible test texture");
+    let direct = candidate(backend, pools, info, &desc)
+        .unwrap_or_else(|| panic!("eligible test texture for {desc:?}"));
     let Some(Check::Compared(differences)) = compare(backend, &direct, info, &desc) else {
         panic!("test texture must remain stable for the check");
     };

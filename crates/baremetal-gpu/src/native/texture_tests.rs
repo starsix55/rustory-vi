@@ -5441,3 +5441,35 @@ fn zero_copy_falls_back_when_two_objects_need_shared_gpu_copy_semantics() {
         });
     });
 }
+
+#[test]
+fn zero_copy_linear_expanded_formats_match_reference_upload() {
+    use crate::native::textures::over_memory::{Mode, compared_bytes, with_test_mode};
+
+    let Some(pool) = zero_copy_pool(65508, 16) else { return };
+    // Representative uncompressed DXGI formats across 1B/2B/4B/8B/16B texel widths, sRGB,
+    // float, packed, and UInt layouts.
+    let dxgi_formats = [61u32, 65, 49, 54, 56, 29, 91, 41, 42, 24, 26, 30, 34, 10, 16, 2, 3, 67];
+    with_test_mode(Mode::On, || {
+        for (idx, dxgi) in dxgi_formats.into_iter().enumerate() {
+            let res = crate::resource::test_texture_at(
+                pool.va(0), (64, 16), 1, dxgi, Swizzle::LINEAR.0, 0,
+            );
+            let info = crate::resource::texture_info(res).unwrap();
+            let bytes: Vec<u8> = (0..info.size)
+                .map(|i| (i.wrapping_mul(17).wrapping_add(idx * 7 + 3)) as u8)
+                .collect();
+            pool.write(0, &bytes);
+            with_title(|t| {
+                let key = res as usize;
+                assert_eq!(compared_bytes(&t.host.backend, &t.host.memory(), &info), 0, "dxgi {dxgi}");
+                assert!(t.realize(key), "dxgi {dxgi}");
+                assert_eq!(t.textures[&key].host_bytes, 0, "dxgi {dxgi}");
+                t.sync_textures();
+                assert_eq!(t.uploads_of(key), 0, "dxgi {dxgi}");
+                t.host.release_resource(key);
+                t.texture_released(key);
+            }).unwrap();
+        }
+    });
+}
