@@ -320,6 +320,8 @@ metrics! {
     // on the targets of the render pass before them with other passes between.
     RpSameSubresource => ("rp_same_subresource", Count),
     RpRepeatTargets => ("rp_repeat_targets", Count),
+    // #745 C5.1: compute passes encoded on a second queue (`BAREMETAL_SIDE_QUEUE`).
+    SidePasses => ("side_passes", Count),
 }
 
 impl Metric {

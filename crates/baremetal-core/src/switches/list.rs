@@ -647,6 +647,8 @@ super::switches! {
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     ROOT_REPLAY_CACHE: Bool = "off", Metal, Experimental, Number,
         "Skips repeated inline root argument uploads within a Metal encoder (#23, expires 14 days after merge)";
+    SIDE_QUEUE: List = "unset", Metal, Experimental, Value,
+        "Compute passes of these hex-hash programs run on a second queue until the next barrier (#745 C5.1, review by 2026-12-16)";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed buffer views in one 256-element window share one texture buffer, wider than each view";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
