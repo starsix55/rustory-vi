@@ -169,7 +169,7 @@ fn array_texture_ranges_reach_the_backend_for_object_and_placed_views() {
     }
 }
 
-fn fixture(name: &str) -> Vec<u8> {
+pub(super) fn fixture(name: &str) -> Vec<u8> {
     let p = format!(
         "{}/../baremetal-metal/tests/fixtures/{name}.dxil",
         env!("CARGO_MANIFEST_DIR")

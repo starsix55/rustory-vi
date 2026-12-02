@@ -73,6 +73,8 @@ pub struct TitleList<B: GraphicsBackend> {
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
     #[cfg(target_os = "macos")]
     pub(crate) fast: super::list_local::FastState<B>,
+    /// Bumps on segment cuts, resets, and submit-thread takes for off-lock bake validation.
+    pub(super) packet_epoch: u64,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -97,6 +99,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             target_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             fast: super::list_local::FastState::default(),
+            packet_epoch: 0,
         }
     }
 }
@@ -104,7 +107,9 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
 impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
+        let epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
+        self.packet_epoch = epoch;
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands
@@ -119,6 +124,7 @@ impl<B: GraphicsBackend> TitleList<B> {
             self.done
                 .push((segment, std::mem::replace(&mut self.waits, vec![w])));
             self.cuts += 1;
+            self.packet_epoch = self.packet_epoch.wrapping_add(1);
         } else {
             self.waits.push(w);
         }

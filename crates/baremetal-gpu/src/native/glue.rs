@@ -1111,7 +1111,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     WARNED.call_once(|| tracing::warn!("a list executed again without Reset: resubmitting its kept recording"));
                     return (l as usize, None);
                 }
-                let recording = std::mem::take(&mut *list);
+                let mut recording = std::mem::take(&mut *list);
+                let epoch = recording.packet_epoch.wrapping_add(1);
+                recording.fast.taken = false;
+                list.packet_epoch = epoch;
                 list.fast.taken = true;
                 (l as usize, Some(recording))
             })
@@ -1178,6 +1181,7 @@ fn submit_now(queue: This, lists: &Lists, mut drew: Option<DrewBatch>) {
         let worker = offlock_probes.then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
+        let prepared_bake = super::packet_prep_bake::prepare(lists);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
             texture_readers = t.texture_upload_readers();
@@ -1189,7 +1193,9 @@ fn submit_now(queue: This, lists: &Lists, mut drew: Option<DrewBatch>) {
                     let _tables = Timer::new(Metric::SyncNamedTables);
                     named = super::list_local::keep_named_for_lists(t, lists);
                 }
-                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                if !super::packet_prep_bake::apply(t, lists, prepared_bake) {
+                    super::list_local::keep_heap_draw_sources_for_lists(t, lists);
+                }
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already

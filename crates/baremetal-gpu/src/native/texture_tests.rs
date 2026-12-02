@@ -5011,7 +5011,7 @@ fn submission_sync_prepares_table_textures(exact: bool) {
         name: "gbuffer_test_230".into(),
         heap: exact,
         texture_indices: if exact {
-            vec![StageTextureIndex { table: 0, entry: 3, constants: 4, dword: 1, mask: !3, byte_offset: 24 }]
+            vec![StageTextureIndex { base_view: None, stride: 0, wide: false, table: 0, entry: 3, constants: 4, dword: 1, mask: !3, byte_offset: 24 }]
         } else {
             Vec::new()
         },

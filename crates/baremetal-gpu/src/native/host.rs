@@ -245,6 +245,8 @@ struct ResolvedView<B> {
 type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
 #[cfg(target_os = "macos")]
 type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
+#[cfg(target_os = "macos")]
+pub(super) type BakeBuffers = std::sync::Arc<super::FxMap<usize, Res<()>>>;
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
@@ -327,6 +329,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
     resources: RefCell<super::FxMap<usize, Res<Rc<B::Texture>>>>,
+    #[cfg(target_os = "macos")]
+    bake_buffers: RefCell<Option<(u64, BakeBuffers)>>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
     own: OwnBuffers<B::Buffer>,
@@ -820,6 +824,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             followed: Cell::new(0),
             maps: RefCell::default(),
             resources: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            bake_buffers: RefCell::default(),
             own: RefCell::default(),
             pending_own: RefCell::default(),
             own_made: Cell::new(0),
@@ -2436,6 +2442,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn bake_buffer_snapshot(&self) -> (u64, BakeBuffers) {
+        self.bake_buffers
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let buffers = self
+                    .resources
+                    .borrow()
+                    .iter()
+                    .filter_map(|(&key, value)| match value {
+                        Res::Buffer(addr, len) => Some((key, Res::Buffer(*addr, *len))),
+                        Res::Texture(_) => None,
+                    })
+                    .collect();
+                (self.resources_epoch.get(), std::sync::Arc::new(buffers))
+            })
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn bake_buffer_epoch(&self) -> Option<u64> {
+        self.bake_buffers.borrow().as_ref().map(|(epoch, _)| *epoch)
+    }
+
     pub fn register_texture(&self, key: usize, texture: &Rc<B::Texture>) {
         self.evicted.borrow_mut().remove(&key);
         self.resources
@@ -2601,8 +2631,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn resources_changed(&self, key: usize) {
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
+        let resources = self.resources.borrow();
+        #[cfg(target_os = "macos")]
+        if let Some((version, buffers)) = self.bake_buffers.borrow_mut().as_mut() {
+            if let Some(Res::Buffer(addr, len)) = resources.get(&key) {
+                std::sync::Arc::make_mut(buffers).insert(key, Res::Buffer(*addr, *len));
+                *version = epoch;
+            } else if buffers.contains_key(&key) {
+                std::sync::Arc::make_mut(buffers).remove(&key);
+                *version = epoch;
+            }
+        }
         let mut versions = self.resource_versions.borrow_mut();
-        if self.resources.borrow().contains_key(&key) {
+        if resources.contains_key(&key) {
             versions.insert(key, epoch);
         } else {
             versions.remove(&key);

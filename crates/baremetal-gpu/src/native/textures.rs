@@ -115,7 +115,11 @@ pub(super) mod switch {
     /// `BAREMETAL_BAKE_DISPATCH_SOURCES` (on unless `0`; needs `BAKE_SOURCES`): the same for
     /// compute dispatches that take textures from the heap (`bake.rs`, #696).
     pub const BAKE_DISPATCH_SOURCES: u32 = 2048;
-    const NAMES: [(&str, u32); 12] = [
+    /// `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS=1` (experiment, #230): also follow texture
+    /// indices whose raw buffer offset is a dword of another raw table view (a character's
+    /// per-figure block offset), so their textures (metalness among them) are made before the draw.
+    pub const TABLE_TEXTURE_INDICES_FROM_VIEWS: u32 = 4096;
+    const NAMES: [(&str, u32); 13] = [
         ("BAREMETAL_PLACED_SHARE", SHARE),
         ("BAREMETAL_COPY_FULL", COPY_FULL),
         ("BAREMETAL_BAKE_SOURCES", BAKE_SOURCES),
@@ -123,6 +127,7 @@ pub(super) mod switch {
         ("BAREMETAL_BARRIER_OWNERSHIP", BARRIER_OWNERSHIP),
         ("BAREMETAL_PROBE_PER_FRAME", PROBE_PER_FRAME),
         ("BAREMETAL_TABLE_TEXTURE_INDICES", TABLE_TEXTURE_INDICES),
+        ("BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS", TABLE_TEXTURE_INDICES_FROM_VIEWS),
         ("BAREMETAL_LOAD_BEFORE_WRITE", LOAD_BEFORE_WRITE),
         ("BAREMETAL_WRITTEN_BEFORE_SYNC", WRITTEN_BEFORE_SYNC),
         ("BAREMETAL_UAV_DECLARED_ONLY", UAV_DECLARED_ONLY),

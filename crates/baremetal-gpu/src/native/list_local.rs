@@ -1034,6 +1034,17 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     }
     let _bake = super::textures::bake::lock_timer();
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
+    scan_heap_draw_sources(t, lists, &mut scan);
+    t.scan_held(&mut scan);
+    t.finish_heap_draw_scan(scan);
+}
+
+/// Populates `scan` with the heap-draw and dispatch sources of `lists` under `TITLE`.
+pub(super) fn scan_heap_draw_sources(
+    t: &mut MetalTitle,
+    lists: &glue::Lists,
+    scan: &mut super::textures::bake::HeapDrawScan<Metal>,
+) {
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
     let recorded = super::textures::bake::record_sources();
@@ -1058,7 +1069,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
                 }
                 _ => return,
             };
-            if !recorded && !super::textures::bake::is_heap_draw(b) {
+            if (!recorded || dispatch) && !super::textures::bake::is_heap_draw(b) {
                 return;
             }
             let heap = l.fast.heaps[*h_slot as usize].get(t);
@@ -1093,8 +1104,55 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             l.fast.cmds.iter().for_each(visit_fast);
         }
     });
-    t.scan_held(&mut scan);
-    t.finish_heap_draw_scan(scan);
+}
+
+impl FastState<Metal> {
+    pub(super) fn bake_draw_count(&self) -> usize {
+        self.bake_draws.len()
+    }
+
+    pub(super) fn visit_bake_draws(
+        &self,
+        draws: &mut super::textures::bake::ReadScan,
+        dispatches: &mut super::textures::bake::ReadScan,
+        reads: &impl super::textures::bake::ReadViews,
+    ) {
+        use super::textures::bake::{HeapRead, ReadRoot};
+        // These projections only borrow immutable fields. The list guard or submitter owns the
+        // container; no `Rc` count, heap `Cell`, or backend object is accessed on this helper.
+        let heap = |index: u32| {
+            let heap = self.heaps[index as usize].inner.as_deref().unwrap();
+            (heap.kind == baremetal_backend::resources::HeapKind::Resource).then(|| HeapRead::new(heap))
+        };
+        let dispatches_enabled =
+            super::textures::switch::on(super::textures::switch::BAKE_DISPATCH_SOURCES);
+        let mut draw_indices = self.bake_draws.iter().copied().peekable();
+        for (index, record) in self.cmds.iter().enumerate() {
+            let (scan, binding, scalars, tables, h) = match &record.cmd {
+                FastCmd::Draw { binding: Some(binding), scalars, tables, heaps: (Some(h), _), .. }
+                    if draw_indices.next_if_eq(&index).is_some() =>
+                {
+                    (&mut *draws, binding.inner.as_deref().unwrap(), scalars, tables, h)
+                }
+                FastCmd::Dispatch { pso, scalars, tables, heaps: (Some(h), _), .. }
+                    if dispatches_enabled =>
+                {
+                    let Some(binding) = &pso.inner.as_deref().unwrap().binding else { continue };
+                    (&mut *dispatches, binding, scalars, tables, h)
+                }
+                _ => continue,
+            };
+            let Some(h) = heap(*h) else { continue };
+            let roots = (0..scalars.len().max(tables.len())).filter_map(|slot| {
+                let root = match tables.get(slot).copied().flatten() {
+                    Some((table, index)) => ReadRoot::Table(heap(table)?, index),
+                    None => ReadRoot::of(scalars.get(slot)?.as_ref()?)?,
+                };
+                Some((slot, root))
+            });
+            scan.visit(reads, binding, h, roots, |_, _| {}, false);
+        }
+    }
 }
 
 /// Scans `lists` and any held segments for resource-table texture names without materialising
