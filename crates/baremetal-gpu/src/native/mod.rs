@@ -68,6 +68,7 @@ pub mod memory;
 mod packet_prep;
 #[cfg(target_os = "macos")]
 mod packet_prep_bake;
+pub(crate) mod pass_trace;
 mod recorded_root;
 pub use memory::set_pool_release_hook;
 
