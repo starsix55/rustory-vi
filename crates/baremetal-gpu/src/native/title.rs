@@ -75,6 +75,7 @@ pub struct TitleList<B: GraphicsBackend> {
     #[cfg(target_os = "macos")]
     pub(crate) fast: super::list_local::FastState<B>,
     /// Bumps on segment cuts, resets, and submit-thread takes for off-lock bake validation.
+    #[cfg(target_os = "macos")]
     pub(super) packet_epoch: u64,
 }
 
@@ -100,6 +101,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             target_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             fast: super::list_local::FastState::default(),
+            #[cfg(target_os = "macos")]
             packet_epoch: 0,
         }
     }
@@ -110,9 +112,22 @@ impl<B: GraphicsBackend> TitleList<B> {
     pub fn reset(&mut self) {
         #[cfg(target_os = "macos")]
         super::metalfx::forget(std::ptr::from_ref(self) as usize);
+        #[cfg(target_os = "macos")]
         let epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
-        self.packet_epoch = epoch;
+        #[cfg(target_os = "macos")]
+        {
+            self.packet_epoch = epoch;
+        }
+    }
+
+    /// The list-local reset returns its previous recording for retirement under TITLE.
+    #[cfg(target_os = "macos")]
+    pub(super) fn retire_recording(&mut self) -> Self {
+        super::metalfx::forget(std::ptr::from_ref(self) as usize);
+        let old = std::mem::take(self);
+        self.packet_epoch = old.packet_epoch.wrapping_add(1);
+        old
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands

@@ -2011,8 +2011,20 @@ impl<B: GraphicsBackend> Cmd<B> {
     }
 }
 
+type VertexBindings = Vec<(usize, u64, u32)>;
+
 impl<B: GraphicsBackend> Clone for Cmd<B> {
     fn clone(&self) -> Self {
+        self.clone_with_payload(None, None)
+    }
+}
+
+impl<B: GraphicsBackend> Cmd<B> {
+    pub(super) fn clone_with_payload(
+        &self,
+        prepared_root: Option<Vec<Option<Root<B>>>>,
+        prepared_vertex: Option<VertexBindings>,
+    ) -> Self {
         match self {
             Cmd::Dispatch {
                 pso,
@@ -2027,7 +2039,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
             } => Cmd::Dispatch {
                 pso: pso.clone(),
                 recorded: recorded.clone(),
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 heaps: heaps.clone(),
                 groups: *groups,
                 threads: *threads,
@@ -2133,10 +2145,10 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 binding: binding.clone(),
                 topology: *topology,
                 recorded: recorded.clone(),
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 heaps: heaps.clone(),
                 targets: targets.clone(),
-                vertex: vertex.clone(),
+                vertex: prepared_vertex.unwrap_or_else(|| vertex.clone()),
                 index: *index,
                 state: *state,
                 call: *call,
@@ -2148,7 +2160,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
             #[cfg(target_os = "macos")]
             Cmd::Ambient { request, root, sky } => Cmd::Ambient {
                 request: *request,
-                root: root.clone(),
+                root: prepared_root.unwrap_or_else(|| root.clone()),
                 sky: sky.clone(),
             },
             #[cfg(target_os = "macos")]
@@ -2518,8 +2530,12 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// A copy of the recorded commands (a title may reset and re-record a list it submitted).
     pub fn snapshot(&self) -> NativeList<B> {
+        self.snapshot_using(Clone::clone)
+    }
+
+    pub(super) fn snapshot_using(&self, clone: impl FnMut(&Cmd<B>) -> Cmd<B>) -> NativeList<B> {
         NativeList {
-            cmds: self.cmds.clone(),
+            cmds: self.cmds.iter().map(clone).collect(),
             #[cfg(target_os = "macos")]
             may_bake: self.may_bake,
             #[cfg(target_os = "macos")]

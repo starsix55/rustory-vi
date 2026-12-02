@@ -1177,9 +1177,18 @@ fn submit_now(
     let unlocked = !cfg!(test);
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
+        let _segments = Timer::new(Metric::Segments);
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
-        lists.each(|l| segments.extend(super::list_local::build_segments(t, l)));
+        lists.each(|list| {
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(list)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(super::list_local::build_segments(t, list));
+            }
+        });
         segments
     };
     let mut named = Default::default();
@@ -1278,6 +1287,7 @@ fn submit_now(
             });
         }
     }
+    let mut packets = super::packet_prep::prepare_lists(lists);
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
@@ -1305,7 +1315,7 @@ fn submit_now(
         let _ = t.ensure_queue(queue as usize);
         let mut segments = {
             let _t = Timer::new(Metric::SubmitPrepTitle);
-            segments(t)
+            segments(t, packets.as_deref_mut())
         };
         for (list, _) in &mut segments {
             list.frame_leases.extend_from_slice(&frame);
@@ -7247,7 +7257,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 pub(crate) fn reset_list(this: This) {
     forget_list(this);
     if super::list_local::enabled() {
-        with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
+        with_plain_list(this, |l| super::list_local::retire_list(l.retire_recording()));
         return;
     }
     with_list(this, |_, l| l.reset());

@@ -14,15 +14,17 @@ pub(super) enum Switch {
     TextureHelpers,
     DescriptorBatch,
     FoldClears,
+    PacketPrep,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 5] = [
+    const ALL: [(Self, switches::Switch); 6] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
         (Self::DescriptorBatch, switches::DESCRIPTOR_BATCH_SYNC),
         (Self::FoldClears, switches::RENDER_FOLD_CLEARS),
+        (Self::PacketPrep, switches::PACKET_PREP),
     ];
 
     fn bit(self) -> u16 {

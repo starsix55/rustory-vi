@@ -351,6 +351,8 @@ super::switches! {
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
     NOTE_WRITTEN_MEMO: Enum = "off", Gpu, Experimental, Value,
         "1 caches unordered-access keys in place for clean tables. verify compares (#537, expires 2026-12-16)";
+    PACKET_PREP: Enum = "off", Gpu, Experimental, Value,
+        "1 prepares list payloads off the title lock. Check mode compares with the ordered path (#745, expires 2026-12-16)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,

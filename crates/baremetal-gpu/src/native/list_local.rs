@@ -715,6 +715,10 @@ impl<B: GraphicsBackend> Default for FastState<B> {
 }
 
 impl<B: GraphicsBackend> FastState<B> {
+    pub(super) fn has_packet_commands(&self) -> bool {
+        !self.cmds.is_empty()
+    }
+
     pub(super) fn segment_has_cmds(&self, segment: usize) -> bool {
         self.cmds.iter().rev().take_while(|r| r.segment >= segment).any(|r| r.segment == segment)
     }
