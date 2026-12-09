@@ -187,9 +187,8 @@ if (( max_fps )); then
   export BAREMETAL_TEXTURE_SWEEP_PER_FRAME="${BAREMETAL_TEXTURE_SWEEP_PER_FRAME:-1}"
   export BAREMETAL_METAL_COMPLETION_THREAD="${BAREMETAL_METAL_COMPLETION_THREAD:-1}"
   export BAREMETAL_METAL_ENCODE_WORKER="${BAREMETAL_METAL_ENCODE_WORKER:-1}"
-  # Two frame generations in flight (CPU records ahead while the GPU works) and
-  # native FP16 multiply-adds, as in the MacBox GDK fork's defaults.
-  export BAREMETAL_FRAME_GENERATION_OVERLAP="${BAREMETAL_FRAME_GENERATION_OVERLAP:-1}"
+  # Native FP16 multiply-adds, as in the MacBox GDK fork's defaults.
+  # (FRAME_GENERATION_OVERLAP stays opt-in: measured zero net gain 2026-12-03.)
   export BAREMETAL_NATIVE_F16="${BAREMETAL_NATIVE_F16:-1}"
 fi
 if (( mute )); then
