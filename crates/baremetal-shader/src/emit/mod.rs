@@ -280,6 +280,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod wave;
+mod water_tile_lighting;
 #[cfg(test)]
 mod wave32_tests;
 #[cfg(test)]
@@ -527,6 +528,12 @@ impl BarrierFence {
 pub struct Options {
     /// Guard console LDS reads, writes and atomics against the declared LDS allocation.
     pub lds_bounds: bool,
+    /// Let thread zero run recognized constant LDS initializers independently of EXEC.
+    pub lds_first_init: bool,
+    /// Retry split-wave compute loops with host-wave-uniform mask branches.
+    pub wide_loop_exits: bool,
+    /// Apply the scoped water tile allocation and writer workarounds.
+    pub water_tile_lighting: bool,
     /// Translated pixel shaders read and apply the draw's quad sample mask.
     pub quad_sample_mask: bool,
     /// Use the native heap's W range metadata for 3D unordered views.
@@ -584,6 +591,10 @@ pub struct Options {
     /// (#376; after TaynanGT/Vice-Tay 5e588e8). Off by default; the native host sets it from
     /// `BAREMETAL_PAIRED_WAVES=1`.
     pub paired_waves: bool,
+    /// A wave64 compute program proven not to need 64-lane waves runs as 32-lane host waves,
+    /// each its own wave (`lower/native32.rs`, #745 C3.1). Also on with `BAREMETAL_SHADER_OPT`
+    /// bit 262144.
+    pub native_wave32: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -812,7 +823,7 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             stage.map_or(matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms), |want| p.stage == want)
@@ -821,6 +832,9 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    if options.wave32_host && options.water_tile_lighting {
+        water_tile_lighting::rewrite(&c.digest, &mut native);
+    }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (p, st) = step("structure", || crate::range::build_with_thread_counts(
@@ -1121,6 +1135,15 @@ fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Resul
     {
         lower::SAMPLER_JOINS.set(true);
         let again = emit();
+        let again = match again {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                lower::DEAD_LANES.set(true);
+                let with_dead = emit();
+                lower::DEAD_LANES.set(false);
+                with_dead
+            }
+        };
         lower::SAMPLER_JOINS.set(false);
         if let Ok(s) = again {
             return Ok(s);

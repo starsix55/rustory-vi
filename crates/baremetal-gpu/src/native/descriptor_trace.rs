@@ -864,6 +864,7 @@ mod tests {
     fn reads(slot: u8, offsets: &[u32]) -> StageHeapAccess {
         StageHeapAccess {
             unbounded: false,
+            unbounded_buffers: false,
             unbounded_writes: false,
             bounded: offsets.iter().map(|&offset| StageHeapElem::Table { slot, offset, writes: false }).collect(),
         }
@@ -873,7 +874,6 @@ mod tests {
     /// furthest entry a stage takes a view from or the translator counted (#15).
     #[test]
     fn the_reach_of_a_table_is_known_only_when_every_stage_is() {
-        use std::rc::Rc;
         let known = Binding { heap_access: reads(0, &[1, 5]), ..Binding::default() };
         assert_eq!(known_reach(true, Some(&known), 0), Some(6));
         assert_eq!(known_reach(true, Some(&known), 1), Some(0), "a table no stage reads");
@@ -884,7 +884,7 @@ mod tests {
         let counted = Binding { table_entries: vec![(0, 9)], ps_heap_access: Some(reads(0, &[11])), ..known.clone() };
         assert_eq!(known_reach(true, Some(&counted), 0), Some(12));
         let pixel = Binding {
-            ps: Some(Rc::new(Binding { table_entries: vec![(1, 4)], heap_access: reads(1, &[]), ..Binding::default() })),
+            ps: Some(std::sync::Arc::new(Binding { table_entries: vec![(1, 4)], heap_access: reads(1, &[]), ..Binding::default() })),
             ..known.clone()
         };
         assert_eq!(known_reach(true, Some(&pixel), 1), Some(4));
@@ -896,7 +896,7 @@ mod tests {
             Binding { ps_heap_access: Some(StageHeapAccess::default()), ..known.clone() },
             Binding { view_addresses: true, ..known.clone() },
             Binding {
-                ps: Some(Rc::new(Binding { view_addresses: true, heap_access: reads(0, &[]), ..Binding::default() })),
+                ps: Some(std::sync::Arc::new(Binding { view_addresses: true, heap_access: reads(0, &[]), ..Binding::default() })),
                 ..known.clone()
             },
             Binding { split_mesh: true, ..known.clone() },
@@ -916,6 +916,7 @@ mod tests {
             heap: true,
             heap_access: StageHeapAccess {
                 unbounded: false,
+                unbounded_buffers: false,
                 unbounded_writes: false,
                 bounded: vec![StageHeapElem::Fixed { index: 5, writes: false }],
             },

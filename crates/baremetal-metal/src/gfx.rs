@@ -252,7 +252,7 @@ pub struct Heap {
     alloc_counts: RefCell<std::collections::HashMap<usize, (usize, Res)>>,
     /// Entries naming a texture shaders cannot write (no `ShaderWrite` usage): a bounded pass
     /// names those `Read` only ([`Heap::with_slices`], [`emit_scoped_ranges`]).
-    read_only: RefCell<HashSet<usize>>,
+    read_only: RefCell<HashSet<usize, crate::metal::FxBuild>>,
     /// Without sets, cached contiguous read-only and writable allocation lists for unbounded
     /// passes, rebuilt when `slices_dirty`.
     alloc_slices: RefCell<(Vec<RawRes>, Vec<RawRes>)>,
@@ -540,7 +540,7 @@ impl Heap {
         if self.slices_dirty.replace(false) {
             // An allocation is writable when any entry naming it is.
             let read_only = self.read_only.borrow();
-            let mut writable = HashSet::new();
+            let mut writable: HashSet<usize, crate::metal::FxBuild> = HashSet::default();
             self.each_entry(|index, id| {
                 if !read_only.contains(&index) {
                     writable.insert(id);
@@ -859,6 +859,53 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R8Sint => MTLPixelFormat::R8Sint,
         Format::Bc4Snorm => MTLPixelFormat::BC4_RSnorm,
         Format::Bc5Snorm => MTLPixelFormat::BC5_RGSnorm,
+    }
+}
+
+fn integer_clear_bounds(format: Format) -> Option<[(f64, f64); 4]> {
+    let uint_max = |bits: u32| f64::from(u32::MAX >> (32 - bits));
+    let sint_bounds = |bits: u32| {
+        let max = f64::from(i32::MAX >> (32 - bits));
+        (-max - 1.0, max)
+    };
+    Some(match format {
+        Format::R8Uint | Format::Rg8Uint | Format::Rgba8Uint => [(0.0, uint_max(8)); 4],
+        Format::R16Uint | Format::Rg16Uint | Format::Rgba16Uint => [(0.0, uint_max(16)); 4],
+        Format::R32Uint | Format::Rg32Uint | Format::Rgba32Uint => [(0.0, uint_max(32)); 4],
+        Format::Rgb10a2Uint => [
+            (0.0, uint_max(10)),
+            (0.0, uint_max(10)),
+            (0.0, uint_max(10)),
+            (0.0, uint_max(2)),
+        ],
+        Format::R8Sint | Format::Rg8Sint | Format::Rgba8Sint => [sint_bounds(8); 4],
+        Format::R16Sint | Format::Rg16Sint | Format::Rgba16Sint => [sint_bounds(16); 4],
+        Format::R32Sint | Format::Rg32Sint | Format::Rgba32Sint => [sint_bounds(32); 4],
+        _ => return None,
+    })
+}
+
+/// Converts a clear colour for `format`: integer render targets choose the closest
+/// representable integer (ties to even) and map NaN to 0 (D3D11.3 functional spec
+/// 5.2.3.1 / 5.2.3.3); float and normalized targets pass through unchanged.
+fn clear_color_for_format(format: Format, color: [f64; 4]) -> MTLClearColor {
+    let v = match integer_clear_bounds(format) {
+        Some(bounds) => std::array::from_fn(|i| {
+            let x = color[i];
+            if x.is_nan() {
+                0.0
+            } else {
+                let c = x.round_ties_even().clamp(bounds[i].0, bounds[i].1);
+                if c == 0.0 { 0.0 } else { c }
+            }
+        }),
+        None => color,
+    };
+    MTLClearColor {
+        red: v[0],
+        green: v[1],
+        blue: v[2],
+        alpha: v[3],
     }
 }
 
@@ -2745,6 +2792,38 @@ impl GraphicsBackend for Metal {
     fn create_render_pipeline(&self, d: &RenderPipelineDesc<'_>) -> Result<RenderPipeline, String> {
         let (pso, mesh) = self.compiler()?.render(d)?;
         self.finish_render(d, pso, mesh)
+    }
+
+    fn render_pipeline_compile_key(&self, d: &RenderPipelineDesc<'_>) -> Option<[u8; 32]> {
+        Some(render_key(d))
+    }
+
+    fn is_render_pipeline_pending(
+        &self,
+        key: &[u8; 32],
+        wait: std::time::Duration,
+        mesh: bool,
+    ) -> bool {
+        crate::metal::is_pending(
+            &self.compiling_render,
+            key,
+            wait,
+            mesh || crate::metal::render_offlock(),
+        )
+    }
+
+    fn wait_render_pipeline_pending(
+        &self,
+        key: &[u8; 32],
+        wait: std::time::Duration,
+        mesh: bool,
+    ) -> bool {
+        crate::metal::wait_pending(
+            &self.compiling_render,
+            key,
+            wait,
+            mesh || crate::metal::render_offlock(),
+        )
     }
 
     /// As `create_compute_pipeline_within`: converted and compiled on a `pipeline-compile`
@@ -5774,7 +5853,7 @@ impl Metal {
         let mut last_heaps = None;
         for (idx, &(d, before, command_index)) in active.iter().enumerate() {
             let barrier_before = before.is_set();
-            barriers.encode(&e, barrier_before);
+            barriers.encode(&e, idx, barrier_before);
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let gated = if batch_gates {
                 if idx >= wave_end {
@@ -5857,7 +5936,7 @@ impl Metal {
                 },
                 None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
             }
-            barriers.record_dispatch(barrier_before);
+            barriers.record_dispatch(idx, barrier_before);
         }
         if let Some(o) = order {
             o.update_compute(&e);
@@ -6063,12 +6142,7 @@ impl Metal {
             match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
-                    a.setClearColor(MTLClearColor {
-                        red: v[0],
-                        green: v[1],
-                        blue: v[2],
-                        alpha: v[3],
-                    });
+                    a.setClearColor(clear_color_for_format(c.texture.format, v));
                 }
                 None => a.setLoadAction(MTLLoadAction::Load),
             }
@@ -7175,7 +7249,7 @@ mod render_target_tests {
         metal.write_texture(&heap, 0, &color, 0.0);
         let ranges = [crate::backend::HeapRange { start: 0, end: 1, writes: false, fragment: true, pool_pairs: false }];
         draw.draws[0].heaps.resource = Some(&heap);
-        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_writes: false, ranges: &ranges, ranges_complete: false, buffer_only: false, root_title_buffers: false };
+        draw.draws[0].heap_access = HeapAccess { all_stages: 0, all_buffer_stages: 0, all_writes: false, ranges: &ranges, ranges_complete: false, buffer_only: false, writes_textures: true, reads_typed_buffers: true, root_title_buffers: false };
         assert!(clear_fold::loads(&clear, &draw).is_none(), "a shader can read the cleared attachment");
         draw.draws[0].heaps.resource = None;
         draw.draws[0].heap_access = HeapAccess::default();
@@ -10041,5 +10115,38 @@ mod unaligned_typed_view_tests {
         assert!(!m.write_typed_buffer(&heap, 3, &buf, at(0x1002), 64, Format::R32Uint, false));
         assert_eq!(words(3)[1], 0);
         assert_eq!(words(3)[2], 64);
+    }
+
+    #[test]
+    fn integer_render_target_clears_pick_closest_value_and_zero_nan() {
+        let arr = |c: MTLClearColor| [c.red, c.green, c.blue, c.alpha];
+        assert_eq!(
+            arr(clear_color_for_format(Format::Rgba32Uint, [f64::INFINITY, -1.0, 2.5, f64::NAN])),
+            [f64::from(u32::MAX), 0.0, 2.0, 0.0]
+        );
+        assert_eq!(
+            arr(clear_color_for_format(Format::Rgba32Sint, [f64::INFINITY, f64::NEG_INFINITY, -2.5, f64::NAN])),
+            [f64::from(i32::MAX), f64::from(i32::MIN), -2.0, 0.0]
+        );
+        assert_eq!(
+            arr(clear_color_for_format(Format::Rgba8Uint, [300.0, 254.5, 1.5, -0.6])),
+            [255.0, 254.0, 2.0, 0.0]
+        );
+        assert_eq!(
+            arr(clear_color_for_format(Format::Rgba8Sint, [200.0, -200.0, -1.5, -0.4])),
+            [127.0, -128.0, -2.0, 0.0]
+        );
+        assert_eq!(
+            arr(clear_color_for_format(Format::Rgb10a2Uint, [5000.0, 1.6, -0.0, 7.0])),
+            [1023.0, 2.0, 0.0, 3.0]
+        );
+        // Exact u32 bits encoded by uint_clear_color remain exact.
+        assert_eq!(
+            arr(clear_color_for_format(Format::Rgba32Uint, [f64::from(0xDEAD_BEEFu32), 0.0, 1.0, f64::from(i32::MIN as u32)])),
+            [f64::from(0xDEAD_BEEFu32), 0.0, 1.0, f64::from(i32::MIN as u32)]
+        );
+        // Float/unorm targets preserve NaN payloads / arbitrary values.
+        let r = clear_color_for_format(Format::Rgba16Float, [f64::NAN, -1.25, f64::INFINITY, 0.5]);
+        assert!(r.red.is_nan() && r.green == -1.25 && r.blue.is_infinite() && r.alpha == 0.5);
     }
 }

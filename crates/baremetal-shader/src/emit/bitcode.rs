@@ -598,7 +598,7 @@ impl Module {
     /// descriptor words no path reads, 556 of ActivateRays' 587). A worklist
     /// visits each instruction once, so a long chain of merges costs one
     /// pass, not one pass per merge.
-    fn live(&self) -> Vec<bool> {
+    pub(super) fn live(&self) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -646,6 +646,17 @@ impl Module {
             .filter(|&&i| plan.live[i as usize])
             .filter(|&&i| matches!(self.insts[i as usize].op, Op::Call(f, _) if self.funcs[f as usize].name == name))
             .count()
+    }
+
+    /// Incoming `(value, block)` operands of a `Phi` instruction.
+    pub(super) fn phi_args(&self, phi: V) -> Vec<(V, usize)> {
+        let V::Inst(i) = phi else {
+            return Vec::new();
+        };
+        match &self.insts[i as usize].op {
+            Op::Phi(args) => args.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// The modes of the written `dx.op.barrier` calls, in the order they are written.

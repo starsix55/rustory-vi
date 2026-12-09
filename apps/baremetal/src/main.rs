@@ -326,6 +326,12 @@ fn stop_gpu_on_signals() {
 #[global_allocator]
 static ALLOC: baremetal_gpu::CountingAlloc = baremetal_gpu::CountingAlloc;
 
+/// Per-thread heap global allocator: shader translation, descriptor sync and
+/// command-recording threads do not contend on the system heap lock.
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// The project was called victory: a `VICTORY_X` switch still sets `BAREMETAL_X` unless that
 /// is set, so older scripts and notes keep working.
 fn old_switch_names() {

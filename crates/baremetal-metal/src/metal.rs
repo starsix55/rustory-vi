@@ -371,6 +371,20 @@ pub fn device_allocated_bytes() -> u64 {
         .map_or(0, |dev| dev.currentAllocatedSize() as u64)
 }
 
+/// Metal's current allocated bytes and `run_guard`'s safety limit (`recommended - recommended / 4`),
+/// returning `(0, 0)` before a device is created.
+pub fn device_memory_pressure() -> (u64, u64) {
+    DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|tracked| objc2::rc::Weak::load(&tracked.0))
+        .map_or((0, 0), |dev| {
+            let rec = dev.recommendedMaxWorkingSetSize();
+            (dev.currentAllocatedSize() as u64, rec - rec / 4)
+        })
+}
+
 /// Metal command queues this process made ([`queue_made`]).
 static QUEUES: AtomicU64 = AtomicU64::new(0);
 
@@ -459,6 +473,8 @@ pub struct Fence(
     #[allow(dead_code)]
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     std::sync::Arc<std::sync::Mutex<FenceState>>,
+    /// Number of queued encode-worker packets referencing this fence (`waits` or `signals`).
+    pub(crate) std::sync::Arc<std::sync::atomic::AtomicUsize>,
 );
 
 struct FenceEpoch {
@@ -541,7 +557,12 @@ impl Fence {
                 epochs,
                 carry_waiters: Vec::new(),
             })),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         )
+    }
+
+    pub(crate) fn worker_pending(&self) -> bool {
+        self.2.load(Ordering::Acquire) > 0
     }
 
     /// Returns the `(MTLSharedEvent, raw)` pairs a GPU signal of D3D12 `value` must signal,
@@ -896,7 +917,7 @@ impl Metal {
             fill_notes: Default::default(),
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
-            compute_pool_ranges: Default::default(),
+            compute_pool_ranges: self.compute_pool_ranges.clone(),
             samplers: Default::default(),
             samplers_epoch: Default::default(),
             is_worker: true,
@@ -1103,7 +1124,7 @@ fn compile_later_with(job: Job, urgent: bool) {
     THREADS.call_once(|| {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let workers = baremetal_platform::thread::pool_size(cores);
-        JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).deferred_cap = (workers / 2).max(1);
+        JOBS.0.lock().unwrap_or_else(|e| e.into_inner()).deferred_cap = workers.saturating_sub(1).max(1);
         for _ in 0..workers {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
                 baremetal_platform::thread::lower_priority();
@@ -1131,17 +1152,19 @@ fn compile_later_with(job: Job, urgent: bool) {
 /// wait on it, which a receiver (taken by one lookup) cannot do.
 #[derive(Default)]
 pub(crate) struct CompileDone {
+    done_flag: std::sync::atomic::AtomicBool,
     done: std::sync::Mutex<bool>,
     ready: std::sync::Condvar,
 }
 
 impl CompileDone {
     fn is_done(&self) -> bool {
-        *self.done.lock().unwrap_or_else(|e| e.into_inner())
+        self.done_flag.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn finish(&self) {
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.done_flag.store(true, std::sync::atomic::Ordering::Release);
         self.ready.notify_all();
     }
 }
@@ -1223,6 +1246,53 @@ fn capture_render_wait(budget: std::time::Duration, done: &std::sync::Arc<Compil
         *state = RenderWaitScope::Waiting(RenderCompileWait { done: done.clone(), started: std::time::Instant::now(), budget });
         true
     })
+}
+
+/// Fast-path poll for an already-submitted `within` compile without re-building the job or
+/// removing/reinserting `compiling` while the worker is still active.
+pub(crate) fn is_pending<T>(
+    compiling: &Compiling<T>,
+    key: &[u8; 32],
+    wait: std::time::Duration,
+    mesh: bool,
+) -> bool {
+    let guard = compiling.borrow();
+    let Some((_, done)) = guard.get(key) else {
+        return false;
+    };
+    if done.is_done() {
+        return false;
+    }
+    if mesh {
+        let _ = capture_render_wait(wait, done);
+    }
+    true
+}
+
+/// Waits up to `wait` for an already-submitted `within` compile, returning `true` if still
+/// pending when `wait` expires (or if `capture_render_wait` handed the wait to the caller).
+pub(crate) fn wait_pending<T>(
+    compiling: &Compiling<T>,
+    key: &[u8; 32],
+    wait: std::time::Duration,
+    mesh: bool,
+) -> bool {
+    let done = {
+        let guard = compiling.borrow();
+        let Some((_, done)) = guard.get(key) else {
+            return false;
+        };
+        if done.is_done() {
+            return false;
+        }
+        if mesh && capture_render_wait(wait, done) {
+            return true;
+        }
+        done.clone()
+    };
+    let locked = done.done.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = done.ready.wait_timeout_while(locked, wait, |d| !*d);
+    !done.is_done()
 }
 
 /// What the job `start` gives makes, on a `pipeline-compile` thread, if it comes within `wait`.
@@ -1646,6 +1716,22 @@ impl ComputeBackend for Metal {
         Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?, layout.bounds_checked))
     }
 
+    fn compute_pipeline_compile_key(
+        &self,
+        dxil: &[u8],
+        layout: Option<&RootLayout>,
+    ) -> Option<[u8; 32]> {
+        Some(compile_key(dxil, layout))
+    }
+
+    fn is_compute_pipeline_pending(&self, key: &[u8; 32]) -> bool {
+        is_pending(&self.compiling, key, std::time::Duration::ZERO, false)
+    }
+
+    fn wait_compute_pipeline_pending(&self, key: &[u8; 32], wait: std::time::Duration) -> bool {
+        wait_pending(&self.compiling, key, wait, false)
+    }
+
     /// Converted and compiled on a `pipeline-compile` thread, so pipelines put off past `wait`
     /// are made side by side while the frame goes on.
     fn create_compute_pipeline_within(
@@ -1675,7 +1761,9 @@ impl ComputeBackend for Metal {
     }
 
     fn signal(&self, fence: &Fence, value: u64) {
-        crate::gfx::encode_worker::drain();
+        if fence.worker_pending() {
+            crate::gfx::encode_worker::drain();
+        }
         let mut s = fence.1.lock().unwrap_or_else(|e| e.into_inner());
         s.gc_and_completed();
         let can_advance_in_place = s.epochs.len() == 1
@@ -1729,7 +1817,9 @@ impl ComputeBackend for Metal {
     }
 
     fn wait(&self, fence: &Fence, value: u64, timeout_ms: u64) -> bool {
-        crate::gfx::encode_worker::drain();
+        if fence.worker_pending() {
+            crate::gfx::encode_worker::drain();
+        }
         let Some((event, raw)) = fence.encode_wait(value) else {
             return true;
         };
@@ -1737,7 +1827,9 @@ impl ComputeBackend for Metal {
     }
 
     fn blocker(&self, fence: &Fence, value: u64) -> Option<Box<dyn FnOnce(u64) -> bool>> {
-        crate::gfx::encode_worker::drain();
+        if fence.worker_pending() {
+            crate::gfx::encode_worker::drain();
+        }
         let Some((event, raw)) = fence.encode_wait(value) else {
             return Some(Box::new(|_| true));
         };
@@ -2134,6 +2226,23 @@ mod tests {
         let other = include_bytes!("../tests/fixtures/heap_rw.dxil");
         assert!(m.create_compute_pipeline_within(other, None, std::time::Duration::MAX).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
+    }
+
+    #[test]
+    fn wait_compute_pipeline_pending_waits_for_worker_completion() {
+        let Some(m) = backend() else { return };
+        let key = compile_key(AFFINE, None);
+        let done = std::sync::Arc::new(CompileDone::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.compiling.borrow_mut().insert(key, (rx, done.clone()));
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _finish = Finish(done);
+            let _ = tx.send(crate::archive::Sendable(Err("synthetic".into())));
+        });
+        assert!(!wait_pending(&m.compiling, &key, std::time::Duration::from_secs(5), false));
+        signal.join().unwrap();
+        let _ = m.compiling.borrow_mut().remove(&key);
     }
 
     /// A fence rewound to 0 on the CPU or GPU and signalled to 1 again keeps waiting for each new

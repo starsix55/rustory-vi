@@ -120,6 +120,12 @@ impl Switch {
         std::env::var_os(self.name)
     }
 
+    /// The switch's value when set, or its default when unset.
+    pub fn value(&self) -> String {
+        self.var_os()
+            .map_or_else(|| self.default.to_owned(), |v| v.to_string_lossy().into_owned())
+    }
+
     /// Whether the variable is set, to any value.
     pub fn is_set(&self) -> bool {
         std::env::var_os(self.name).is_some()

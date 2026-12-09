@@ -110,7 +110,7 @@ impl<'a> EncoderHeap<'a> {
 }
 
 pub(super) enum ScopedResources<'a> {
-    Ordered(&'a Heap, Ref<'a, HashSet<usize>>),
+    Ordered(&'a Heap, Ref<'a, HashSet<usize, crate::metal::FxBuild>>),
     Sealed(&'a SealedHeap),
 }
 
@@ -344,10 +344,13 @@ mod tests {
             heaps,
             heap_access: HeapAccess {
                 all_stages: STAGE_FIRST,
+                all_buffer_stages: STAGE_FIRST,
                 all_writes: true,
                 ranges: &range,
                 ranges_complete: false,
                 buffer_only: false,
+                writes_textures: true,
+                reads_typed_buffers: true,
                 root_title_buffers: false,
             },
             root_heap_views: None,
@@ -379,10 +382,13 @@ mod tests {
                     heaps: heaps(),
                     heap_access: HeapAccess {
                         all_stages: 0,
+                        all_buffer_stages: 0,
                         all_writes: false,
                         ranges: &fragment_range,
                         ranges_complete: false,
                         buffer_only: false,
+                        writes_textures: true,
+                        reads_typed_buffers: true,
                         root_title_buffers: false,
                     },
                     resources: vec![],

@@ -92,6 +92,9 @@ pub struct HeapAccess<'a> {
     /// a static bound (bindless `ResourceDescriptorHeap`, dynamic table offset, or untranslated
     /// DXIL); `0` when every stage is bounded by `ranges`.
     pub all_stages: u8,
+    /// Stage mask (`STAGE_FIRST`, `STAGE_FRAGMENT`) of stages with unbounded buffer, typed-buffer,
+    /// writable, or unannotated resource-heap accesses (excludes read-only unbounded textures).
+    pub all_buffer_stages: u8,
     /// Whether any stage in `all_stages` may write through an unbounded unordered-access view.
     pub all_writes: bool,
     /// Statically bounded entry ranges accessed by the command's stages.
@@ -100,6 +103,10 @@ pub struct HeapAccess<'a> {
     pub ranges_complete: bool,
     /// The compute shader is known to use only buffers and samplers, even at dynamic heap indices.
     pub buffer_only: bool,
+    /// The shader stage may write through a texture or typed-buffer UAV.
+    pub writes_textures: bool,
+    /// The shader stage reads or writes a `TypedBuffer` view (`kind == 10`) that can alias buffers.
+    pub reads_typed_buffers: bool,
     /// Whether `Dispatch::resources` may carry title buffers beyond `ranges` and `root_heap_views`.
     pub root_title_buffers: bool,
 }
@@ -108,10 +115,13 @@ impl Default for HeapAccess<'_> {
     fn default() -> Self {
         HeapAccess {
             all_stages: STAGE_FIRST | STAGE_FRAGMENT,
+            all_buffer_stages: STAGE_FIRST | STAGE_FRAGMENT,
             all_writes: true,
             ranges: &[],
             ranges_complete: false,
             buffer_only: false,
+            writes_textures: true,
+            reads_typed_buffers: true,
             root_title_buffers: true,
         }
     }
@@ -289,6 +299,24 @@ pub trait ComputeBackend {
             None => self.create_compute_pipeline(dxil),
         }
         .map(Some)
+    }
+    /// Key for checking an in-flight `create_compute_pipeline_within` compile without re-hashing
+    /// or re-building `layout`. Default `None` always invokes `create_compute_pipeline_within`.
+    fn compute_pipeline_compile_key(
+        &self,
+        _dxil: &[u8],
+        _layout: Option<&RootLayout>,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+    /// True if the compile identified by `key` is still in flight on a worker thread.
+    fn is_compute_pipeline_pending(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+    /// Waits up to `wait` for the compute compile identified by `key`, returning `true` if still
+    /// pending when `wait` expires.
+    fn wait_compute_pipeline_pending(&self, key: &[u8; 32], _wait: std::time::Duration) -> bool {
+        self.is_compute_pipeline_pending(key)
     }
     /// Names a pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_pipeline(&self, _p: &Self::Pipeline, _name: &str) {}

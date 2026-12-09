@@ -26,6 +26,17 @@ struct QueuedItem {
     queue: SendQueue,
     packet: OwnedPassPacket,
     serials: Range<u64>,
+    fences: FenceLeases,
+}
+
+struct FenceLeases(Vec<std::sync::Arc<AtomicUsize>>);
+
+impl Drop for FenceLeases {
+    fn drop(&mut self) {
+        for fence in &self.0 {
+            fence.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 struct SyncSignal {
@@ -74,10 +85,15 @@ fn worker_tx() -> &'static mpsc::Sender<Msg> {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         Msg::Work(item) => {
-                            let WorkerMetal(metal) = item.metal;
-                            let SendQueue(queue) = item.queue;
-                            let lease = SerialLease(Some((item.serials.start, item.serials.end)));
-                            if let Err(err) = item.packet.submit_with_serial(&metal, &queue, Some(lease)) {
+                            let QueuedItem {
+                                metal: WorkerMetal(metal),
+                                queue: SendQueue(queue),
+                                packet,
+                                serials,
+                                fences,
+                            } = *item;
+                            let lease = SerialLease(Some((serials.start, serials.end)));
+                            if let Err(err) = packet.submit_with_serial(&metal, &queue, Some(lease)) {
                                 tracing::warn!(
                                     committed = err.committed,
                                     refused = ?err.refused,
@@ -85,6 +101,7 @@ fn worker_tx() -> &'static mpsc::Sender<Msg> {
                                     "metal encode worker submit failure"
                                 );
                             }
+                            drop(fences);
                             PENDING.fetch_sub(1, Ordering::Release);
                         }
                         Msg::Sync(sig) => {
@@ -120,6 +137,10 @@ pub(crate) fn drain() {
     let Some(tx) = WORKER.get() else {
         return;
     };
+    let _drain = crate::frame_time::Timer::counted(
+        crate::frame_time::Metric::EncodeWorkerDrain,
+        crate::frame_time::Metric::EncodeWorkerDrains,
+    );
     let sig = std::sync::Arc::new(SyncSignal {
         done: Mutex::new(false),
         wake: Condvar::new(),
@@ -138,6 +159,16 @@ fn build_sealed_heaps(
     work: &PassSubmission<'_, Metal>,
 ) -> Option<Vec<Vec<SealedHeaps>>> {
     let mut cached_pair: Option<((usize, usize), SealedHeaps)> = None;
+    let mut published: Vec<(usize, super::SealedHeap)> = Vec::new();
+    let mut publish_once = |heap: &super::Heap| -> Option<super::SealedHeap> {
+        let ptr = std::ptr::from_ref(heap) as usize;
+        if let Some((_, sealed)) = published.iter().find(|&&(p, _)| p == ptr) {
+            return Some(sealed.clone());
+        }
+        let sealed = metal.publish_sealed(heap)?;
+        published.push((ptr, sealed.clone()));
+        Some(sealed)
+    };
     let mut resolve = |heaps: &Heaps<'_, Metal>| -> Option<SealedHeaps> {
         let key = (
             heaps.resource.map_or(0, |h| std::ptr::from_ref(h) as usize),
@@ -152,11 +183,11 @@ fn build_sealed_heaps(
             return Some(sealed.clone());
         }
         let resource = match heaps.resource {
-            Some(heap) => Some(metal.publish_sealed(heap)?),
+            Some(heap) => Some(publish_once(heap)?),
             None => None,
         };
         let sampler = match heaps.sampler {
-            Some(heap) => Some(metal.publish_sealed(heap)?),
+            Some(heap) => Some(publish_once(heap)?),
             None => None,
         };
         let sealed = SealedHeaps::new(resource, sampler).ok()?;
@@ -205,28 +236,35 @@ pub(crate) fn try_enqueue_mode(
     work: &PassSubmission<'_, Metal>,
     enabled: bool,
 ) -> Result<bool, SubmitFailure> {
-    if !enabled
-        || metal.is_worker
+    if !enabled {
+        return Ok(false);
+    }
+    let fallback = || {
+        crate::frame_time::count(crate::frame_time::Metric::EncodeWorkerFallback, 1);
+        Ok(false)
+    };
+    if metal.is_worker
         || metal.gate_stats.is_some()
         || metal.pass_timing.is_some()
         || crate::gfx::indirect_trace().is_some()
     {
-        return Ok(false);
+        return fallback();
     }
     #[cfg(test)]
     if super::test_hooks_active() {
-        return Ok(false);
+        return fallback();
     }
     // Fail fast if residency already shut down before touching worker state.
     if super::RESIDENCY.changes().is_none() && !work.passes.is_empty() {
-        return Ok(false);
+        return fallback();
     }
     let Some(heaps) = build_sealed_heaps(metal, work) else {
-        return Ok(false);
+        return fallback();
     };
-    let Ok(packet) = OwnedPassPacket::capture_for_worker(work, heaps) else {
-        return Ok(false);
+    let Ok(packet) = OwnedPassPacket::capture_for_worker_prevalidated(work, heaps) else {
+        return fallback();
     };
+    let fences = FenceLeases(packet.arm_worker_fences());
     let per = metal.passes_per_buffer;
     let cbs_needed = if per > 0 && packet.pass_count() > per {
         packet.pass_count().div_ceil(per) as u64
@@ -248,6 +286,7 @@ pub(crate) fn try_enqueue_mode(
             queue: SendQueue(queue.clone()),
             packet,
             serials: first_serial..end_serial,
+            fences,
         })))
         .is_err()
     {
@@ -256,9 +295,10 @@ pub(crate) fn try_enqueue_mode(
             q.swap_remove(pos);
         }
         PENDING.fetch_sub(1, Ordering::Release);
-        return Ok(false);
+        return fallback();
     }
     queue.4.invalidate();
+    crate::frame_time::count(crate::frame_time::Metric::EncodeWorkerQueued, 1);
     Ok(true)
 }
 
@@ -410,10 +450,13 @@ mod tests {
                 heaps: heaps(),
                 heap_access: HeapAccess {
                     all_stages: STAGE_FIRST,
+                    all_buffer_stages: STAGE_FIRST,
                     all_writes: true,
                     ranges: &range,
                     ranges_complete: false,
                     buffer_only: false,
+                    writes_textures: true,
+                    reads_typed_buffers: true,
                     root_title_buffers: false,
                 },
                 root_heap_views: None,
@@ -438,10 +481,13 @@ mod tests {
                         heaps: heaps(),
                         heap_access: HeapAccess {
                             all_stages: 0,
+                            all_buffer_stages: 0,
                             all_writes: false,
                             ranges: &frag_range,
                             ranges_complete: false,
                             buffer_only: false,
+                            writes_textures: true,
+                            reads_typed_buffers: true,
                             root_title_buffers: false,
                         },
                         resources: vec![],
@@ -469,6 +515,10 @@ mod tests {
             let mark = work_mark();
             // Worker is blocked waiting for `gate = 1` on GPU (after encode) or still queued.
             assert!(!work_done(mark), "work_done must stay false while queued/gated");
+            // Unrelated fence wait/signal must not force a global drain or hang while `gate` blocks.
+            let unrelated = metal.create_fence(5).unwrap();
+            metal.signal(&unrelated, 6);
+            assert!(metal.wait(&unrelated, 6, 500));
 
             metal.signal(&gate, 1);
             assert!(metal.wait(&done, 1, 5_000), "offloaded packet did not finish");
@@ -484,5 +534,208 @@ mod tests {
             metal.read_texture(&target, 0, 0, &mut picture, 8, 0);
             assert_eq!(picture.as_slice(), [64, 0, 0, 255].repeat(4).as_slice());
         }
+    }
+
+    #[test]
+    fn profile_encode_worker_title_cost_on_world_scale_heap() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let metal = Metal::new().unwrap().with_heap_sets();
+        let heap = metal.create_heap_as(HeapKind::Resource, 65_536, true).unwrap();
+        let sampler_heap = metal.create_heap_as(HeapKind::Sampler, 2_048, true).unwrap();
+        let (buf, ptr) = metal.host_buffer(65_536).unwrap();
+        let tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let samp = metal.create_sampler(&SamplerDesc::default()).unwrap();
+        for i in 0..20_000 {
+            metal.write_texture(&heap, i, &tex, 0.0);
+        }
+        for i in 20_000..28_000 {
+            metal.write_buffer(&heap, i, &buf, ptr, 256);
+        }
+        for i in 28_000..37_000 {
+            assert!(metal.write_typed_buffer(&heap, i, &buf, ptr, 256, Format::R32Uint, false));
+        }
+        for i in 0..512 {
+            metal.write_sampler(&sampler_heap, i, &samp, 0.0);
+        }
+        let _ = metal.publish_sealed(&heap).unwrap();
+        let _ = metal.publish_sealed(&sampler_heap).unwrap();
+
+        let (dyn_buf, dyn_ptr) = metal.host_buffer(4096).unwrap();
+        let t_hit = std::time::Instant::now();
+        for _ in 0..30 {
+            let _ = metal.publish_sealed(&heap).unwrap();
+        }
+        let hit_ms = t_hit.elapsed().as_secs_f64() * 1e3;
+
+        let t_alloc = std::time::Instant::now();
+        for frame_sub in 0..30 {
+            let slot = 37_000 + frame_sub;
+            let (tmp_buf, tmp_ptr) = metal.host_buffer(256).unwrap();
+            metal.write_buffer(&heap, slot, &tmp_buf, tmp_ptr, 64);
+            let _ = metal.publish_sealed(&heap).unwrap();
+        }
+        let alloc_miss_ms = t_alloc.elapsed().as_secs_f64() * 1e3;
+
+        let t_view = std::time::Instant::now();
+        for frame_sub in 0..30 {
+            let slot = 28_000 + (frame_sub % 8) * 1024;
+            let (tmp_buf, tmp_ptr) = metal.host_buffer(4096).unwrap();
+            assert!(metal.write_typed_buffer(
+                &heap,
+                slot,
+                &tmp_buf,
+                tmp_ptr,
+                256,
+                Format::R32Uint,
+                false,
+            ));
+            let _ = metal.publish_sealed(&heap).unwrap();
+        }
+        let view_miss_ms = t_view.elapsed().as_secs_f64() * 1e3;
+
+        let library = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    "#include <metal_stdlib>
+                     using namespace metal;
+                     kernel void noop(device const ulong *heaps [[buffer(0)]]) { (void)heaps; }
+                     vertex float4 vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }
+                     fragment half4 ps() { return half4(1); }",
+                ),
+                None,
+            )
+            .unwrap();
+        let compute = Pipeline(
+            metal
+                .dev
+                .newComputePipelineStateWithFunction_error(
+                    &library.newFunctionWithName(&NSString::from_str("noop")).unwrap(),
+                )
+                .unwrap(),
+            None,
+            false,
+        );
+        let rpd = MTLRenderPipelineDescriptor::new();
+        rpd.setVertexFunction(Some(&library.newFunctionWithName(&NSString::from_str("vs")).unwrap()));
+        rpd.setFragmentFunction(Some(&library.newFunctionWithName(&NSString::from_str("ps")).unwrap()));
+        // SAFETY: attachment 0 exists on a new render pipeline descriptor.
+        unsafe {
+            rpd.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let render = RenderPipeline {
+            pso: metal.dev.newRenderPipelineStateWithDescriptor_error(&rpd).unwrap(),
+            depth: None,
+            cull: Some(MTLCullMode::None),
+            raster: Raster::default(),
+            stencil: false,
+            targetless: false,
+            vs_static: None,
+            ps_static: None,
+            object_static: None,
+            mesh: None,
+        };
+        let target = metal
+            .create_texture(&TextureDesc {
+                render_target: true,
+                ..TextureDesc::d2(Format::Rgba8Unorm, 2, 2)
+            })
+            .unwrap();
+        let ranges = [HeapRange { start: 0, end: 8, writes: false, fragment: true, pool_pairs: false }];
+        let access = HeapAccess {
+            all_stages: STAGE_FIRST,
+            all_buffer_stages: STAGE_FIRST,
+            all_writes: false,
+            ranges: &ranges,
+            ranges_complete: false,
+            buffer_only: false,
+            writes_textures: true,
+            reads_typed_buffers: true,
+            root_title_buffers: true,
+        };
+        let dispatches: Vec<_> = (0..100)
+            .map(|i| Dispatch {
+                pipeline: &compute,
+                root: RootArgs(vec![i as u8; 16]),
+                resources: vec![&dyn_buf, &buf],
+                heaps: Heaps {
+                    resource: Some(&heap),
+                    sampler: if i % 2 == 0 { Some(&sampler_heap) } else { None },
+                },
+                heap_access: access,
+                root_heap_views: None,
+                groups: [1, 1, 1],
+                threads_per_group: [1, 1, 1],
+                indirect: None,
+                count: None,
+                barrier_before: crate::backend::BarrierBefore::None,
+            })
+            .collect();
+        let draws: Vec<_> = (0..100)
+            .map(|i| Draw {
+                pipeline: &render,
+                topology: Topology::Triangles,
+                state: DrawState::default(),
+                root: RootArgs(vec![i as u8; 24]),
+                fragment_root: Some(RootArgs(vec![i as u8; 16])),
+                object_root: None,
+                heaps: Heaps {
+                    resource: Some(&heap),
+                    sampler: if i % 2 == 0 { Some(&sampler_heap) } else { None },
+                },
+                heap_access: access,
+                resources: vec![&dyn_buf],
+                vertex_buffers: vec![(0, &buf, ptr)],
+                index_buffer: Some((&buf, ptr)),
+                call: DrawCall::Indexed {
+                    index_count: 3,
+                    instance_count: 1,
+                    first_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                    wide: true,
+                },
+                indirect: None,
+                count: None,
+            })
+            .collect();
+        let passes = [
+            Pass::Compute(&dispatches),
+            Pass::Render(RenderPass {
+                color: vec![ColorTarget { texture: &target, clear: Some([0.0; 4]) }],
+                depth: None,
+                draws,
+                barrier_before: false,
+            }),
+        ];
+        let work = PassSubmission {
+            waits: &[],
+            passes: &passes,
+            signals: &[],
+        };
+        let t_build = std::time::Instant::now();
+        let mut built_ms = 0.0;
+        let mut capture_ms = 0.0;
+        let mut for_worker_ms = 0.0;
+        for _ in 0..30 {
+            let t0 = std::time::Instant::now();
+            let heaps = build_sealed_heaps(&metal, &work).unwrap();
+            built_ms += t0.elapsed().as_secs_f64() * 1e3;
+            let t1 = std::time::Instant::now();
+            let _pkt = OwnedPassPacket::capture_for_worker_prevalidated(&work, heaps).unwrap();
+            capture_ms += t1.elapsed().as_secs_f64() * 1e3;
+            let t2 = std::time::Instant::now();
+            let _w = WorkerMetal(metal.for_worker());
+            for_worker_ms += t2.elapsed().as_secs_f64() * 1e3;
+        }
+        let total_title_ms = t_build.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "PROFILE_ENCODE_WORKER (30 subs, 6000 cmds): publish_hit={hit_ms:.3}ms publish_alloc_miss={alloc_miss_ms:.3}ms publish_view_miss={view_miss_ms:.3}ms build_sealed_heaps={built_ms:.3}ms capture_for_worker={capture_ms:.3}ms for_worker={for_worker_ms:.3}ms loop_total={total_title_ms:.3}ms"
+        );
+        let _ = dyn_ptr;
     }
 }

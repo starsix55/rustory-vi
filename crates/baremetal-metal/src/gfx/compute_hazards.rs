@@ -32,8 +32,18 @@ struct Access {
 }
 
 impl Access {
+    #[inline]
+    fn conflicts_with(self, next: Self, waw_free: bool) -> bool {
+        let writes = if waw_free {
+            self.writes != next.writes
+        } else {
+            self.writes || next.writes
+        };
+        writes && self.start < next.end && next.start < self.end
+    }
+
     fn conflicts(self, next: Self) -> bool {
-        (self.writes || next.writes) && self.start < next.end && next.start < self.end
+        self.conflicts_with(next, false)
     }
 
     fn classify(self, next: Self) -> u16 {
@@ -59,8 +69,9 @@ impl Access {
     }
 }
 
-fn conflicts(prior: &[Access], next: &[Access]) -> bool {
-    next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
+fn conflicts_with(prior: &[Access], next: &[Access], waw_free: bool) -> bool {
+    next.iter()
+        .any(|n| prior.iter().any(|p| p.conflicts_with(*n, waw_free)))
 }
 
 fn legacy_accesses<const SEALED: bool>(
@@ -111,25 +122,34 @@ impl Wave {
         if access.all_writes {
             self.unknown |= ALL_WRITES;
         }
-        if access.all_stages != 0 {
+        if access.all_buffer_stages != 0 {
             self.unknown |= RAW_BINDLESS;
         }
-        if resolve_dispatch_buffer_spans::<SEALED>(metal, sealed, d, command_index, |start, end, writes| {
-            self.spans.push(Access {
-                start,
-                end,
-                writes,
-                pool_pairs: false,
-            });
-        })
+        if resolve_dispatch_buffer_spans::<SEALED>(
+            metal,
+            sealed,
+            d,
+            command_index,
+            false,
+            |start, end, writes| {
+                self.spans.push(Access {
+                    start,
+                    end,
+                    writes,
+                    pool_pairs: false,
+                });
+            },
+        )
         .is_none()
         {
             self.unknown |= HEAP_UNKNOWN;
         }
     }
 
-    fn can_join(&self, next: &Self) -> bool {
-        self.unknown == 0 && next.unknown == 0 && !conflicts(&self.spans, &next.spans)
+    fn can_join_with(&self, next: &Self, waw_free: bool) -> bool {
+        self.unknown == 0
+            && next.unknown == 0
+            && !conflicts_with(&self.spans, &next.spans, waw_free)
     }
 }
 
@@ -140,8 +160,15 @@ pub(super) fn plan<'d, 'r, const SEALED: bool>(
     buffer_barriers: bool,
     enabled: bool,
 ) -> Vec<(&'d Dispatch<'r, Metal>, BarrierBefore, usize)> {
+    static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WAW_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mode = exact_hazard_mode();
     let trace = enabled && buffer_barriers && frame_time::enabled();
+    let same_pipe_free = buffer_barriers
+        && *SAME_PIPE_FREE
+            .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
+    let waw_free = buffer_barriers
+        && *WAW_FREE.get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_WAW_FREE.on());
     let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore, usize)> =
         Vec::with_capacity(dispatches.len());
     let mut carry = BarrierBefore::None;
@@ -158,22 +185,22 @@ pub(super) fn plan<'d, 'r, const SEALED: bool>(
         if buffer_barriers {
             next.clear();
             legacy_accesses::<SEALED>(d, sealed, command_index, &mut next);
-            static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let same_pipe_free = *SAME_PIPE_FREE
-                .get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
             // Bisection aid for #329: skip only hazard barriers between back-to-back dispatches of one pipeline.
             let same_pipe = same_pipe_free
                 && active
                     .last()
                     .is_some_and(|(p, _, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
-            if !barrier && !same_pipe && conflicts(&wave, &next) {
+            if !barrier && !same_pipe && conflicts_with(&wave, &next, waw_free) {
                 barrier = true;
                 if trace || mode != DependencyMode::Off {
                     let mut flags = 0;
                     if trace {
                         for a in &wave {
                             for b in &next {
-                                flags |= a.classify(*b);
+                                let c = a.classify(*b);
+                                if !waw_free || (c & WAW) == 0 {
+                                    flags |= c;
+                                }
                             }
                         }
                         if active
@@ -189,14 +216,25 @@ pub(super) fn plan<'d, 'r, const SEALED: bool>(
             if barrier {
                 wave.clear();
             }
-            wave.extend_from_slice(&next);
+            for &access in &next {
+                if !wave.contains(&access) {
+                    wave.push(access);
+                }
+            }
         }
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
         active.push((d, before, command_index));
     }
-    let dropped = plan_waves(mode, &mut active, &synthetic, trace, |wave, (d, command_index)| {
-        wave.add::<SEALED>(metal, sealed, d, command_index);
-    });
+    let dropped = plan_waves_with(
+        mode,
+        &mut active,
+        &synthetic,
+        trace,
+        waw_free,
+        |wave, (d, command_index)| {
+            wave.add::<SEALED>(metal, sealed, d, command_index);
+        },
+    );
     if dropped != 0 {
         frame_time::count(Metric::ComputeHazardBarriersDropped, dropped);
     }
@@ -211,9 +249,9 @@ struct History {
 }
 
 impl History {
-    fn classify(&self, next: &[Access], unknown: u16, legacy: u16) -> u16 {
+    fn classify(&self, next: &[Access], unknown: u16, legacy: u16, waw_free: bool) -> u16 {
         let mut flags = legacy | unknown | self.prior.unknown;
-        if conflicts(&self.prior.spans, next) {
+        if conflicts_with(&self.prior.spans, next, waw_free) {
             flags |= EXACT;
         }
         if flags & (EXACT | WHOLE_BUFFER | HEAP_UNKNOWN | ALL_WRITES | RAW_BINDLESS) != EXACT {
@@ -223,7 +261,7 @@ impl History {
             if flags & self.cover_kinds == self.cover_kinds {
                 break;
             }
-            if flags & cover != *cover && next.iter().any(|n| span.conflicts(*n)) {
+            if flags & cover != *cover && next.iter().any(|n| span.conflicts_with(*n, waw_free)) {
                 flags |= cover;
             }
         }
@@ -247,11 +285,23 @@ impl History {
     }
 }
 
+#[cfg(test)]
 fn plan_waves<T: Copy>(
     mode: DependencyMode,
     active: &mut [(T, BarrierBefore, usize)],
     synthetic: &[(usize, u16)],
     trace: bool,
+    add: impl FnMut(&mut Wave, (T, usize)),
+) -> u64 {
+    plan_waves_with(mode, active, synthetic, trace, false, add)
+}
+
+fn plan_waves_with<T: Copy>(
+    mode: DependencyMode,
+    active: &mut [(T, BarrierBefore, usize)],
+    synthetic: &[(usize, u16)],
+    trace: bool,
+    waw_free: bool,
     mut add: impl FnMut(&mut Wave, (T, usize)),
 ) -> u64 {
     if synthetic.is_empty() {
@@ -271,7 +321,7 @@ fn plan_waves<T: Copy>(
         let candidate = candidates.next_if(|&&(at, _)| at == start);
         add(&mut next, (active[start].0, active[start].2));
         if trace && let Some(&(_, legacy)) = candidate {
-            record(history.classify(&next.spans, next.unknown, legacy));
+            record(history.classify(&next.spans, next.unknown, legacy, waw_free));
         }
         for &(d, _, command_index) in &active[start + 1..end] {
             add(&mut next, (d, command_index));
@@ -279,7 +329,10 @@ fn plan_waves<T: Copy>(
         if trace {
             history.advance(&next, active[start].1, candidate.is_some());
         }
-        if mode != DependencyMode::Off && candidate.is_some() && prior.can_join(&next) {
+        if mode != DependencyMode::Off
+            && candidate.is_some()
+            && prior.can_join_with(&next, waw_free)
+        {
             dropped += 1;
             if mode == DependencyMode::Elide {
                 active[start].1 = BarrierBefore::None;
@@ -447,16 +500,27 @@ mod tests {
         let write = span(100, 120, true);
         let read = span(110, 120, false);
         history.advance(&wave(write), None, false);
-        assert_eq!(history.classify(&[read], 0, RAW), RAW | EXACT);
+        assert_eq!(history.classify(&[read], 0, RAW, false), RAW | EXACT);
         history.advance(&wave(span(120, 140, true)), Title, false);
         assert_eq!(
-            history.classify(&[read], 0, RAW),
+            history.classify(&[read], 0, RAW, false),
             RAW | COVERED_TITLE | CONSERVATIVE
         );
         history.advance(&wave(write), Required, true);
         assert_eq!(
-            history.classify(&[span(120, 140, false)], 0, RAW),
+            history.classify(&[span(120, 140, false)], 0, RAW, false),
             RAW | COVERED_SYNTHETIC | CONSERVATIVE
         );
+    }
+
+    #[test]
+    fn compute_hazards_waw_free_skips_only_waw_while_preserving_raw_and_war() {
+        let write = span(100, 160, true);
+        let read = span(120, 160, false);
+        assert!(!conflicts_with(&[write], &[write], true));
+        assert!(conflicts_with(&[write], &[write], false));
+        assert!(conflicts_with(&[write], &[read], true));
+        assert!(conflicts_with(&[read], &[write], true));
+        assert!(!conflicts_with(&[read], &[read], true));
     }
 }

@@ -326,6 +326,10 @@ metrics! {
     RpRepeatTargets => ("rp_repeat_targets", Count),
     // #745 C5.1: compute passes encoded on a second queue (`BAREMETAL_SIDE_QUEUE`).
     SidePasses => ("side_passes", Count),
+    EncodeWorkerQueued => ("encode_worker_queued", Count),
+    EncodeWorkerFallback => ("encode_worker_fallback", Count),
+    EncodeWorkerDrain => ("encode_worker_drain", Ms),
+    EncodeWorkerDrains => ("encode_worker_drains", Count),
 }
 
 impl Metric {

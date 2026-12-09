@@ -96,6 +96,9 @@ pub fn options() -> Options {
         atomic_locks: atomic_locks(),
         barrier_fence: barrier_fence(),
         lds_bounds: baremetal_core::switches::LDS_BOUNDS.on(),
+        lds_first_init: baremetal_core::switches::LDS_FIRST_INIT.on(),
+        wide_loop_exits: baremetal_core::switches::SHADER_WIDE_LOOP_EXITS.on(),
+        water_tile_lighting: baremetal_core::switches::SHADER_WATER_TILE_LIGHTING.on(),
         quad_sample_mask: sample_mask_on(),
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.
@@ -472,11 +475,51 @@ impl ShaderStats {
     }
 }
 
+/// Pixel shaders of one-time bakes (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`, and
+/// env BRDF / area light / hair phase LUT integration; upstream `fea84bb`, #335), by the first
+/// 16 hex digits of their source container hash. Dropped once, their targets stay zeroed.
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    // PS_DecorationBlend_* (one-time character decoration passes)
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+    // One-time env BRDF / area light / hair phase LUT integration
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
+
+/// Timeout used when waiting in full for one-time bake shaders or pipelines previously dropped once.
+pub(crate) const BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(crate) fn is_bake_pixel_hash(hash: &str) -> bool {
+    BAKE_PIXEL_SHADERS.iter().any(|&h| h == hash)
+}
+
+pub(crate) fn is_bake_pixel_name(name: &str) -> bool {
+    name.split_whitespace().any(is_bake_pixel_hash)
+}
+
 /// The pipelines made, by the content of their DXIL (and, for graphics, their state).
 pub struct Libraries<B: GraphicsBackend> {
     compute: HashMap<[u8; 32], Pipe<B>>,
     compute_by_container: HashMap<[u8; 32], Pipe<B>>,
     render: HashMap<[u8; 32], Pipe<B>>,
+    pending_compute: HashMap<[u8; 32], [u8; 32]>,
+    pending_render: HashMap<[u8; 32], [u8; 32]>,
+    dropped_compute: std::collections::HashSet<[u8; 32]>,
+    dropped_render: std::collections::HashSet<[u8; 32]>,
+    dropped_translation: std::collections::HashSet<[u8; 32]>,
+    /// Enabled by frame-budget callers unless a Metal compiler crash spent the frame, so a
+    /// one-time bake shader or a previously put-off pipeline waits in full instead of dropping again.
+    wait_in_full_on_redrop: bool,
 }
 
 impl<B: GraphicsBackend> Default for Libraries<B> {
@@ -485,6 +528,12 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
             compute: HashMap::new(),
             compute_by_container: HashMap::new(),
             render: HashMap::new(),
+            pending_compute: HashMap::new(),
+            pending_render: HashMap::new(),
+            dropped_compute: std::collections::HashSet::new(),
+            dropped_render: std::collections::HashSet::new(),
+            dropped_translation: std::collections::HashSet::new(),
+            wait_in_full_on_redrop: false,
         }
     }
 }
@@ -533,6 +582,16 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
 }
 
 /// The key of a render pipeline in [`Libraries`].
+pub(super) fn render_key_of(
+    vs: &HostShader,
+    more: &[&HostShader],
+    ps: Option<&HostShader>,
+    graphics: &Graphics,
+) -> [u8; 32] {
+    render_key(vs, more, ps, graphics)
+}
+
+/// The key of a render pipeline in [`Libraries`].
 fn render_key(vs: &HostShader, more: &[&HostShader], ps: Option<&HostShader>, graphics: &Graphics) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(&vs.dxil);
@@ -567,6 +626,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         Some(pipe)
     }
 
+    /// Sets the frame compile budget wait and whether one-time bake or previously dropped
+    /// pipelines wait in full on subsequent lookups (disabled only when a Metal compiler crash
+    /// spent the frame).
+    pub fn set_budget_wait(&mut self, wait: std::time::Duration, crash_spent: bool) {
+        self.compile_wait = wait;
+        self.libraries.wait_in_full_on_redrop = !crash_spent;
+    }
+
+    pub(crate) fn mark_translation_dropped(&mut self, key: [u8; 32]) {
+        self.libraries.dropped_translation.insert(key);
+    }
+
+    pub(crate) fn was_translation_dropped(&self, key: &[u8; 32]) -> bool {
+        self.libraries.dropped_translation.contains(key)
+    }
+
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
@@ -581,15 +656,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.shaders.cached += 1;
             return p.clone();
         }
+        let wait_full = self.libraries.wait_in_full_on_redrop
+            && (self.libraries.dropped_compute.contains(&key)
+                || self.compile_wait > crate::prewarm::FIRST_BIND_BUDGET);
+        if let Some(mkey) = self.libraries.pending_compute.get(&key) {
+            let pending = if wait_full {
+                let wait = self.compile_wait.max(BAKE_WAIT);
+                self.host.backend.wait_compute_pipeline_pending(mkey, wait)
+            } else {
+                self.host.backend.is_compute_pipeline_pending(mkey)
+            };
+            if pending {
+                self.libraries.dropped_compute.insert(key);
+                return self.put_off();
+            }
+            self.libraries.pending_compute.remove(&key);
+        }
         let put_off = self.shaders.put_off;
-        let made = self.make_compute(shader, name);
+        let made = self.make_compute(key, shader, name, wait_full);
         if self.shaders.put_off == put_off {
             self.libraries.compute.insert(key, made.clone());
         }
         made
     }
 
-    fn make_compute(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
+    fn make_compute(&mut self, key: [u8; 32], shader: &HostShader, name: &str, wait_full: bool) -> Pipe<B> {
         let Some(threads) = threads_of(&shader.dxil) else {
             self.shaders.refuse(name, "no thread group size".into());
             return Pipe::Refused(why::NO_THREADS);
@@ -597,9 +688,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Translator output carries no root signature: the argument buffer is laid out by the
         // binding the host fills it by.
         let binding = Binding { name: name.into(), ..Binding::of(shader) };
-        let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), self.compile_wait);
+        let layout = binding.layout();
+        let compile_key = self
+            .host
+            .backend
+            .compute_pipeline_compile_key(&shader.dxil, layout.as_ref());
+        let wait = if wait_full { self.compile_wait.max(BAKE_WAIT) } else { self.compile_wait };
+        #[cfg(target_os = "macos")]
+        let wait = if wait_full { wait } else { crate::prewarm::compute_compile_wait(wait) };
+        let made = self.host.backend.create_compute_pipeline_within(&shader.dxil, layout.as_ref(), wait);
         match made {
-            Ok(None) => self.put_off(),
+            Ok(None) => {
+                if let Some(k) = compile_key {
+                    self.libraries.pending_compute.insert(key, k);
+                }
+                #[cfg(target_os = "macos")]
+                if !wait_full && wait <= crate::prewarm::FIRST_BIND_BUDGET {
+                    crate::prewarm::note_compute_timeout();
+                }
+                self.libraries.dropped_compute.insert(key);
+                self.put_off()
+            }
             Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_pipeline(&pso, name);
@@ -687,6 +796,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.render_pipe_passes(vs, &[], ps, graphics, name)
     }
 
+    /// [`Self::render_pipe`] using a precomputed [`render_key_of`].
+    pub(super) fn render_pipe_keyed(
+        &mut self,
+        key: [u8; 32],
+        vs: &HostShader,
+        ps: Option<&HostShader>,
+        graphics: &Graphics,
+        name: &str,
+    ) -> Pipe<B> {
+        self.render_pipe_passes_keyed(key, vs, &[], ps, graphics, name)
+    }
+
     /// [`render_pipe`](Self::render_pipe) of a mesh program and the further passes it is drawn
     /// in (`baremetal_shader::emit::translate_fitted`): one pipeline, whose mesh draws run every
     /// pass. It is refused whole if any pass is over the limit.
@@ -698,6 +819,45 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         graphics: &Graphics,
         name: &str,
     ) -> Pipe<B> {
+        let key = render_key(vs, more, ps, graphics);
+        self.render_pipe_passes_keyed(key, vs, more, ps, graphics, name)
+    }
+
+    fn render_pipe_passes_keyed(
+        &mut self,
+        key: [u8; 32],
+        vs: &HostShader,
+        more: &[&HostShader],
+        ps: Option<&HostShader>,
+        graphics: &Graphics,
+        name: &str,
+    ) -> Pipe<B> {
+        if let Some(p) = self.libraries.render.get(&key) {
+            self.shaders.cached += 1;
+            return p.clone();
+        }
+        let wait_full = self.libraries.wait_in_full_on_redrop
+            && (is_bake_pixel_name(name)
+                || self.libraries.dropped_render.contains(&key)
+                || self.compile_wait > crate::prewarm::FIRST_BIND_BUDGET);
+        if let Some(mkey) = self.libraries.pending_render.get(&key) {
+            let wait = if wait_full { self.compile_wait.max(BAKE_WAIT) } else { self.compile_wait };
+            let mesh = vs.stage == baremetal_shader::HwStage::Ms;
+            let pending = if wait_full {
+                self.host.backend.wait_render_pipeline_pending(mkey, wait, mesh)
+            } else {
+                self.host.backend.is_render_pipeline_pending(mkey, wait, mesh)
+            };
+            if pending {
+                #[cfg(target_os = "macos")]
+                if baremetal_metal::metal::render_compile_wait_pending() {
+                    return Pipe::Refused(why::PUT_OFF_COMPILE);
+                }
+                self.libraries.dropped_render.insert(key);
+                return self.put_off();
+            }
+            self.libraries.pending_render.remove(&key);
+        }
         if std::iter::once(&vs).chain(more).any(|pass| self.refuse_mesh(pass, name)) {
             return Pipe::MeshRefused(MeshRefusal::OverLimit);
         }
@@ -705,13 +865,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.shaders.refuse(name, why.into());
             return if vs.stage == baremetal_shader::HwStage::Ms { Pipe::MeshRefused(MeshRefusal::NoPipeline) } else { Pipe::Refused(why::UNSUPPORTED) };
         }
-        let key = render_key(vs, more, ps, graphics);
-        if let Some(p) = self.libraries.render.get(&key) {
-            self.shaders.cached += 1;
-            return p.clone();
-        }
         let put_off = self.shaders.put_off;
-        let made = self.make_render(vs, more, ps, graphics, name);
+        let made = self.make_render(key, vs, more, ps, graphics, name, wait_full);
         #[cfg(target_os = "macos")]
         if baremetal_metal::metal::render_compile_wait_pending() {
             return made;
@@ -733,11 +888,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     fn make_render(
         &mut self,
+        key: [u8; 32],
         vs: &HostShader,
         more: &[&HostShader],
         ps: Option<&HostShader>,
         g: &Graphics,
         name: &str,
+        wait_full: bool,
     ) -> Pipe<B> {
         let mesh = vs.stage == baremetal_shader::HwStage::Ms;
         let failed = |w| if mesh { Pipe::MeshRefused(MeshRefusal::ConversionFailed) } else { Pipe::Refused(w) };
@@ -844,9 +1001,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             stencil: depth.and(g.stencil()),
             raster: g.raster(),
         };
-        let wait = self.compile_wait;
+        let wait = if wait_full { self.compile_wait.max(BAKE_WAIT) } else { self.compile_wait };
         #[cfg(target_os = "macos")]
-        let wait = {
+        let wait = if !wait_full && wait <= crate::prewarm::FIRST_BIND_BUDGET {
             // Console states can leave topology unspecified until the draw. Keep a screen-like
             // vertex pass on the ordinary budget in either case.
             const UNDEFINED: u32 = 0;
@@ -855,17 +1012,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 && desc.depth_test.is_none() && desc.stencil.is_none()
                 && matches!(g.topology_type, UNDEFINED | TRIANGLE);
             crate::prewarm::graphics_compile_wait(screen, wait)
+        } else {
+            wait
         };
+        let mkey = self.host.backend.render_pipeline_compile_key(&desc);
         match self.host.backend.create_render_pipeline_within(&desc, wait) {
             #[cfg(target_os = "macos")]
-            Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => Pipe::Refused(why::PUT_OFF_COMPILE),
-            Ok(None) => self.put_off(),
+            Ok(None) if baremetal_metal::metal::render_compile_wait_pending() => {
+                if let Some(k) = mkey {
+                    self.libraries.pending_render.insert(key, k);
+                }
+                Pipe::Refused(why::PUT_OFF_COMPILE)
+            }
+            Ok(None) => {
+                if let Some(k) = mkey {
+                    self.libraries.pending_render.insert(key, k);
+                }
+                self.libraries.dropped_render.insert(key);
+                self.put_off()
+            }
             Ok(Some(p)) => {
                 self.shaders.pipelines += 1;
                 self.shaders.mesh_split += u64::from(!more.is_empty());
                 self.host.backend.name_render_pipeline(&p, name);
                 Pipe::Render(Rc::new(p), Some(Rc::new(Binding {
-                    ps: ps_binding.map(Rc::new),
+                    ps: ps_binding.map(std::sync::Arc::new),
                     rect_strip,
                     split_mesh: !more.is_empty(),
                     ..vs_binding
@@ -1022,5 +1193,40 @@ mod key_tests {
         for keys in [ps_keys, pass_keys] {
             assert!(keys.iter().enumerate().all(|(i, a)| keys.iter().skip(i + 1).all(|b| a != b)));
         }
+    }
+
+    #[test]
+    fn bake_pixel_shader_names_cover_all_twelve_hashes() {
+        assert_eq!(BAKE_PIXEL_SHADERS.len(), 12);
+        for hash in BAKE_PIXEL_SHADERS {
+            assert!(is_bake_pixel_hash(hash), "{hash}");
+            assert!(is_bake_pixel_name(&format!("vertex 0000000000000000 pixel {hash}")), "{hash}");
+            assert!(!is_bake_pixel_name(&format!("vertex 0000000000000000 pixel {hash}0")), "{hash}");
+        }
+        assert!(!is_bake_pixel_name("vertex 0000000000000000 pixel 1111111111111111"));
+    }
+
+    #[test]
+    fn dropped_once_pipeline_waits_in_full_when_budget_allows() {
+        let Ok(metal) = baremetal_metal::metal::Metal::new() else { return };
+        let mut t = Title::new(metal, Default::default());
+        let mut cs = shader();
+        // Give this test its own DXIL compile key so an earlier test cannot leave it cached.
+        cs.static_samplers.push(sampler(0x73));
+
+        // Budget exhausted cleanly: first lookup drops once, second lookup waits in full and wins.
+        t.set_budget_wait(std::time::Duration::ZERO, false);
+        assert!(matches!(t.compute_pipe(&cs, "redrop compute"), Pipe::Refused(why::PUT_OFF_COMPILE)));
+        assert_eq!(t.shaders.put_off, 1);
+        assert!(matches!(t.compute_pipe(&cs, "redrop compute"), Pipe::Compute(_)));
+        assert_eq!(t.shaders.put_off, 1);
+
+        // Compiler-crash spent frame: a newly dropped pipeline does NOT wait in full on its redrop.
+        let mut crashed_cs = shader();
+        crashed_cs.static_samplers.push(sampler(0x74));
+        t.set_budget_wait(std::time::Duration::ZERO, true);
+        assert!(matches!(t.compute_pipe(&crashed_cs, "crashed frame"), Pipe::Refused(why::PUT_OFF_COMPILE)));
+        assert!(matches!(t.compute_pipe(&crashed_cs, "crashed frame"), Pipe::Refused(why::PUT_OFF_COMPILE)));
+        assert_eq!(t.shaders.put_off, 3);
     }
 }

@@ -73,16 +73,18 @@ impl FrameBudget {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn budget_ms(var: Result<String, std::env::VarError>) -> Option<Duration> {
+    var.ok()?.trim().parse::<u64>().ok().map(Duration::from_millis)
+}
+
 /// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
 #[cfg(target_os = "macos")]
 pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duration {
     use std::sync::{Mutex, OnceLock};
     static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
     static FRAME: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
-    let limit = *LIMIT.get_or_init(|| {
-        baremetal_core::switches::GRAPHICS_BUDGET_MS.var().ok()?.trim().parse::<u64>()
-            .ok().map(Duration::from_millis)
-    });
+    let limit = *LIMIT.get_or_init(|| budget_ms(baremetal_core::switches::GRAPHICS_BUDGET_MS.var()));
     let frame = crate::frame::current();
     if let Some(limit) = limit
         && graphics_budget_applies(screen, frame)
@@ -96,6 +98,67 @@ pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duratio
 #[cfg(target_os = "macos")]
 fn graphics_budget_applies(screen: bool, frame: u64) -> bool {
     !screen && frame >= 300
+}
+
+#[cfg(target_os = "macos")]
+static COMPUTE_TIMEOUT_FRAME: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Marks that a non-builder compute pipeline timed out on the current frame so subsequent misses on
+/// this same frame queue immediately without waiting for `limit` again.
+#[cfg(target_os = "macos")]
+pub(crate) fn note_compute_timeout() {
+    let frame = crate::frame::current();
+    if frame >= 300 {
+        COMPUTE_TIMEOUT_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Limits blocking waits when creating a Metal compute pipeline (`BAREMETAL_COMPUTE_BUDGET_MS`,
+/// falling back to `GRAPHICS_BUDGET_MS`). Archived hits finish within the per-pipeline cap without
+/// starving later pipelines in the same frame; once one un-archived pipeline times out on a frame,
+/// further misses on that frame drop to zero wait.
+///
+/// Leaves startup (`frame < 300`) and long BVH builder waits (`ordinary > FIRST_BIND_BUDGET`) alone.
+#[cfg(target_os = "macos")]
+pub(crate) fn compute_compile_wait(ordinary: Duration) -> Duration {
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        budget_ms(baremetal_core::switches::COMPUTE_BUDGET_MS.var())
+            .or_else(|| budget_ms(baremetal_core::switches::GRAPHICS_BUDGET_MS.var()))
+    });
+    let frame = crate::frame::current();
+    compute_compile_wait_for(
+        ordinary,
+        frame,
+        limit,
+        COMPUTE_TIMEOUT_FRAME.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn compute_compile_wait_for(
+    ordinary: Duration,
+    frame: u64,
+    limit: Option<Duration>,
+    timed_out_frame: u64,
+) -> Duration {
+    if let Some(limit) = limit
+        && compute_budget_applies(ordinary, frame)
+    {
+        if timed_out_frame == frame {
+            return Duration::ZERO;
+        }
+        return ordinary.min(limit);
+    }
+    ordinary
+}
+
+#[cfg(target_os = "macos")]
+fn compute_budget_applies(ordinary: Duration, frame: u64) -> bool {
+    frame >= 300 && ordinary <= FIRST_BIND_BUDGET
 }
 
 /// Two queues: the shaders earlier runs bound first, then the others.
@@ -312,6 +375,31 @@ mod tests {
         assert_eq!(budget.left(300, now + Duration::from_millis(19), limit), Duration::from_millis(6));
         assert_eq!(budget.left(300, now + limit, limit), Duration::ZERO);
         assert_eq!(budget.left(301, now + limit, limit), limit);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compute_budget_leaves_builders_and_startup_alone() {
+        assert!(!compute_budget_applies(FIRST_BIND_BUDGET, 299));
+        assert!(compute_budget_applies(FIRST_BIND_BUDGET, 300));
+        assert!(!compute_budget_applies(Duration::from_secs(120), 300));
+        let limit = Some(Duration::from_millis(25));
+        assert_eq!(
+            compute_compile_wait_for(FIRST_BIND_BUDGET, 300, limit, u64::MAX),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            compute_compile_wait_for(Duration::from_millis(5), 300, limit, u64::MAX),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            compute_compile_wait_for(FIRST_BIND_BUDGET, 300, limit, 300),
+            Duration::ZERO
+        );
+        assert_eq!(
+            compute_compile_wait_for(FIRST_BIND_BUDGET, 301, limit, 300),
+            Duration::from_millis(25)
+        );
     }
 
     #[test]

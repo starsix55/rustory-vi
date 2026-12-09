@@ -324,10 +324,19 @@ impl Archive {
     }
 
     fn open_in_most(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize, most: usize) -> Option<Arc<Archive>> {
-        let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
-        let prefix = format!("pipelines-{}", &gpu[..8]);
+        let prefix = archive_prefix(&dev.name().to_string());
+        let base_prefix = archive_prefix_without_debug_ps(&dev.name().to_string());
         let now = SystemTime::now();
         let mut loaded = Vec::new();
+        if base_prefix != prefix {
+            for (file, _) in archive_files(dir, &base_prefix, now) {
+                let d = MTLBinaryArchiveDescriptor::new();
+                d.setUrl(Some(&url(&file)));
+                if let Ok(a) = dev.newBinaryArchiveWithDescriptor_error(&d) {
+                    loaded.push(a);
+                }
+            }
+        }
         let files = archive_files(dir, &prefix, now);
         let kept = keep_files(&files, &prefix, max_bytes, max_files);
         for ((file, len), dropped) in files.into_iter().zip(kept) {
@@ -1008,6 +1017,110 @@ fn with_deadline<T: Send + 'static>(
     }
 }
 
+/// Normalizes a switch value against its default so default-valued overrides share the same archive prefix.
+fn archive_switch_value(sw: &baremetal_core::switches::Switch, raw: Option<&std::ffi::OsStr>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.to_string_lossy().trim().to_owned();
+    if sw.name == baremetal_core::switches::MSC_COMPAT.name {
+        return crate::msc::CompatMode::archive_key(raw.to_str()).map(str::to_owned);
+    }
+    if sw.name == baremetal_core::switches::MSC_GPU_FAMILY.name {
+        return (!trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("off")).then_some(trimmed);
+    }
+    match sw.rule {
+        baremetal_core::switches::Rule::Number
+        | baremetal_core::switches::Rule::Set
+        | baremetal_core::switches::Rule::SetNotZero
+        | baremetal_core::switches::Rule::SetNotEmptyNotZero
+        | baremetal_core::switches::Rule::UnlessZero
+        | baremetal_core::switches::Rule::OnlyOne => {
+            let default_on = sw.default == "on";
+            let is_on = sw.on_for(Some(raw));
+            (is_on != default_on).then(|| if is_on { "1" } else { "0" }.to_owned())
+        }
+        baremetal_core::switches::Rule::Value => (!trimmed.is_empty() && trimmed != sw.default).then_some(trimmed),
+    }
+}
+
+/// Computes the Metal binary archive filename prefix for `dev_name`, hashing any non-default
+/// shader/MSC variant switches into a `-v<hash>` suffix so incompatible pipeline variants do not mix (#1002).
+fn archive_prefix_from(
+    dev_name: &str,
+    translation_switches: &str,
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> String {
+    use baremetal_core::switches as sw;
+    let gpu = blake3::hash(dev_name.as_bytes()).to_hex();
+    let base = format!("pipelines-{}", &gpu[..8]);
+    let extra = [
+        sw::MSC_COMPAT,
+        sw::MSC_GPU_FAMILY,
+        sw::MSC_UNALIGNED_TYPED,
+        sw::PAIRED_WAVES,
+        sw::BVH_BUILDER,
+        sw::BUILDER_COHERENT,
+        sw::CONSOLE_PIPELINES,
+        sw::EXPOSURE_REALTIME,
+        sw::NATIVE_F16,
+        sw::NO_COMM_WAVES,
+        sw::NO_IF_CONVERT,
+        sw::NO_SYNC_LOOPS,
+        sw::SAMPLE_MASK,
+        sw::SHADER_PARTICLE_LOCAL_WAVES,
+        sw::SHADER_SHADOW_OCCLUSION,
+        sw::VOLUME_UAV_RANGE,
+        sw::LDS_FIRST_INIT,
+        sw::SHADER_WIDE_LOOP_EXITS,
+        sw::SHADER_WATER_TILE_LIGHTING,
+        sw::ATOMIC_LOCKS,
+        sw::BARRIER_FENCE,
+        sw::SHADER_LOOP_LIMIT,
+    ];
+    let mut parts = String::new();
+    if !translation_switches.is_empty() {
+        parts.push_str(translation_switches);
+    }
+    for s in extra {
+        let raw = get(s.name);
+        if let Some(val) = archive_switch_value(&s, raw.as_deref()) {
+            parts.push_str(s.name);
+            parts.push('=');
+            parts.push_str(&val);
+            parts.push('\n');
+        }
+    }
+    if parts.is_empty() {
+        return base;
+    }
+    let variant = blake3::hash(parts.as_bytes()).to_hex();
+    format!("{base}-v{}", &variant[..8])
+}
+
+fn archive_prefix(dev_name: &str) -> String {
+    archive_prefix_from(dev_name, baremetal_shader::emit::translation_switches(), |name| {
+        std::env::var_os(name)
+    })
+}
+
+fn archive_prefix_without_debug_ps(dev_name: &str) -> String {
+    let switches: String = baremetal_shader::emit::translation_switches()
+        .lines()
+        .filter(|l| !l.starts_with("BAREMETAL_DEBUG_PS="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    archive_prefix_from(dev_name, &switches, |name| std::env::var_os(name))
+}
+
+fn matches_prefix(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    rest == ".metalarchive"
+        || rest
+            .strip_prefix('-')
+            .is_some_and(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
 /// Numeric `(secs, seq)` parsed from `pipelines-<gpu>-<secs>-<pid>-<seq>.metalarchive` (`(0, 0)`
 /// for the old shared `pipelines-<gpu>.metalarchive`), so equal-mtime ties order newer names first
 /// even when `secs` or `seq` changes digit count.
@@ -1043,7 +1156,7 @@ fn archive_files(dir: &std::path::Path, prefix: &str, now: SystemTime) -> Vec<(s
             let name = e.file_name().into_string().ok()?;
             let meta = e.metadata().ok()?;
             let used = meta.modified().ok()?;
-            if !name.starts_with(prefix) {
+            if !matches_prefix(&name, prefix) {
                 return None;
             }
             if name.ends_with(".tmp") {
@@ -1422,8 +1535,7 @@ mod tests {
                 a.save();
                 let path = a.path.clone();
                 drop(a);
-                let name = path.file_name().unwrap().to_str().unwrap();
-                let prefix = &name[..name.find('-').unwrap() + 9];
+                let prefix = archive_prefix(&dev.name().to_string());
                 let named = dir.join(format!("{prefix}-{secs}-1-0.metalarchive"));
                 std::fs::rename(&path, &named).unwrap();
                 // A and B tie; C is newer.
@@ -2160,5 +2272,47 @@ mod tests {
         }));
         assert_eq!(b.save_within(Duration::from_millis(250)), 3, "the first write took the time the other adds had");
         *b.fault.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn archive_prefix_isolates_shader_variants_and_archive_files_separates_them() {
+        let default = archive_prefix_from("Apple M5 Pro", "", |_| None);
+        let default_explicit_off = archive_prefix_from("Apple M5 Pro", "", |name| {
+            (name == baremetal_core::switches::MSC_COMPAT.name)
+                .then(|| std::ffi::OsString::from("off"))
+        });
+        assert_eq!(default, default_explicit_off);
+
+        let gfx = archive_prefix_from("Apple M5 Pro", "", |name| {
+            (name == baremetal_core::switches::MSC_COMPAT.name)
+                .then(|| std::ffi::OsString::from("gfx"))
+        });
+        let ext = archive_prefix_from("Apple M5 Pro", "", |name| {
+            (name == baremetal_core::switches::MSC_COMPAT.name)
+                .then(|| std::ffi::OsString::from("1"))
+        });
+        let opt = archive_prefix_from(
+            "Apple M5 Pro",
+            "BAREMETAL_SHADER_OPT=704\n",
+            |name| {
+                (name == baremetal_core::switches::MSC_COMPAT.name)
+                    .then(|| std::ffi::OsString::from("gfx"))
+            },
+        );
+        assert_ne!(default, gfx);
+        assert_ne!(gfx, ext);
+        assert_ne!(gfx, opt);
+
+        let dir = tempfile::tempdir().unwrap();
+        let def_file = dir.path().join(format!("{default}-1000-1-0.metalarchive"));
+        let gfx_file = dir.path().join(format!("{gfx}-1000-1-0.metalarchive"));
+        std::fs::File::create(&def_file).unwrap();
+        std::fs::File::create(&gfx_file).unwrap();
+
+        let now = SystemTime::now();
+        let def_found: Vec<_> = archive_files(dir.path(), &default, now).into_iter().map(|(p, _)| p).collect();
+        let gfx_found: Vec<_> = archive_files(dir.path(), &gfx, now).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(def_found, vec![def_file]);
+        assert_eq!(gfx_found, vec![gfx_file]);
     }
 }

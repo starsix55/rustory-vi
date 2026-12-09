@@ -36,6 +36,7 @@ impl<T> Paged<T> {
 
     /// What slot `index` holds; none for an empty slot, a page not made, or
     /// a slot past the end.
+    #[inline]
     pub(crate) fn get(&self, index: usize) -> Option<&T> {
         self.pages
             .get(index / PAGE)?
@@ -46,6 +47,7 @@ impl<T> Paged<T> {
 
     /// The made page slot `index` is in (none: not made, or past the end) and the index of its
     /// first slot: a run of neighbouring slots is read without finding the page again.
+    #[inline]
     pub(crate) fn page_of(&self, index: usize) -> Option<(usize, &[Option<T>])> {
         let page = self.pages.get(index / PAGE)?.as_deref()?;
         Some((index - index % PAGE, page))
@@ -61,23 +63,30 @@ impl<T> Paged<T> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    fn alloc_page_slot(
+        slot: &mut Option<Box<[Option<T>]>>,
+        count: usize,
+    ) -> &mut Box<[Option<T>]> {
+        slot.get_or_insert_with(|| std::iter::repeat_with(|| None).take(count).collect())
+    }
+
     /// Slot `index`, to write; none past the end. Its page is made only if
     /// `make` (the write is of something): with no page the slot is empty,
     /// and writing nothing there is no change, so none is returned.
+    #[inline]
     pub(crate) fn slot(&mut self, index: usize, make: bool) -> Option<&mut Option<T>> {
         if index >= self.len {
             return None;
         }
-        let page = &mut self.pages[index / PAGE];
-        if page.is_none() && !make {
-            return None;
-        }
-        let first = index - index % PAGE;
-        let page = page.get_or_insert_with(|| {
-            std::iter::repeat_with(|| None)
-                .take(PAGE.min(self.len - first))
-                .collect()
-        });
+        let page_idx = index / PAGE;
+        let count = PAGE.min(self.len - (index - index % PAGE));
+        let page = match &mut self.pages[page_idx] {
+            Some(page) => page,
+            None if !make => return None,
+            slot @ None => Self::alloc_page_slot(slot, count),
+        };
         Some(&mut page[index % PAGE])
     }
 }

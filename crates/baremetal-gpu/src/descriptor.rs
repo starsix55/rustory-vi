@@ -1300,6 +1300,14 @@ pub(crate) fn view_counts() -> (usize, usize, usize) {
 /// Whether `record` names a resource-object view covered by the view-indexed heap (#280).
 #[cfg(target_os = "macos")]
 pub(crate) fn is_resource_view_record(record: [u8; 12]) -> bool {
+    let tag = u32::from_le_bytes(record[..4].try_into().expect("tag word"));
+    if tag != VIEW_TAG {
+        return false;
+    }
+    let generation = u32::from_le_bytes(record[8..12].try_into().expect("generation word"));
+    if (generation >> KIND_SHIFT) != 0 {
+        return false;
+    }
     view_records().is_resource_view_record(record)
 }
 
@@ -1543,6 +1551,17 @@ impl ViewRecords {
         }
     }
 
+    /// The table-backed view at `i` when its generation is `generation`.
+    #[inline]
+    fn get_table(&self, i: u32, generation: u32) -> Result<&View, RecordError> {
+        let view = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
+        if self.0.current.get(i as usize) != Some(&generation) {
+            return Err(RecordError::Stale);
+        }
+        self.0.touch(i);
+        Ok(view)
+    }
+
     /// The view `record` (tag, index, generation) names, if it is current.
     pub(crate) fn get(&self, record: [u8; 12]) -> Result<std::borrow::Cow<'_, View>, RecordError> {
         let [tag, i, generation] = std::array::from_fn(|n| {
@@ -1552,14 +1571,7 @@ impl ViewRecords {
             return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
         }
         match generation >> KIND_SHIFT {
-            0 => {
-                let view = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
-                if self.0.current.get(i as usize) != Some(&generation) {
-                    return Err(RecordError::Stale);
-                }
-                self.0.touch(i);
-                Ok(std::borrow::Cow::Borrowed(view))
-            }
+            0 => self.get_table(i, generation).map(std::borrow::Cow::Borrowed),
             CONSTANT => Ok(std::borrow::Cow::Owned(constant_of(i, generation))),
             PLACED => VIEWS
                 .placed_of(i, generation)
@@ -1585,6 +1597,51 @@ impl ViewRecords {
     }
 }
 
+/// Decode `record` and pass its result to `f`, locking `VIEWS` only for table-backed records
+/// (`generation >> KIND_SHIFT == 0`), lazily cached in `views` across a batch.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[inline]
+pub(crate) fn with_record_cached<R>(
+    views: &mut Option<ViewRecords>,
+    record: [u8; 12],
+    f: impl FnOnce(Result<&View, RecordError>) -> R,
+) -> R {
+    let [tag, i, generation] = std::array::from_fn(|n| {
+        u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+    });
+    if tag != VIEW_TAG {
+        return f(Err(if record == [0; 12] {
+            RecordError::Empty
+        } else {
+            RecordError::Foreign
+        }));
+    }
+    match generation >> KIND_SHIFT {
+        CONSTANT => f(Ok(&constant_of(i, generation))),
+        PLACED => match VIEWS.placed_of(i, generation) {
+            Some(ref v) => f(Ok(v)),
+            None => f(Err(RecordError::Stale)),
+        },
+        0 => {
+            let views = views.get_or_insert_with(view_records);
+            f(views.get_table(i, generation))
+        }
+        _ => f(Err(RecordError::Stale)),
+    }
+}
+
+/// Decode a single `record` without taking `VIEWS.read_state()` for empty, foreign, stale
+/// non-table, or inline (`Constant` / `Placed`) records.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[inline]
+pub(crate) fn with_record<R>(
+    record: [u8; 12],
+    f: impl FnOnce(Result<&View, RecordError>) -> R,
+) -> R {
+    let mut views = None;
+    with_record_cached(&mut views, record, f)
+}
+
 /// Decode the exact record already read by a native table scan. Re-reading the title's slot
 /// here could pair a newer view with the older bytes saved in its mirror stamp.
 pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {
@@ -1604,6 +1661,18 @@ pub(crate) fn might_name_resource(record: [u8; 12]) -> bool {
     }
     let generation = u32::from_le_bytes(record[8..12].try_into().expect("generation word"));
     (generation >> KIND_SHIFT) != CONSTANT
+}
+
+/// Whether `record` can name a `Placed` view (inline `PLACED` or table-backed fallback `0`):
+/// skips empty, foreign, and inline constant-buffer records without locking the view table.
+#[inline]
+pub(crate) fn might_be_placed_or_table(record: [u8; 12]) -> bool {
+    let tag = u32::from_le_bytes(record[..4].try_into().expect("tag word"));
+    if tag != VIEW_TAG {
+        return false;
+    }
+    let generation = u32::from_le_bytes(record[8..12].try_into().expect("generation word"));
+    matches!(generation >> KIND_SHIFT, 0 | PLACED)
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2535,5 +2604,51 @@ pub(crate) mod tests {
         assert_eq!(views.census_key(rec1, false), Some(expected));
         assert_eq!(views.census_key(rec1, true), Some(expected));
         assert_eq!(views.census_key(rec1, true), Some(expected));
+    }
+
+    #[test]
+    fn with_record_skips_view_lock_for_empty_foreign_and_inline_views() {
+        let mut records = [0u32; 8 * 4];
+        let start = records.as_mut_ptr() as u64;
+        let desc = [4u32; 14];
+        let mut inline_view = [0u32; 16];
+        inline_view[10] = 0x1_2000;
+
+        record(start, View::Constant(0x10_0000, 256));
+        record(start + 32, View::Placed(false, desc, inline_view));
+        record(start + 64, View::Shader(0x5e00_e120, None));
+        let rec_const: [u8; 12] = unsafe { *(start as *const [u8; 12]) };
+        let rec_placed_inline: [u8; 12] = unsafe { *((start + 32) as *const [u8; 12]) };
+        let rec_table: [u8; 12] = unsafe { *((start + 64) as *const [u8; 12]) };
+        let rec_foreign = [1u8; 12];
+
+        VIEW_LOCKS.set(0);
+        with_record([0; 12], |r| assert!(matches!(r, Err(RecordError::Empty))));
+        with_record(rec_foreign, |r| assert!(matches!(r, Err(RecordError::Foreign))));
+        with_record(rec_const, |r| {
+            assert!(matches!(r, Ok(View::Constant(0x10_0000, 256))));
+        });
+        with_record(rec_placed_inline, |r| {
+            assert!(matches!(r, Ok(View::Placed(false, ..))));
+        });
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!is_resource_view_record([0; 12]));
+            assert!(!is_resource_view_record(rec_foreign));
+            assert!(!is_resource_view_record(rec_const));
+            assert!(!is_resource_view_record(rec_placed_inline));
+        }
+        assert_eq!(VIEW_LOCKS.get(), 0);
+
+        let mut cached = None;
+        with_record_cached(&mut cached, rec_const, |r| assert!(r.is_ok()));
+        assert!(cached.is_none());
+        with_record_cached(&mut cached, rec_table, |r| {
+            assert!(matches!(r, Ok(View::Shader(0x5e00_e120, None))));
+        });
+        assert!(cached.is_some());
+        assert_eq!(VIEW_LOCKS.get(), 1);
+        drop(cached);
+        forget(0x5e00_e120);
     }
 }

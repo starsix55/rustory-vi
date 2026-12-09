@@ -18,16 +18,18 @@ impl NativeHost<Metal> {
             return None;
         }
 
-        let views = crate::descriptor::view_records();
-        let view = views.get(record).ok()?;
-        if !matches!(
-            &*view,
-            crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..)
-        ) {
-            return None;
-        }
-        let quick = Self::classify(Ok(view), &self.resources.borrow());
-        matches!(quick, Quick::Buffer { size: 1.., .. }).then_some((heap, index, quick))
+        let resources = self.resources.borrow();
+        crate::descriptor::with_record(record, |res| {
+            let view = res.ok()?;
+            if !matches!(
+                view,
+                crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..)
+            ) {
+                return None;
+            }
+            let quick = Self::classify(Ok(std::borrow::Cow::Borrowed(view)), &resources);
+            matches!(quick, Quick::Buffer { size: 1.., .. }).then_some((heap, index, quick))
+        })
     }
 
     /// Under TITLE, with no unreported GPU reader and no older deferred API writes.

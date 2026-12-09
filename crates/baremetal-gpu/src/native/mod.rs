@@ -70,6 +70,8 @@ pub mod memwatch;
 mod packet_prep;
 #[cfg(target_os = "macos")]
 mod packet_prep_bake;
+#[cfg(target_os = "macos")]
+mod packet_prep_remirror;
 pub(crate) mod pass_trace;
 mod recorded_root;
 pub use memory::set_pool_release_hook;
@@ -248,3 +250,6 @@ mod vertex_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 mod refusal_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod bug_a_probe;

@@ -100,12 +100,24 @@ struct Descriptor {
 const HEAPS_DIRECTLY_INDEXED: u32 = 0x400 | 0x800;
 /// `IRCompatibilityFlagBoundsCheck`.
 const BOUNDS_CHECK: u32 = 1;
+/// `IRCompatibilityFlagVertexPositionInfToNan`.
+const VERTEX_POS_INF_TO_NAN: u32 = 1 << 1;
 /// `IRCompatibilityFlagTextureMinLODClamp`: samples honour the minimum LOD clamp a texture entry
 /// carries (`IRDescriptorTableSetTexture`'s `minLODClamp`). Without it the converter ignores it.
 const TEXTURE_MIN_LOD_CLAMP: u32 = 1 << 2;
 /// `IRCompatibilityFlagSamplerLODBias`: samples add the LOD bias a sampler entry carries
 /// (`IRDescriptorTableSetSampler`'s `lodBias`). Without it the converter ignores it.
 const SAMPLER_LOD_BIAS: u32 = 1 << 3;
+/// `IRCompatibilityFlagPositionInvariance`: keeps depth prepass and shading pass vertex positions invariant.
+const POSITION_INVARIANCE: u32 = 1 << 4;
+/// `IRCompatibilityFlagSampleNanToZero`: zeroes sampled NaNs (needed below Apple 10).
+const SAMPLE_NAN_TO_ZERO: u32 = 1 << 5;
+/// `IRCompatibilityFlagSuppress2DComputeDerivativeErrors`.
+const SUPPRESS_2D_COMPUTE_DERIV_ERR: u32 = 1 << 7;
+/// `IRCompatibilityFlagDisableNanInfOptimization`: restores strict NaN/Inf propagation in MSC 4.0+.
+const DISABLE_NAN_INF_OPT: u32 = 1 << 9;
+/// `IRCompatibilityFlagEnsureTGMemoryCoherency`.
+const ENSURE_TG_COHERENCY: u32 = 1 << 10;
 
 impl Parameter {
     fn of(p: &RootParam) -> Parameter {
@@ -209,6 +221,92 @@ pub struct Msc {
     id: String,
     /// Whether conversions target this Mac's GPU family and macOS (`BAREMETAL_MSC_GPU_FAMILY`).
     target: TargetMode,
+    /// Which compatibility flags [`Self::compiled`] passes (`BAREMETAL_MSC_COMPAT`).
+    compat: CompatMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompatMode {
+    /// Legacy defaults: bounds check (where asked) + min LOD clamp + sampler LOD bias.
+    Legacy,
+    /// Lightweight graphics compatibility flags (`PositionInvariance`, `VertexPositionInfToNan`,
+    /// `Suppress2DComputeDerivativeErrors`, and `SampleNanToZero` below Apple 10), omitting
+    /// `DisableNanInfOptimization` and `EnsureTGMemoryCoherency`. Never enables `ForceTextureArray`
+    /// (`1 << 8`).
+    GraphicsSafe { sample_nan_to_zero: bool },
+    /// Extended compatibility flags (`PositionInvariance`, `VertexPositionInfToNan`,
+    /// `Suppress2DComputeDerivativeErrors`, `DisableNanInfOptimization`, `EnsureTGMemoryCoherency`,
+    /// and `SampleNanToZero` below Apple 10). Never enables `ForceTextureArray` (`1 << 8`).
+    Extended { sample_nan_to_zero: bool },
+}
+
+impl CompatMode {
+    pub(crate) fn from_env(value: Option<&str>, family: Option<u32>) -> Self {
+        let sample_nan_to_zero = family.is_none_or(|f| f < 1010);
+        let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Self::Legacy;
+        };
+        if trimmed.eq_ignore_ascii_case("gfx") {
+            return Self::GraphicsSafe { sample_nan_to_zero };
+        }
+        if trimmed.eq_ignore_ascii_case("off") {
+            return Self::Legacy;
+        }
+        if trimmed.eq_ignore_ascii_case("on")
+            || baremetal_core::switch::parse(Some(std::ffi::OsStr::new(trimmed)))
+                == baremetal_core::switch::Switch::On
+        {
+            return Self::Extended { sample_nan_to_zero };
+        }
+        Self::Legacy
+    }
+
+    pub(crate) fn archive_key(value: Option<&str>) -> Option<&'static str> {
+        match Self::from_env(value, None) {
+            Self::Legacy => None,
+            Self::GraphicsSafe { .. } => Some("gfx"),
+            Self::Extended { .. } => Some("1"),
+        }
+    }
+
+    fn flags(self, bounds_checked: bool) -> u32 {
+        let mut flags = TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS;
+        if bounds_checked {
+            flags |= BOUNDS_CHECK;
+        }
+        match self {
+            Self::Legacy => {}
+            Self::GraphicsSafe { sample_nan_to_zero } => {
+                flags |= VERTEX_POS_INF_TO_NAN
+                    | POSITION_INVARIANCE
+                    | SUPPRESS_2D_COMPUTE_DERIV_ERR;
+                if sample_nan_to_zero {
+                    flags |= SAMPLE_NAN_TO_ZERO;
+                }
+            }
+            Self::Extended { sample_nan_to_zero } => {
+                flags |= VERTEX_POS_INF_TO_NAN
+                    | POSITION_INVARIANCE
+                    | SUPPRESS_2D_COMPUTE_DERIV_ERR
+                    | DISABLE_NAN_INF_OPT
+                    | ENSURE_TG_COHERENCY;
+                if sample_nan_to_zero {
+                    flags |= SAMPLE_NAN_TO_ZERO;
+                }
+            }
+        }
+        flags
+    }
+
+    fn key_part(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Legacy => None,
+            Self::GraphicsSafe { sample_nan_to_zero: true } => Some(b"msc-compat-gfx-v1"),
+            Self::GraphicsSafe { sample_nan_to_zero: false } => Some(b"msc-compat-gfx-v1-a10"),
+            Self::Extended { sample_nan_to_zero: true } => Some(b"msc-compat-v1"),
+            Self::Extended { sample_nan_to_zero: false } => Some(b"msc-compat-v1-a10"),
+        }
+    }
 }
 
 /// What `BAREMETAL_MSC_GPU_FAMILY` asks of the converter (#745).
@@ -532,8 +630,16 @@ impl Msc {
             .unwrap_or_else(|_| path.to_owned());
         let settable = has("IRCompilerSetMinimumGPUFamily") && has("IRCompilerSetMinimumDeploymentTarget");
         let switch = baremetal_core::switches::MSC_GPU_FAMILY.var().ok();
-        let target = target_mode(switch.as_deref(), || Target::of_this_mac().filter(|_| settable));
-        Ok(Msc { h, id, target })
+        let mac_target = Target::of_this_mac().filter(|_| settable);
+        let mac_family = mac_target.as_ref().map(|t| t.family).or_else(|| {
+            use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
+            let dev = MTLCreateSystemDefaultDevice()?;
+            newest_family(|f| dev.supportsFamily(MTLGPUFamily(f as isize)))
+        });
+        let target = target_mode(switch.as_deref(), || mac_target);
+        let compat_switch = baremetal_core::switches::MSC_COMPAT.var().ok();
+        let compat = CompatMode::from_env(compat_switch.as_deref(), mac_family);
+        Ok(Msc { h, id, target, compat })
     }
 
     /// The target every conversion is made with: [`TargetMode::On`]'s, none otherwise.
@@ -570,8 +676,7 @@ impl Msc {
             dxil,
             entry,
             layout,
-            dual_source,
-            self.unaligned_typed(dxil),
+            (dual_source, self.unaligned_typed(dxil), self.compat),
             self.applied_target(),
             &self.id,
         )
@@ -586,6 +691,7 @@ impl Msc {
             layout,
             self.unaligned_typed(dxil),
             self.applied_target(),
+            self.compat,
             &self.id,
         )
     }
@@ -933,8 +1039,8 @@ impl Msc {
                 };
                 sym::<SetSignature>(h, "IRCompilerSetGlobalRootSignature")(comp, signature);
             }
-            let bounds = if layout.is_some_and(|l| l.bounds_checked) { BOUNDS_CHECK } else { 0 };
-            sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, bounds | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
+            let flags = self.compat.flags(layout.is_some_and(|l| l.bounds_checked));
+            sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, flags);
             if let Some(e) = entry {
                 let e = CString::new(e).unwrap();
                 sym::<SetEntry>(h, "IRCompilerSetEntryPointName")(comp, e.as_ptr());
@@ -1009,42 +1115,38 @@ pub fn prepare_exit() {
 
 /// The parts of a library's cache key that say how [`Msc::compiled`] set the converter up, which
 /// come before the DXIL, entry, root layout and converter.
-fn setup_parts(dual_source: bool, unaligned_typed: bool, target: Option<&Target>) -> Vec<&[u8]> {
-    // Conversions made before the min-LOD clamp flag and the LOD bias flag
-    // ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both: every key changed so none is
-    // read back.
+fn setup_parts(
+    dual_source: bool,
+    unaligned_typed: bool,
+    target: Option<&Target>,
+    compat: CompatMode,
+) -> Vec<&'static [u8]> {
+    let _ = target;
     let mut parts: Vec<&[u8]> = vec![b"min-lod-clamp lod-bias"];
-    // A dual-source conversion is a different shader laid out for the same DXIL, so it gets an
-    // entry of its own.
     if dual_source {
         parts.push(b"dual-source");
     }
-    // Only modules with typed buffers convert differently with the switch, so only theirs get a
-    // key of their own; the others keep theirs and stay warm.
     if unaligned_typed {
         parts.push(b"unaligned typed buffers");
     }
-    // A library made for a GPU family and macOS has a key of its own (#745); without one, every
-    // key stays as it was, warm.
-    if let Some(t) = target {
-        parts.push(t.key.as_bytes());
+    if let Some(tag) = compat.key_part() {
+        parts.push(tag);
     }
     parts
 }
 
-/// The cache key of [`Msc::convert_with`]'s library: `unaligned_typed` is
-/// [`Msc::unaligned_typed`] of `dxil`, `target` [`Msc::applied_target`], `layout` the root
-/// layout's `Debug` text and `id` the converter's.
 fn library_key(
     dxil: &[u8],
     entry: Option<&str>,
     layout: &str,
-    dual_source: bool,
-    unaligned_typed: bool,
+    (dual_source, unaligned_typed, compat): (bool, bool, CompatMode),
     target: Option<&Target>,
     id: &str,
 ) -> String {
-    let mut parts = setup_parts(dual_source, unaligned_typed, target);
+    let mut parts = setup_parts(dual_source, unaligned_typed, target, compat);
+    if let Some(t) = target {
+        parts.push(t.key.as_bytes());
+    }
     parts.extend([
         dxil,
         entry.unwrap_or("").as_bytes(),
@@ -1063,10 +1165,14 @@ fn mesh_key(
     layout: &str,
     unaligned_typed: bool,
     target: Option<&Target>,
+    compat: CompatMode,
     id: &str,
 ) -> String {
     let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2"];
-    parts.extend(setup_parts(false, unaligned_typed, target));
+    parts.extend(setup_parts(false, unaligned_typed, target, compat));
+    if let Some(t) = target {
+        parts.push(t.key.as_bytes());
+    }
     parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
     crate::disk::key(&parts)
 }
@@ -1142,7 +1248,7 @@ mod tests {
             crate::disk::key(&parts)
         };
         for (dual, unaligned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id);
+            let key = library_key(dxil, Some("main"), layout, (dual, unaligned, CompatMode::Legacy), None, id);
             assert_eq!(key, old(dual, unaligned));
         }
     }
@@ -1161,11 +1267,11 @@ mod tests {
         ];
         let library: Vec<_> = targets
             .iter()
-            .map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id))
+            .map(|t| library_key(dxil, None, layout, (false, true, CompatMode::Legacy), t.as_ref(), id))
             .collect();
         let mesh: Vec<_> = targets
             .iter()
-            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), id))
+            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), CompatMode::Legacy, id))
             .collect();
         for keys in [&library, &mesh] {
             for (i, a) in keys.iter().enumerate() {
@@ -1190,14 +1296,15 @@ mod tests {
                 h: apple.h,
                 id: apple.id.clone(),
                 target: mode,
+                compat: CompatMode::Legacy,
             };
             let typed = msc.unaligned_typed(dxil);
             assert_eq!(
                 msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, typed, used, &msc.id)
+                mesh_key(dxil, layout, typed, used, CompatMode::Legacy, &msc.id)
             );
             for dual in [false, true] {
-                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id);
+                let key = library_key(dxil, Some("main"), layout, (dual, typed, CompatMode::Legacy), used, &msc.id);
                 assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, dual), key);
             }
         }
@@ -1262,8 +1369,8 @@ mod tests {
         };
         let dev = objc2_metal::MTLCreateSystemDefaultDevice().unwrap();
         let affine = include_bytes!("../tests/affine.dxil");
-        let off = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::Off };
-        let on = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::On(t.clone()) };
+        let off = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::Off, compat: CompatMode::Legacy };
+        let on = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::On(t.clone()), compat: CompatMode::Legacy };
         let (stage_off, lib_off) = off
             .convert_uncached(affine, None, None, false, None, off.applied_target())
             .unwrap();
@@ -1291,13 +1398,13 @@ mod tests {
             layout.as_bytes(),
             id.as_bytes(),
         ]);
-        let off = mesh_key(dxil, layout, false, None, id);
-        let on = mesh_key(dxil, layout, true, None, id);
+        let off = mesh_key(dxil, layout, false, None, CompatMode::Legacy, id);
+        let on = mesh_key(dxil, layout, true, None, CompatMode::Legacy, id);
         assert_ne!(off, on);
         assert_ne!(off, v1);
         assert_ne!(on, v1);
         // Not one of the library keys either: the mesh record holds the reflection too.
-        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id));
+        assert_ne!(on, library_key(dxil, None, layout, (false, true, CompatMode::Legacy), None, id));
     }
 
     /// The keys `convert_with` and `convert_mesh_with` look up hold the switch the conversion is
@@ -1318,17 +1425,18 @@ mod tests {
             h,
             id: apple.id.clone(),
             target: TargetMode::Off,
+            compat: CompatMode::Legacy,
         };
         for (msc, on) in [(&apple, wanted), (&without, false)] {
             assert_eq!(msc.unaligned_typed(dxil), on);
             assert_eq!(
                 msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id)
+                mesh_key(dxil, layout, on, msc.applied_target(), msc.compat, &msc.id)
             );
             for dual in [false, true] {
                 assert_eq!(
                     msc.library_cache_key(dxil, Some("main"), layout, dual),
-                    library_key(dxil, Some("main"), layout, dual, on, msc.applied_target(), &msc.id)
+                    library_key(dxil, Some("main"), layout, (dual, on, msc.compat), msc.applied_target(), &msc.id)
                 );
             }
         }
@@ -1364,5 +1472,56 @@ mod tests {
         assert!(e.contains("/ue/libmetalirconverter.dylib"), "{e}");
         assert!(e.contains("older than 3.0") && e.contains("3.0 or newer"), "{e}");
         assert_eq!(too_old(DEFAULT_DYLIB, from_3), None);
+    }
+
+    #[test]
+    fn extended_compat_flags_exclude_force_texture_array_and_change_cache_keys() {
+        let legacy = CompatMode::from_env(None, Some(1010));
+        assert_eq!(legacy, CompatMode::Legacy);
+        assert_eq!(CompatMode::from_env(Some("off"), Some(1010)), CompatMode::Legacy);
+        assert_eq!(CompatMode::from_env(Some("0"), Some(1010)), CompatMode::Legacy);
+        assert_eq!(CompatMode::from_env(Some(""), Some(1010)), CompatMode::Legacy);
+        assert_eq!(legacy.flags(false), TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
+        assert_eq!(legacy.flags(true), BOUNDS_CHECK | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
+
+        let gfx_a10 = CompatMode::from_env(Some("gfx"), Some(1010));
+        let gfx_older = CompatMode::from_env(Some("GFX"), Some(1009));
+        for c in [gfx_a10, gfx_older] {
+            let f = c.flags(false);
+            assert_eq!(f & (1 << 8), 0, "ForceTextureArray must stay off");
+            assert_ne!(f & POSITION_INVARIANCE, 0);
+            assert_ne!(f & VERTEX_POS_INF_TO_NAN, 0);
+            assert_ne!(f & SUPPRESS_2D_COMPUTE_DERIV_ERR, 0);
+            assert_eq!(f & DISABLE_NAN_INF_OPT, 0);
+            assert_eq!(f & ENSURE_TG_COHERENCY, 0);
+        }
+        assert_eq!(gfx_a10.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
+        assert_ne!(gfx_older.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
+
+        let a10 = CompatMode::from_env(Some("1"), Some(1010));
+        let older = CompatMode::from_env(Some("1"), Some(1009));
+        for c in [a10, older] {
+            let f = c.flags(false);
+            assert_eq!(f & (1 << 8), 0, "ForceTextureArray must stay off");
+            assert_ne!(f & POSITION_INVARIANCE, 0);
+            assert_ne!(f & DISABLE_NAN_INF_OPT, 0);
+            assert_ne!(f & ENSURE_TG_COHERENCY, 0);
+        }
+        assert_eq!(a10.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
+        assert_ne!(older.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
+
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let k0 = library_key(dxil, None, layout, (false, true, legacy), None, id);
+        let k1 = library_key(dxil, None, layout, (false, true, a10), None, id);
+        let k2 = library_key(dxil, None, layout, (false, true, older), None, id);
+        let kg1 = library_key(dxil, None, layout, (false, true, gfx_a10), None, id);
+        let kg2 = library_key(dxil, None, layout, (false, true, gfx_older), None, id);
+        assert_ne!(k0, k1);
+        assert_ne!(k1, k2);
+        assert_ne!(k0, k2);
+        assert_ne!(kg1, kg2);
+        assert_ne!(kg1, k0);
+        assert_ne!(kg1, k1);
+        assert_ne!(kg2, k2);
     }
 }

@@ -7,15 +7,14 @@ use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLBuffer;
-use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::rc::{Rc, Weak};
+use std::sync::{Arc, RwLock, Weak};
 
-type Pools = RefCell<BTreeMap<u64, (u64, u64)>>;
+type Pools = RwLock<BTreeMap<u64, (u64, u64)>>;
 
-#[derive(Default)]
-pub(crate) struct PoolRanges(OnceCell<Rc<Pools>>);
+#[derive(Clone, Default)]
+pub(crate) struct PoolRanges(Arc<Pools>);
 
 pub(crate) struct PoolRange {
     pools: Weak<Pools>,
@@ -25,7 +24,7 @@ pub(crate) struct PoolRange {
 impl Drop for PoolRange {
     fn drop(&mut self) {
         if let Some(pools) = self.pools.upgrade() {
-            pools.borrow_mut().remove(&self.gpu);
+            pools.write().unwrap_or_else(|e| e.into_inner()).remove(&self.gpu);
         }
     }
 }
@@ -47,19 +46,29 @@ impl PoolRanges {
             return None;
         }
         let end = gpu.checked_add(len as u64)?;
-        let pools = self.0.get_or_init(Rc::default);
-        pools.borrow_mut().insert(gpu, (end, base as u64));
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gpu, (end, base as u64));
         Some(PoolRange {
-            pools: Rc::downgrade(pools),
+            pools: Arc::downgrade(&self.0),
             gpu,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test(&self, gpu: u64, end: u64, backing: u64) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gpu, (end, backing));
     }
 
     pub(super) fn resolve(&self, gpu: u64, len: u64) -> Option<Range<u64>> {
         if len == 0 {
             return None;
         }
-        let pools = self.0.get()?.borrow();
+        let pools = self.0.read().unwrap_or_else(|e| e.into_inner());
         let (&base, &(end, backing)) = pools.range(..=gpu).next_back()?;
         if gpu.checked_add(len)? > end {
             return None;
@@ -91,10 +100,17 @@ impl Wave {
         {
             return None;
         }
-        resolve_dispatch_buffer_spans::<SEALED>(metal, sealed, d, command_index, |start, end, writes| {
-            let out = if writes { &mut self.writes } else { &mut self.reads };
-            out.push(start..end);
-        })
+        resolve_dispatch_buffer_spans::<SEALED>(
+            metal,
+            sealed,
+            d,
+            command_index,
+            true,
+            |start, end, writes| {
+                let out = if writes { &mut self.writes } else { &mut self.reads };
+                out.push(start..end);
+            },
+        )
     }
 
     /// A write can conflict in either direction. Read-only spans can overlap.
@@ -248,14 +264,36 @@ mod tests {
 
     #[test]
     fn compute_dependencies_resolve_only_complete_canonical_pool_ranges() {
-        let pools = PoolRanges(OnceCell::from(Rc::new(RefCell::new(BTreeMap::from([
+        let pools = PoolRanges(Arc::new(RwLock::new(BTreeMap::from([
             (100, (200, 1000)),
             (400, (500, 1000)),
-        ])))));
+        ]))));
         assert_eq!(pools.resolve(110, 10), Some(1010..1020));
         assert_eq!(pools.resolve(410, 10), Some(1010..1020));
         assert_eq!(pools.resolve(190, 11), None);
         assert_eq!(pools.resolve(210, 10), None);
         assert_eq!(pools.resolve(100, 0), None);
+    }
+
+    #[test]
+    fn worker_shares_compute_pool_ranges() {
+        let Ok(metal) = Metal::new() else { return };
+        let worker = metal.for_worker();
+        let backing = vec![0u8; 4096];
+        let buf = metal.gate_buffer(1).unwrap();
+        let gpu = buf.gpuAddress();
+        assert_ne!(gpu, 0);
+        let end = gpu + backing.len() as u64;
+        let base = backing.as_ptr() as u64;
+        metal
+            .compute_pool_ranges
+            .0
+            .write()
+            .unwrap()
+            .insert(gpu, (end, base));
+        assert_eq!(
+            worker.compute_pool_ranges.resolve(gpu + 64, 128),
+            Some(base + 64..base + 192)
+        );
     }
 }

@@ -46,6 +46,45 @@ pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
 
 /// The native host's translations: a folder of their own ([`use_native_cache`]).
 static NATIVE: OnceLock<Cache> = OnceLock::new();
+// TEMP BUG_A PROBE: cache without BAREMETAL_DEBUG_PS so non-target shaders stay warm across probes.
+static BASE_NATIVE: OnceLock<Cache> = OnceLock::new();
+static BASE_BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn debug_ps_targets_container(container: &[u8]) -> bool {
+    let Ok(dbg) = std::env::var("BAREMETAL_DEBUG_PS") else { return false };
+    let Some(idx) = container.windows(4).position(|w| w == b"FSPG") else { return false };
+    if idx + 16 > container.len() { return false; }
+    let stage = u32::from_le_bytes(container[idx + 4..idx + 8].try_into().unwrap());
+    if stage != 1 { return false; }
+    let code_len = u32::from_le_bytes(container[idx + 8..idx + 12].try_into().unwrap()) as usize;
+    if dbg == "id:lighting" {
+        return code_len >= 12000;
+    }
+    if dbg.contains("len=") || dbg.contains("peek:") || dbg.contains("force:") || dbg == "list" {
+        let target = dbg
+            .split(';')
+            .find_map(|c| c.strip_prefix("len=").and_then(|s| s.parse::<usize>().ok()))
+            .unwrap_or(27456);
+        return code_len == target;
+    }
+    true
+}
+
+fn base_build_hash() -> &'static [u8; 32] {
+    BASE_BUILD.get_or_init(|| {
+        let switches: String = baremetal_shader::emit::translation_switches()
+            .lines()
+            .filter(|l| !l.starts_with("BAREMETAL_DEBUG_PS="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        key(
+            baremetal_shader::SOURCE_HASH,
+            &ENCODING_ID,
+            baremetal_shader::emit::loop_limit(),
+            &switches,
+        )
+    })
+}
 
 /// Paths under the native shader cache root `parent` for translator key `build`: the build's own
 /// folder (for [`LAST_USED`] and pruning), its `translated` store, and the shared `metal` folder.
@@ -76,6 +115,12 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
     }
     let parent = dir;
     let (dir, translated, metal) = native_cache_paths(&parent, build());
+    if std::env::var_os("BAREMETAL_DEBUG_PS").is_some() {
+        let (_, base_translated, _) = native_cache_paths(&parent, base_build_hash());
+        if let Ok(base_cache) = Cache::open(base_translated) {
+            let _ = BASE_NATIVE.set(base_cache);
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     let _ = &metal;
     match Cache::open(translated) {
@@ -185,7 +230,13 @@ pub fn native_shader(
         return translate(container);
     };
     let started = std::time::Instant::now();
-    let (made, hit) = cached(cache, &native_key(settings), container, translate);
+    let (made, hit) = match (BASE_NATIVE.get(), debug_ps_targets_container(container)) {
+        (Some(base_cache), false) => {
+            let bk = *blake3::Hasher::new().update(base_build_hash()).update(settings.as_bytes()).finalize().as_bytes();
+            cached(base_cache, &bk, container, translate)
+        }
+        _ => cached(cache, &native_key(settings), container, translate),
+    };
     let ms = started.elapsed().as_millis();
     if ms >= 20 {
         let (hash, stage) = translation_names(container, &made);
@@ -209,9 +260,18 @@ fn native_key(settings: &str) -> [u8; 32] {
 /// Whether the native host's cache holds the translation of `container` with `settings` (as
 /// [`native_shader`] would key it), without reading or translating it.
 pub fn native_present(container: &[u8], settings: &str) -> bool {
-    let Some(cache) = NATIVE.get() else { return false };
     let converter = Translate { translate: |_: &[u8]| Err::<HostShader, String>(String::new()), ran: AtomicBool::new(false) };
-    let input = [&native_key(settings)[..], container].concat();
+    let (cache, k) = match (BASE_NATIVE.get(), debug_ps_targets_container(container)) {
+        (Some(base_cache), false) => (
+            base_cache,
+            *blake3::Hasher::new().update(base_build_hash()).update(settings.as_bytes()).finalize().as_bytes(),
+        ),
+        _ => {
+            let Some(cache) = NATIVE.get() else { return false };
+            (cache, native_key(settings))
+        }
+    };
+    let input = [&k[..], container].concat();
     cache.path_for(&baremetal_pipeline::CacheKey::new(&converter, &input)).is_file()
 }
 
@@ -360,6 +420,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         wave32_host: false,
         // The paired form is for 32-lane hosts.
         paired_waves: false,
+        native_wave32: false,
         // The D3D12 host copies title memory: it needs the pages marked.
         zero_copy_memory: false,
         rect_list: false,
@@ -375,6 +436,9 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // An A/B of the native host's barrier forms (#323).
         barrier_fence: baremetal_shader::emit::BarrierFence::Translator,
         lds_bounds: false,
+        lds_first_init: false,
+        wide_loop_exits: false,
+        water_tile_lighting: false,
         quad_sample_mask: false,
         // Native 16-bit multiply-adds are measured on the Metal host only (#708).
         native_f16: false,

@@ -10,7 +10,7 @@ pub(in crate::native) struct Recording {
     pub(in crate::native) signalled: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
     host_buffers: Cell<usize>,
-    writes: std::cell::Cell<u64>,
+    pub(in crate::native) writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
@@ -30,6 +30,8 @@ pub(in crate::native) struct Recording {
     /// Texture uploads: host texture, level, slice, and whether every byte was zero.
     uploads: RefCell<Vec<(usize, usize, usize, bool)>>,
     pub(in crate::native) upload_payloads: RefCell<Option<Vec<Vec<u8>>>>,
+    /// Texels returned by a test's texture readback.
+    pub(in crate::native) texture_readback: Option<Vec<u8>>,
     /// When set, `create_queue` / `create_fence` / `submit_passes` fail (#532).
     pub(in crate::native) refuse_queues: Cell<bool>,
     pub(in crate::native) refuse_fences: Cell<bool>,
@@ -273,8 +275,8 @@ impl ResourceBackend for Recording {
             payloads.push(texels.to_vec());
         }
     }
-    fn read_texture(&self, _: &usize, _: usize, _: usize, _: &mut [u8], _: usize, _: usize) {
-        unreachable!()
+    fn read_texture(&self, _: &usize, _: usize, _: usize, out: &mut [u8], _: usize, _: usize) {
+        out.copy_from_slice(self.texture_readback.as_deref().expect("test texture readback"));
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<SamplerDesc, String> {
         Ok(*desc)
@@ -2218,7 +2220,7 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     let mut p = Prep {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
-        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0), heap_ranges_complete: true,
+        heap_all_stages: 0, heap_all_buffer_stages: 0, heap_all_writes: false, heap_ranges: (0, 0), heap_ranges_complete: true,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
@@ -2257,7 +2259,7 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
     let mut p = Prep {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
-        heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0), heap_ranges_complete: true,
+        heap_all_stages: 0, heap_all_buffer_stages: 0, heap_all_writes: false, heap_ranges: (0, 0), heap_ranges_complete: true,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
@@ -2958,8 +2960,9 @@ fn mirror_cache_bound_evicts_and_redecodes_without_changing_entries() {
     let records = [0u32; 16];
     let start = records.as_ptr() as u64;
     let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
-    h.memory.mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
     let limit = super::mirror_cache::CACHE_LIMIT;
+    let pool_len = (limit + 1) * 4;
+    h.memory.mapped(0x7000_0000, pool_len, &PoolInfo { id: 1, base: 0x3000_0000, len: pool_len, memory_entry: None }, 0);
     for i in 0..=limit {
         crate::descriptor::record(start, crate::descriptor::View::Constant(0x7000_0000 + (i * 4) as u64, 4));
         assert!(h.mirror(start).unwrap());
@@ -3703,6 +3706,7 @@ fn reading(reach: u32) -> Binding {
     Binding {
         heap_access: StageHeapAccess {
             unbounded: false,
+            unbounded_buffers: false,
             unbounded_writes: false,
             bounded: (0..reach).map(|offset| StageHeapElem::Table { slot: 0, offset, writes: false }).collect(),
         },
@@ -4731,6 +4735,7 @@ fn idle_unreferenced_spans_prune_beyond_the_keep_floor_and_retire_after_work() {
     let sampler_span = ((0x5_0000_0000 + 2 * STRIDE) as usize, STRIDE as usize);
     let sampler_version = h.spans.borrow()[&sampler_span].version;
     sampler_heap.spanned.borrow_mut().insert(0, (sampler_span, sampler_version));
+    sampler_heap.note_aux(META_SPANNED);
 
     // Span TOTAL - 1 is touched in the current submission (now == 2), so it is not idle yet.
     h.submissions.set(2);
@@ -4874,4 +4879,128 @@ fn a_pool_block_waits_in_the_fence_queue_not_the_per_entry_scan() {
     drop(ready);
     assert!(freed.load(Ordering::Acquire));
     assert!(h.fence_holds.borrow().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
+    use super::super::FxSet;
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let list = CoveredCopies::list(&heap);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |t| t.host.resources_named(std::iter::once(&list)));
+    assert!(first.contains(&old));
+    t.finish_submission_names(first);
+
+    t.budget.serial += 1;
+    let second = t.names_for_frame(1, Mode::On, |_| panic!("same frame rescanned"));
+    assert!(second.contains(&old));
+    assert_eq!(t.name_pins(old), 1);
+    assert_eq!(t.textures[&old].used, t.budget.serial);
+    t.finish_submission_names(second);
+    assert_eq!(t.name_pins(old), 0);
+    let next = t.names_for_frame(2, Mode::On, |_| FxSet::default());
+    assert!(next.is_empty(), "new frame replaced the cached set");
+    t.finish_submission_names(next);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_names_rescan_after_a_give_up_even_if_the_texture_is_back() {
+    use super::super::FxSet;
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let key = f.place(0, 32);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |_| FxSet::default());
+    t.finish_submission_names(first);
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    assert!(t.host.is_evicted(key));
+    assert!(t.realize(key));
+    assert!(!t.host.any_evicted());
+    let second = t.names_for_frame(1, Mode::On, |_| FxSet::from_iter([key]));
+    assert_eq!(second, FxSet::from_iter([key]));
+    t.finish_submission_names(second);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cached_frame_names_defer_reclamation_of_newly_named_textures() {
+    use super::super::FxSet;
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let idle = f.place(0x4000, 16);
+    f.place(0x800, 16);
+    let list = CoveredCopies::list(&heap);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |_| FxSet::default());
+    t.finish_submission_names(first);
+    let second = t.names_for_frame(1, Mode::Verify, |t| {
+        let full = t.host.resources_named(std::iter::once(&list));
+        assert!(full.contains(&old));
+        full
+    });
+    assert!(second.is_empty(), "verify still uses the cached names");
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    t.give_up_covered();
+    assert!(t.host.knows(idle) && heap.shows_texture(old));
+    t.finish_submission_names(second);
+
+    // The deferred budget check forces a full scan in the same frame.
+    let third = t.names_for_frame(1, Mode::On, |t| t.host.resources_named(std::iter::once(&list)));
+    assert!(third.contains(&old));
+    t.keep_to_budget();
+    t.give_up_covered();
+    assert!(!t.host.knows(idle) && heap.shows_texture(old));
+    t.finish_submission_names(third);
+    t.give_up_covered();
+    assert!(!f.title.host.knows(old));
+}
+
+#[test]
+fn forget_resource_evicts_only_target_and_keeps_unrelated_cached_mirrors() {
+    let mut mem = vec![0u8; 4096];
+    let info = PoolInfo { id: 91, base: mem.as_mut_ptr() as usize, len: mem.len(), memory_entry: None };
+    let h = NativeHost::new(Recording::default());
+    h.memory.pool_created(&info);
+    h.memory.mapped(0x6000_0000, 4096, &info, 0);
+    let mut raw = vec![[0u32; 8]; 4];
+    let heap = h.heap(HeapKind::Resource, raw.as_mut_ptr() as u64, 4).unwrap();
+    let tex_a = Rc::new(h.backend.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap());
+    let tex_b = Rc::new(h.backend.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap());
+    h.register_texture(0x8801, &tex_a);
+    h.register_texture(0x8802, &tex_b);
+    crate::descriptor::record(heap.start, crate::descriptor::View::Shader(0x8801, None));
+    crate::descriptor::record(heap.start + 32, crate::descriptor::View::Shader(0x8802, None));
+    crate::descriptor::record(heap.start + 64, crate::descriptor::View::Constant(0, 0));
+    h.mirror(heap.start).unwrap();
+    h.mirror(heap.start + 32).unwrap();
+    h.mirror(heap.start + 64).unwrap();
+    let _ = mem;
+
+    // Forgetting 0x8801 removes 0x8801's cached descriptor while keeping 0x8802 and fixed null.
+    let memory_gen = h.memory.generation();
+    let rec_a = heap.mirrored.borrow()[&0].record;
+    let rec_b = heap.mirrored.borrow()[&1].record;
+    let rec_n = heap.mirrored.borrow()[&2].record;
+    let epoch_before = h.resources_epoch.get();
+    assert!(h.cached_mirror(&heap, 3, rec_a, memory_gen, epoch_before).is_ok());
+    assert!(h.cached_mirror(&heap, 3, rec_b, memory_gen, epoch_before).is_ok());
+    assert!(h.cached_mirror(&heap, 3, rec_n, memory_gen, epoch_before).is_ok());
+
+    h.forget_resource(0x8801);
+    let epoch_after = h.resources_epoch.get();
+    assert!(h.cached_mirror(&heap, 3, rec_a, memory_gen, epoch_after).is_err());
+    assert!(h.cached_mirror(&heap, 3, rec_b, memory_gen, epoch_after).is_ok());
+    assert!(h.cached_mirror(&heap, 3, rec_n, memory_gen, epoch_after).is_ok());
 }

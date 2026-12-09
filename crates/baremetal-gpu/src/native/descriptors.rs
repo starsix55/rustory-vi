@@ -52,7 +52,7 @@ pub enum Decoded {
 }
 
 /// SRV and UAV `ViewDimension` of a buffer.
-const BUFFER: u32 = 1;
+pub(super) const BUFFER: u32 = 1;
 /// SRV `ViewDimension` of a ray-tracing acceleration structure: no resource, its address in the
 /// description's `Location` (dwords 4-5).
 const ACCELERATION_STRUCTURE: u32 = 11;
@@ -635,6 +635,177 @@ pub(super) fn decode<T, S: std::hash::BuildHasher>(view: &View, resources: &Hash
         View::ConsoleSampler(w) => Some(sampler(&crate::sampler::console_fields(w))),
         View::Sampler(w) => Some(sampler(&crate::sampler::d3d12_fields(w))),
         View::Placed(..) => None,
+    }
+}
+
+/// Single-pass classification for [`super::host::NativeHost::classify`]: avoids repeated
+/// `resources` lookups and repeated `pc_format` / `element` / `buffer_view` work across `decode`,
+/// `typed_buffer`, `buffer_words`, and `stride_word`.
+pub(super) enum Classified {
+    Undecoded,
+    General,
+    Buffer {
+        addr: u64,
+        size: u32,
+        key: Option<usize>,
+        constant: bool,
+        words: ([u32; 8], u32),
+    },
+}
+
+fn classify_buffer_desc(
+    base: u64,
+    dxgi: u32,
+    stride: u32,
+    flags: u32,
+    first: u64,
+    count: u32,
+    key: Option<usize>,
+) -> Classified {
+    use baremetal_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+    let (raw, element, pc_fmt) = if stride > 0 {
+        (false, u64::from(stride), 0)
+    } else if flags & FLAG_RAW != 0 {
+        (true, 4, 0)
+    } else {
+        let pc = crate::resource::pc_format(dxgi);
+        let Some((bytes, _)) = crate::resource::element(pc) else {
+            return Classified::Undecoded;
+        };
+        (false, bytes, pc)
+    };
+    let addr = base + first * element;
+    let size = (u64::from(count) * element).min(u64::from(u32::MAX)) as u32;
+    if addr == 0 {
+        return Classified::General;
+    }
+    if flags & FLAG_RAW == 0 {
+        let typed = if stride > 0 {
+            matches!(stride, 4 | 8 | 16)
+        } else {
+            matches!(pc_fmt, 4 | 12 | 18 | 25 | 31 | 37 | 43 | 58 | 63)
+                || (!matches!(pc_fmt, 14 | 32 | 38 | 52 | 59 | 64 | 81 | 84) && format(dxgi).is_some())
+        };
+        if typed {
+            return Classified::General;
+        }
+    }
+    let elem_word = if raw { 0 } else { size.checked_div(count).unwrap_or(stride) };
+    let records = if raw { size } else { count };
+    let w = [
+        addr as u32,
+        (addr >> 32) as u32 & 0xFFFF | (elem_word & 0x3FFF) << 16,
+        records,
+        buffer_dword3(raw),
+        0,
+        0,
+        0,
+        0,
+    ];
+    let stride_w = if stride > 0 {
+        stride & VIEW_STRIDE_BITS
+    } else if raw {
+        4
+    } else {
+        let kind = match pc_fmt {
+            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+            _ => 0,
+        };
+        (element.max(1) as u32) | kind
+    };
+    Classified::Buffer {
+        addr,
+        size,
+        key,
+        constant: false,
+        words: (w, stride_w),
+    }
+}
+
+pub(super) fn classify_view<T, S: std::hash::BuildHasher>(
+    view: &View,
+    resources: &HashMap<usize, Res<T>, S>,
+) -> Classified {
+    match view {
+        View::Constant(addr, size) => {
+            if *addr == 0 {
+                Classified::General
+            } else {
+                let w = constant_words(*addr, *size);
+                Classified::Buffer {
+                    addr: *addr,
+                    size: *size,
+                    key: None,
+                    constant: true,
+                    words: ([w[0], w[1], w[2], w[3], 0, 0, 0, 0], 4),
+                }
+            }
+        }
+        View::Shader(0, Some(d)) | View::Unordered(0, _, Some(d)) if d[1] == BUFFER => {
+            Classified::General
+        }
+        View::Shader(r, Some(d)) if d[1] == BUFFER => match resources.get(r) {
+            Some(Res::Buffer(base, _)) => {
+                let first = u64::from(d[4]) | u64::from(d[5]) << 32;
+                classify_buffer_desc(*base, d[0], d[7], d[8], first, d[6], Some(*r))
+            }
+            _ => Classified::Undecoded,
+        },
+        View::Unordered(r, counter, Some(d)) if d[1] == BUFFER => match resources.get(r) {
+            Some(Res::Buffer(base, _)) => {
+                let first = u64::from(d[2]) | u64::from(d[3]) << 32;
+                classify_buffer_desc(
+                    *base,
+                    d[0],
+                    d[5],
+                    d[8],
+                    first,
+                    d[4],
+                    (*counter == 0).then_some(*r),
+                )
+            }
+            _ => Classified::Undecoded,
+        },
+        View::Placed(unordered, res, d) if res[0] == BUFFER => {
+            let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+            if *unordered {
+                let first = u64::from(d[2]) | u64::from(d[3]) << 32;
+                classify_buffer_desc(base, d[0], d[5], d[8], first, d[4], None)
+            } else {
+                let first = u64::from(d[4]) | u64::from(d[5]) << 32;
+                classify_buffer_desc(base, d[0], d[7], d[8], first, d[6], None)
+            }
+        }
+        View::Shader(r, None) | View::Unordered(r, _, None) => match resources.get(r) {
+            Some(Res::Buffer(addr, size)) => {
+                if *addr == 0 {
+                    Classified::General
+                } else {
+                    let s = (*size).min(u64::from(u32::MAX)) as u32;
+                    let key = match view {
+                        View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
+                        _ => None,
+                    };
+                    Classified::Buffer {
+                        addr: *addr,
+                        size: s,
+                        key,
+                        constant: false,
+                        words: ([*addr as u32, (*addr >> 32) as u32 & 0xFFFF, s, buffer_dword3(true), 0, 0, 0, 0], 4),
+                    }
+                }
+            }
+            Some(Res::Texture(_)) if matches!(view, View::Shader(..)) => Classified::General,
+            _ => Classified::Undecoded,
+        },
+        _ => {
+            if decode(view, resources).is_some() {
+                Classified::General
+            } else {
+                Classified::Undecoded
+            }
+        }
     }
 }
 
@@ -1542,5 +1713,86 @@ mod tests {
         };
         assert_eq!((aniso.min, aniso.mag, aniso.mip), (Filter::Linear, Filter::Linear, Filter::Linear));
         assert_eq!((aniso.compare, aniso.max_anisotropy), (None, 8));
+    }
+
+    #[test]
+    fn classify_view_matches_individual_helpers() {
+        let mut resources: Resources = Resources::new();
+        resources.insert(1, Res::Buffer(0x2000_0000, 4096));
+        resources.insert(2, Res::Buffer(0, 256));
+        resources.insert(3, Res::Texture(()));
+
+        let mut raw_buf = [0u32; 10];
+        (raw_buf[0], raw_buf[1], raw_buf[6], raw_buf[8]) = (61, BUFFER, 64, FLAG_RAW);
+        let mut struct_buf = [0u32; 10];
+        (struct_buf[0], struct_buf[1], struct_buf[6], struct_buf[7]) = (0, BUFFER, 8, 32);
+        let mut typed_uav = [0u32; 10];
+        (typed_uav[0], typed_uav[1], typed_uav[4]) = (28, BUFFER, 16);
+        let mut uav_uint = [0u32; 10];
+        (uav_uint[0], uav_uint[1], uav_uint[4], uav_uint[8]) = (17, BUFFER, 16, 0);
+        let mut srv_sint_16 = [0u32; 10];
+        (srv_sint_16[0], srv_sint_16[1], srv_sint_16[6]) = (59, BUFFER, 12);
+        let mut tex_srv = [0u32; 10];
+        (tex_srv[0], tex_srv[1], tex_srv[5]) = (28, TEXTURE_2D, 1);
+
+        let mut placed_res = [0u32; 14];
+        placed_res[0] = BUFFER;
+        let mut placed_d = [0u32; 16];
+        placed_d[10] = 0x3000_0000;
+        (placed_d[0], placed_d[1], placed_d[6], placed_d[7]) = (0, BUFFER, 4, 12);
+
+        let mut placed_uav_res = [0u32; 14];
+        placed_uav_res[0] = BUFFER;
+        let mut placed_uav_d = [0u32; 16];
+        placed_uav_d[10] = 0x4000_0000;
+        (placed_uav_d[0], placed_uav_d[1], placed_uav_d[4], placed_uav_d[8]) = (43, BUFFER, 8, FLAG_RAW);
+
+        let views = [
+            View::Constant(0x1000, 128),
+            View::Constant(0, 128),
+            View::Shader(0, Some(raw_buf)),
+            View::Shader(1, Some(raw_buf)),
+            View::Shader(1, Some(struct_buf)),
+            View::Shader(1, Some(srv_sint_16)),
+            View::Unordered(1, 0, Some(typed_uav)),
+            View::Unordered(1, 5, Some(uav_uint)),
+            View::Unordered(1, 0, Some(raw_buf)),
+            View::Shader(2, Some(raw_buf)),
+            View::Shader(99, Some(raw_buf)),
+            View::Shader(1, None),
+            View::Unordered(1, 0, None),
+            View::Unordered(1, 9, None),
+            View::Shader(3, None),
+            View::Unordered(3, 0, None),
+            View::Placed(false, placed_res, placed_d),
+            View::Placed(true, placed_uav_res, placed_uav_d),
+            View::Shader(3, Some(tex_srv)),
+        ];
+
+        for v in &views {
+            let expected = match decode(v, &resources) {
+                None => None,
+                Some(Decoded::Buffer { addr, size })
+                    if addr != 0 && typed_buffer(v, &resources).is_none() =>
+                {
+                    let bw = buffer_words(v, &resources).unwrap_or([0; 4]);
+                    let sw = stride_word(v, &resources);
+                    let key = match v {
+                        View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
+                        _ => None,
+                    };
+                    Some(Ok((addr, size, key, matches!(v, View::Constant(..)), ([bw[0], bw[1], bw[2], bw[3], 0, 0, 0, 0], sw))))
+                }
+                Some(_) => Some(Err(())),
+            };
+            let got = match classify_view(v, &resources) {
+                Classified::Undecoded => None,
+                Classified::General => Some(Err(())),
+                Classified::Buffer { addr, size, key, constant, words } => {
+                    Some(Ok((addr, size, key, constant, words)))
+                }
+            };
+            assert_eq!(got, expected, "mismatch for {v:?}");
+        }
     }
 }

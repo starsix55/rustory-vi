@@ -2048,6 +2048,17 @@ pub(crate) fn texture_info(this: This) -> Option<crate::native::textures::Textur
     native_info(&r.desc, r.data())
 }
 
+/// The host format of live texture object `this` if `native_info` supports it, without rebuilding
+/// the mip/plane layout on repeat descriptor misses.
+#[cfg(target_os = "macos")]
+pub(crate) fn native_format(this: This) -> Option<baremetal_backend::resources::Format> {
+    if !is_texture_described(this) {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    crate::native::textures::host_format(desc.format, desc.flags)
+}
+
 /// Whether [`texture_info`] is `Some` for title resource object `this`, without building the
 /// layout it would build each time. The answer depends on the description alone, which never
 /// changes, so it is kept per description: the bindless draw-source scan asks it of every

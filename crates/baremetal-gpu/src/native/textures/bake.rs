@@ -45,6 +45,7 @@ const CBV_BYTES: usize = 4096;
 const SBUF_BYTES: usize = 512;
 
 use super::super::FxBuild;
+use crate::native::host::desc_sites::SpanGens;
 
 /// Counters: heap-indexed draws looked at, texture entries their words named, of those null or
 /// stale at the submission, not yet uploaded before the submission sync, made/mirrored again, and
@@ -105,18 +106,84 @@ fn ensure_memo_mode() -> Option<bool> {
 }
 
 /// Submissions a held segment's cached scan is trusted for with `BAREMETAL_BAKE_HELD_ONCE`.
-const HELD_ONCE_KEEP: u64 = 64;
+pub(in crate::native) const HELD_ONCE_KEEP: u64 = 64;
 /// Submissions an entry's memo is trusted for: well inside [`super::HEAP_READ_KEEP`], which the
 /// full pass's stamp lasts for, so the entry's texture is not given up meanwhile.
 const MEMO_KEEP: u64 = 16;
+const ENSURE_CHUNK: usize = 256;
+const HELD_RECORD_CHUNK: usize = 64;
+
+/// `BAREMETAL_BAKE_HELD_ONCE` exposed to off-lock bake prep (`packet_prep_bake`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(in crate::native) fn held_once_mode() -> Option<bool> {
+    held_once()
+}
+
+/// `BAREMETAL_BAKE_RESCAN_AGE` exposed to off-lock bake prep (`packet_prep_bake`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(in crate::native) fn held_rescan_age() -> Option<(u64, bool)> {
+    rescan_age()
+}
 
 /// What the last full pass over one heap entry left, for `BAREMETAL_ENSURE_MEMO`: the title's
 /// record, the texture it showed with the version it was mirrored at (`None`: it names no
-/// texture), and the submission.
+/// texture), the submission serial, and the mirror/resource epochs when validated.
+#[derive(Clone, Copy)]
 pub(crate) struct EnsureMemo {
     record: [u8; 12],
     shown: Option<(usize, u64)>,
     serial: u64,
+    mirror_epoch: u64,
+    res_epoch: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct EnsureMemoTable {
+    heaps: HashMap<u64, Vec<Option<Box<[Option<EnsureMemo>; ENSURE_CHUNK]>>>, FxBuild>,
+    len: usize,
+}
+
+impl EnsureMemoTable {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.heaps.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, heap: u64, index: usize) -> Option<&mut EnsureMemo> {
+        let pages = self.heaps.get_mut(&heap)?;
+        let page = pages.get_mut(index / ENSURE_CHUNK)?.as_deref_mut()?;
+        page[index % ENSURE_CHUNK].as_mut()
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, heap: u64, index: usize, entry: EnsureMemo) {
+        let pages = self.heaps.entry(heap).or_default();
+        let page_idx = index / ENSURE_CHUNK;
+        if page_idx >= pages.len() {
+            pages.resize_with(page_idx + 1, || None);
+        }
+        let page = pages[page_idx].get_or_insert_with(|| Box::new([None; ENSURE_CHUNK]));
+        let slot = &mut page[index % ENSURE_CHUNK];
+        if slot.is_none() {
+            self.len += 1;
+        }
+        *slot = Some(entry);
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, heap: u64, index: usize) {
+        let Some(pages) = self.heaps.get_mut(&heap) else { return };
+        let Some(Some(page)) = pages.get_mut(index / ENSURE_CHUNK) else { return };
+        if page[index % ENSURE_CHUNK].take().is_some() {
+            self.len -= 1;
+        }
+    }
 }
 
 /// What [`Title::heap_draw_sources`] found for one batch of candidate indices.
@@ -378,6 +445,12 @@ thread_local! {
     pub(crate) static TEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg_attr(not(test), inline(always))]
+pub(crate) fn note_test_read() {
+    #[cfg(test)]
+    TEST_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
 pub(crate) fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
     #[cfg(test)]
     TEST_READS.with(|reads| reads.set(reads.get() + 1));
@@ -451,18 +524,36 @@ pub(crate) fn candidates<B: GraphicsBackend>(
 
 const HASH_MUL: u64 = 0x517c_c1b7_2722_0a95;
 
-fn fold(h: u64, w: u64) -> u64 {
+pub(crate) fn fold(h: u64, w: u64) -> u64 {
     (h.rotate_left(5) ^ w).wrapping_mul(HASH_MUL)
 }
 
 /// A hash of the `n` bytes read from a buffer (and of `n`).
-fn hash_bytes(bytes: &[u8], n: usize) -> u64 {
+pub(crate) fn hash_bytes(bytes: &[u8], n: usize) -> u64 {
     let h = bytes.as_chunks::<4>().0.iter().fold(0, |h, c| fold(h, u64::from(u32::from_le_bytes(*c))));
     fold(h, n as u64)
 }
 
-fn hash_records<'a>(records: impl Iterator<Item = &'a [u8; 12]>) -> u64 {
+pub(crate) fn hash_records<'a>(records: impl Iterator<Item = &'a [u8; 12]>) -> u64 {
     records.fold(0, fold_record)
+}
+
+#[inline]
+pub(in crate::native) fn push_chunked_record_hashes(
+    table: HeapRead,
+    at: usize,
+    end: usize,
+    records: &[[u8; 12]],
+    out: &mut Vec<(HeapRead, usize, usize, u64)>,
+) {
+    let mut c_at = at;
+    while c_at < end {
+        let next = (c_at / HELD_RECORD_CHUNK + 1) * HELD_RECORD_CHUNK;
+        let c_end = end.min(next);
+        let h = hash_records(records[c_at - at..c_end - at].iter());
+        out.push((table, c_at, c_end, h));
+        c_at = c_end;
+    }
 }
 
 /// One record's step of [`hash_records`].
@@ -491,8 +582,9 @@ fn read_buffer(memory: &PoolTable, buf: &mut Vec<u8>, addr: u64, max_len: usize,
 /// (`BAREMETAL_BAKE_HELD_ONCE`): the table records it read (heap, first entry, end, hash) and the
 /// texture-index words it read (address, the word, `None` if unreadable).
 pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
-    records: Vec<(Rc<NativeHeap<B>>, usize, usize, u64)>,
-    words: Vec<(u64, Option<[u8; 4]>)>,
+    pub(in crate::native) records: Vec<(Rc<NativeHeap<B>>, usize, usize, u64)>,
+    pub(in crate::native) words: Vec<(u64, Option<[u8; 4]>)>,
+    pub(in crate::native) record_gens: std::cell::RefCell<Vec<Option<(SpanGens, u64)>>>,
 }
 
 /// A buffer a bound table's record names for the scan: a constant buffer's address and the bytes
@@ -506,13 +598,13 @@ enum TableSource {
 pub(crate) type HeapFound<B> = Vec<(Rc<NativeHeap<B>>, Vec<usize>, Rc<str>, u64)>;
 
 #[derive(Default)]
-struct HeldTrack {
-    fp: u64,
-    probe_only: bool,
-    track_deps: bool,
-    records: Vec<(HeapRead, usize, usize, u64)>,
-    words: Vec<(u64, Option<[u8; 4]>)>,
-    bufs: Vec<BufRec>,
+pub(in crate::native) struct HeldTrack {
+    pub(in crate::native) fp: u64,
+    pub(in crate::native) probe_only: bool,
+    pub(in crate::native) track_deps: bool,
+    pub(in crate::native) records: Vec<(HeapRead, usize, usize, u64)>,
+    pub(in crate::native) words: Vec<(u64, Option<[u8; 4]>)>,
+    pub(in crate::native) bufs: Vec<BufRec>,
 }
 
 /// What one kind of heap-indexing work named in a scan: the buffers, words, tables and indices
@@ -561,6 +653,17 @@ impl ReadScan {
             since: None,
             track: None,
         }
+    }
+
+    pub(in crate::native) fn set_track_held(&mut self) {
+        self.track = Some(HeldTrack {
+            track_deps: true,
+            ..HeldTrack::default()
+        });
+    }
+
+    pub(in crate::native) fn take_track_held(&mut self) -> Option<HeldTrack> {
+        self.track.take()
     }
 
     pub(crate) fn visit<'a>(
@@ -708,7 +811,7 @@ impl ReadScan {
                             t.fp = fold_record(t.fp, r);
                         }
                         if t.track_deps {
-                            t.records.push((th, at, end, hash_records(records.iter())));
+                            push_chunked_record_hashes(th, at, end, records, &mut t.records);
                         }
                     }
                     found.clear();
@@ -958,6 +1061,42 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 }
 
+pub(in crate::native) fn merge_held_tracks(
+    rt: HeldTrack,
+    dt: HeldTrack,
+) -> (
+    u64,
+    Vec<BufRec>,
+    Vec<(HeapRead, usize, usize, u64)>,
+    Vec<(u64, Option<[u8; 4]>)>,
+) {
+    let fp = rt.fp ^ dt.fp;
+    let mut bufs = rt.bufs;
+    for b in dt.bufs {
+        if !bufs
+            .iter()
+            .any(|x| x.addr == b.addr && x.len == b.len && x.fallback == b.fallback)
+        {
+            bufs.push(b);
+        }
+    }
+    let mut records: Vec<(HeapRead, usize, usize, u64)> =
+        Vec::with_capacity(rt.records.len() + dt.records.len());
+    let mut seen: HashSet<(u64, usize, usize), FxBuild> = HashSet::default();
+    for (h, at, end, hash) in rt.records.into_iter().chain(dt.records) {
+        if seen.insert((h.start, at, end)) {
+            records.push((h, at, end, hash));
+        }
+    }
+    let mut words = rt.words;
+    for w in dt.words {
+        if !words.iter().any(|x| x.0 == w.0) {
+            words.push(w);
+        }
+    }
+    (fp, bufs, records, words)
+}
+
 pub(crate) fn lock_timer() -> baremetal_metal::frame_time::Timer {
     use baremetal_metal::frame_time::{Metric, Timer};
     Timer::new(Metric::HoldBakeScan)
@@ -971,7 +1110,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // Draws first: an entry a draw named too is shown by the time the dispatches' turn comes.
         for (part, work) in [(scan.reads, Work::Draws), (scan.dispatches, Work::Dispatches)] {
             for (key, (mut indices, pipeline, draws)) in part.by_heap {
-                indices.sort_unstable();
+                if !indices.is_sorted() {
+                    indices.sort_unstable();
+                }
                 let heap = &scan.heaps[&key];
                 self.ensure_heap_draw_sources(heap, &indices, &pipeline, draws, work);
             }
@@ -1005,11 +1146,31 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Scans the held segments into `scan`. With `BAREMETAL_BAKE_RESCAN_AGE` or
     /// `BAREMETAL_BAKE_HELD_ONCE`, recently scanned segments are revalidated or reused.
     pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
-        self.scan_held_in(scan, held_once(), rescan_age());
+        self.scan_held_with_prevalidated(scan, None);
+    }
+
+    /// Scans the held segments into `scan`, trusting any entries in `prevalidated` (just verified
+    /// by off-lock `Observations::validate` under this same lock acquisition) without re-hashing.
+    pub(crate) fn scan_held_with_prevalidated(
+        &mut self,
+        scan: &mut HeapDrawScan<B>,
+        prevalidated: Option<&super::super::FxSet<usize>>,
+    ) {
+        self.scan_held_in_with_prevalidated(scan, held_once(), rescan_age(), prevalidated);
     }
 
     /// [`Self::scan_held`] in the given modes.
     pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>) {
+        self.scan_held_in_with_prevalidated(scan, once, age, None);
+    }
+
+    fn scan_held_in_with_prevalidated(
+        &mut self,
+        scan: &mut HeapDrawScan<B>,
+        once: Option<bool>,
+        age: Option<(u64, bool)>,
+        prevalidated: Option<&super::super::FxSet<usize>>,
+    ) {
         #[cfg(target_os = "macos")]
         use baremetal_metal::frame_time::{self as ft, Metric};
         #[cfg(target_os = "macos")]
@@ -1025,13 +1186,50 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let serial = self.sync_serial;
         let mut cache = std::mem::take(&mut self.held_scanned);
         let mut hashed: HashMap<(u64, usize, bool), u64, FxBuild> = HashMap::default();
-        let mut records_hashed: HashMap<(u64, usize, usize), u64, FxBuild> = HashMap::default();
+        let mut records_hashed: HashMap<(u64, usize, usize), (u64, Option<(SpanGens, u64)>), FxBuild> = HashMap::default();
         let mut scratch = Vec::new();
         let (mut revalidated, mut changed) = (0u64, 0u64);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
         let mut missed_segs = 0u64;
         let (mut scanned, mut skipped, mut missed) = (0u64, 0u64, 0u64);
         let (mut races, mut twice_segs, mut twice_missed) = (0u64, 0u64, 0u64);
+        let mut reval_word_buf_ok: HashMap<usize, bool, FxBuild> = HashMap::default();
+        if !probe && !verify && !held.is_empty() {
+            let memory = self.host.memory();
+            let candidates: Vec<(usize, &Vec<BufRec>, &HeldDeps<B>)> = held
+                .iter()
+                .filter_map(|list| {
+                    let key = Rc::as_ptr(list) as usize;
+                    if prevalidated.is_some_and(|p| p.contains(&key)) {
+                        reval_word_buf_ok.insert(key, true);
+                        return None;
+                    }
+                    let e = cache.get(&key).filter(|e| serial.saturating_sub(e.1) <= age)?;
+                    self.held_records_unchanged(&e.6, &mut records_hashed).then_some((key, &e.4, &e.6))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let mut fallback = Vec::new();
+                memory.with_linear_reader(|reader| {
+                    for &(key, bufs, deps) in &candidates {
+                        match self.held_words_bufs_unchanged_with_reader(reader, bufs, deps, &mut hashed) {
+                            Some(ok) => {
+                                reval_word_buf_ok.insert(key, ok);
+                            }
+                            None => fallback.push(key),
+                        }
+                    }
+                });
+                if !fallback.is_empty() {
+                    for &(key, bufs, deps) in &candidates {
+                        if fallback.contains(&key) {
+                            let ok = self.held_words_bufs_unchanged(&memory, bufs, deps, &mut hashed, &mut scratch);
+                            reval_word_buf_ok.insert(key, ok);
+                        }
+                    }
+                }
+            }
+        }
         for (n, list) in held.iter().enumerate() {
             if verify && n % 16 == 0 {
                 let set = |f: HeapFound<B>| -> std::collections::BTreeSet<(u64, usize)> {
@@ -1045,7 +1243,14 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let key = Rc::as_ptr(list) as usize;
             let hit = match cache.get(&key).filter(|e| serial.saturating_sub(e.1) <= age) {
                 Some(e) if !probe => {
-                    if self.held_unchanged(&e.4, &e.6, &mut hashed, &mut records_hashed, &mut scratch) {
+                    let ok = if let Some(&precomputed) = reval_word_buf_ok.get(&key) {
+                        precomputed
+                    } else if !verify {
+                        false
+                    } else {
+                        self.held_unchanged(&e.4, &e.6, &mut hashed, &mut records_hashed, &mut scratch)
+                    };
+                    if ok {
                         revalidated += 1;
                         Some(&e.2)
                     } else {
@@ -1112,19 +1317,18 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         sub.visit_native_list(self, list);
         let rt = sub.reads.track.take().unwrap_or_default();
         let dt = sub.dispatches.track.take().unwrap_or_default();
-        let fp = rt.fp ^ dt.fp;
-        let mut bufs = rt.bufs;
-        bufs.extend(dt.bufs);
-        let records = rt
-            .records
-            .into_iter()
-            .chain(dt.records)
-            .map(|(h, at, end, hash)| (sub.heaps[&h].clone(), at, end, hash))
-            .collect();
-        let mut words = rt.words;
-        words.extend(dt.words);
-        let deps = HeldDeps { records, words };
+        let (fp, bufs, raw_records, words) = merge_held_tracks(rt, dt);
         let heaps = &sub.heaps;
+        let mut records: Vec<(Rc<NativeHeap<B>>, usize, usize, u64)> =
+            Vec::with_capacity(raw_records.len());
+        let mut seen_rec: HashSet<(u64, usize, usize), FxBuild> = HashSet::default();
+        for (h, at, end, hash) in raw_records {
+            let heap = &heaps[&h];
+            if seen_rec.insert((heap.start, at, end)) {
+                records.push((heap.clone(), at, end, hash));
+            }
+        }
+        let deps = HeldDeps { records, words, record_gens: Default::default() };
         let found: HeapFound<B> = sub
             .reads
             .by_heap
@@ -1135,33 +1339,109 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         (found, fp, bufs, deps)
     }
 
-    fn held_unchanged(
+    fn held_records_unchanged(
         &self,
-        bufs: &[BufRec],
         deps: &HeldDeps<B>,
-        hashed: &mut HashMap<(u64, usize, bool), u64, FxBuild>,
-        records_hashed: &mut HashMap<(u64, usize, usize), u64, FxBuild>,
-        scratch: &mut Vec<u8>,
+        records_hashed: &mut HashMap<(u64, usize, usize), (u64, Option<(SpanGens, u64)>), FxBuild>,
     ) -> bool {
         use baremetal_metal::frame_time::{self as ft, Metric};
-        let memory = self.host.memory();
-        {
-            let _t = ft::Timer::new(Metric::HeldRevalRecords);
-            for (heap, at, end, hash) in &deps.records {
-                let now = *records_hashed.entry((heap.start, *at, *end)).or_insert_with(|| {
+        let _t = ft::Timer::new(Metric::HeldRevalRecords);
+        let skip_scans = self.host.desc_sites_skip_scans();
+        if skip_scans {
+            let mut gens = deps.record_gens.borrow_mut();
+            if gens.len() != deps.records.len() {
+                gens.clear();
+                gens.resize(deps.records.len(), None);
+            }
+            for (idx, (heap, at, end, hash)) in deps.records.iter().enumerate() {
+                if let Some((span_gens, depoch)) = &gens[idx]
+                    && !self.host.heap_deferred_touched(heap.start, *depoch)
+                    && span_gens.current()
+                {
+                    continue;
+                }
+                let step = crate::native::host::NativeHost::<B>::step(heap.kind);
+                let (now, cached_sg) = records_hashed.entry((heap.start, *at, *end)).or_insert_with(|| {
+                    let depoch = self.host.heap_deferred_epoch(heap.start);
+                    let sg = SpanGens::new(heap.writes.get(), *at, *end, step);
                     ft::count(Metric::HeldRevalRecordCount, end.saturating_sub(*at) as u64);
-                    self.host.fold_entry_records(heap, *at, *end, 0, fold_record)
+                    let h = self.host.fold_entry_records(heap, *at, *end, 0, fold_record);
+                    (h, sg.map(|s| (s, depoch)))
                 });
-                if now != *hash {
+                if *now != *hash {
+                    return false;
+                }
+                if let Some(sg) = cached_sg {
+                    gens[idx] = Some(sg.clone());
+                }
+            }
+        } else {
+            for (heap, at, end, hash) in &deps.records {
+                let (now, _) = records_hashed.entry((heap.start, *at, *end)).or_insert_with(|| {
+                    ft::count(Metric::HeldRevalRecordCount, end.saturating_sub(*at) as u64);
+                    (self.host.fold_entry_records(heap, *at, *end, 0, fold_record), None)
+                });
+                if *now != *hash {
                     return false;
                 }
             }
         }
+        true
+    }
+
+    fn held_words_bufs_unchanged_with_reader(
+        &self,
+        reader: &mut crate::native::memory::LinearReader<'_>,
+        bufs: &[BufRec],
+        deps: &HeldDeps<B>,
+        hashed: &mut HashMap<(u64, usize, bool), u64, FxBuild>,
+    ) -> Option<bool> {
+        use baremetal_metal::frame_time::{self as ft, Metric};
         {
             let _t = ft::Timer::new(Metric::HeldRevalWords);
             for &(addr, was) in &deps.words {
                 let mut word = [0; 4];
-                if read_title_bytes(&memory, addr, &mut word).then_some(word) != was {
+                if !reader.read_volatile_bytes(addr, &mut word) {
+                    return None;
+                }
+                note_test_read();
+                if Some(word) != was {
+                    return Some(false);
+                }
+            }
+        }
+        let _t = ft::Timer::new(Metric::HeldRevalBufs);
+        for b in bufs {
+            let h = if let Some(&cached) = hashed.get(&(b.addr, b.len, b.fallback)) {
+                cached
+            } else {
+                let (n, hash) = reader.hash_buf_volatile(b.addr, b.len, b.fallback, fold)?;
+                note_test_read();
+                ft::count(Metric::HeldRevalBytes, n as u64);
+                hashed.insert((b.addr, b.len, b.fallback), hash);
+                hash
+            };
+            if h != b.hash {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn held_words_bufs_unchanged(
+        &self,
+        memory: &PoolTable,
+        bufs: &[BufRec],
+        deps: &HeldDeps<B>,
+        hashed: &mut HashMap<(u64, usize, bool), u64, FxBuild>,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        use baremetal_metal::frame_time::{self as ft, Metric};
+        {
+            let _t = ft::Timer::new(Metric::HeldRevalWords);
+            for &(addr, was) in &deps.words {
+                let mut word = [0; 4];
+                if read_title_bytes(memory, addr, &mut word).then_some(word) != was {
                     return false;
                 }
             }
@@ -1172,10 +1452,23 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 .entry((b.addr, b.len, b.fallback))
                 .or_insert_with(|| {
                     ft::count(Metric::HeldRevalBytes, b.len as u64);
-                    read_buffer(&memory, scratch, b.addr, b.len, b.fallback, true).1
+                    read_buffer(memory, scratch, b.addr, b.len, b.fallback, true).1
                 })
                 == b.hash
         })
+    }
+
+    fn held_unchanged(
+        &self,
+        bufs: &[BufRec],
+        deps: &HeldDeps<B>,
+        hashed: &mut HashMap<(u64, usize, bool), u64, FxBuild>,
+        records_hashed: &mut HashMap<(u64, usize, usize), (u64, Option<(SpanGens, u64)>), FxBuild>,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        let memory = self.host.memory();
+        self.held_records_unchanged(deps, records_hashed)
+            && self.held_words_bufs_unchanged(&memory, bufs, deps, hashed, scratch)
     }
 
     fn held_race(&self, cached: &[BufRec], fresh: &[BufRec], hashed: &HashMap<(u64, usize, bool), u64, FxBuild>, scratch: &mut Vec<u8>) -> (bool, bool) {
@@ -1277,21 +1570,49 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let before = bake[0].fetch_add(draws.max(1), Relaxed);
         let after = before + draws.max(1);
         let mut memo_missed = 0u64;
-        if self.ensure_memo.len() > 1 << 16 {
+        if self.ensure_memo.len() > 1 << 17 {
             self.ensure_memo.clear();
         }
-        let readable = memo.is_some().then(|| self.host.records_readable(heap));
+        let readable_scan = self.host.records_readable(heap);
+        let readable = memo.is_some().then_some(readable_scan);
+        let mut cur_mirror_epoch = heap.mirror_epoch.get();
+        let mut cur_res_epoch = self.host.resources_epoch();
+        let mut images_g = None;
+        let mut mirrored_g = None;
+        let mut res_g = None;
         for &index in indices {
             let mut memoed = false;
             if let Some(readable) = readable {
                 let mut memo_has_tex = false;
-                if let Some(m) = self.ensure_memo.get(&(heap.start, index))
+                if let Some(m) = self.ensure_memo.get_mut(heap.start, index)
                     && self.sync_serial.saturating_sub(m.serial) < MEMO_KEEP
                 {
                     let record = self.host.entry_record_with(heap, index, readable);
-                    if m.record == record && self.host.entry_memo_matches(heap, index, &record, m.shown) {
-                        memoed = true;
-                        memo_has_tex = m.shown.is_some();
+                    if m.record == record {
+                        if m.shown.is_none()
+                            || (m.mirror_epoch == cur_mirror_epoch && m.res_epoch == cur_res_epoch)
+                        {
+                            memoed = true;
+                            memo_has_tex = m.shown.is_some();
+                        } else {
+                            let images = images_g.get_or_insert_with(|| heap.images.borrow());
+                            let mirrored = mirrored_g.get_or_insert_with(|| heap.mirrored.borrow());
+                            let res_versions =
+                                res_g.get_or_insert_with(|| self.host.resource_versions().borrow());
+                            if crate::native::host::NativeHost::<B>::entry_memo_matches_borrowed(
+                                images,
+                                mirrored,
+                                res_versions,
+                                index,
+                                &record,
+                                m.shown,
+                            ) {
+                                m.mirror_epoch = cur_mirror_epoch;
+                                m.res_epoch = cur_res_epoch;
+                                memoed = true;
+                                memo_has_tex = m.shown.is_some();
+                            }
+                        }
                     }
                 }
                 if memoed && memo == Some(false) {
@@ -1300,55 +1621,78 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     continue;
                 }
             }
-            let Some((key, placed)) = self.host.entry_texture(heap, index) else {
+            let (record, tex, memoize_none) =
+                self.host.entry_bake_info(heap, index, readable_scan);
+            let Some((key, placed)) = tex else {
                 memo_missed += u64::from(memoed);
                 if memo.is_some() {
-                    self.ensure_memo.remove(&(heap.start, index));
+                    if memoize_none {
+                        self.ensure_memo.insert(
+                            heap.start,
+                            index,
+                            EnsureMemo {
+                                record,
+                                shown: None,
+                                serial: self.sync_serial,
+                                mirror_epoch: cur_mirror_epoch,
+                                res_epoch: cur_res_epoch,
+                            },
+                        );
+                    } else {
+                        self.ensure_memo.remove(heap.start, index);
+                    }
                 }
                 continue;
             };
             found.textures += 1;
-            let (record, mir) = self.host.entry_mirror_status(heap, index, Some(key));
+            let (mut shown, mut version) = self.host.entry_bake_shown(heap, index, &record, key);
             let mut would_change = false;
-            let shown = heap.shows_at(index) == Some(key)
-                && self.host.texture_at(key).is_some()
-                && mir == "mir=ok";
             if !shown {
-                would_change = true;
-                found.null += 1;
-                let covered = self.host.is_covered(key);
-                let evicted = self.host.is_evicted(key);
-                self.make_for_heap_read(key, placed);
-                let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
-                found.made += usize::from(now);
-                found.still_null += usize::from(!now);
-                let n = bake[2].fetch_add(1, Relaxed);
-                if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
-                    tracing::warn!(
-                        pipeline,
-                        index,
-                        key = format!("{key:#x}"),
-                        placed = placed.is_some(),
-                        covered,
-                        evicted,
-                        mir,
-                        shown_now = now,
-                        null_sources = n + 1,
-                        "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
-                    );
-                } else if n < 64 || n.is_power_of_two() {
-                    tracing::warn!(
-                        pipeline,
-                        index,
-                        key = format!("{key:#x}"),
-                        placed = placed.is_some(),
-                        covered,
-                        evicted,
-                        mir,
-                        shown_now = now,
-                        null_sources = n + 1,
-                        "a heap-indexed draw names a texture its entry did not show: made again before the draw"
-                    );
+                let (_, mir) = self.host.entry_mirror_status(heap, index, Some(key));
+                if mir != "mir=ok" || heap.shows_at(index) != Some(key) || !self.host.has_texture(key) {
+                    // Only drop read borrows right before mutating heap or resource state.
+                    images_g = None;
+                    mirrored_g = None;
+                    res_g = None;
+                    would_change = true;
+                    found.null += 1;
+                    let covered = self.host.is_covered(key);
+                    let evicted = self.host.is_evicted(key);
+                    self.make_for_heap_read(key, placed);
+                    let now = self.host.mirror_index(heap, index) && heap.shows_at(index) == Some(key);
+                    cur_mirror_epoch = heap.mirror_epoch.get();
+                    cur_res_epoch = self.host.resources_epoch();
+                    found.made += usize::from(now);
+                    found.still_null += usize::from(!now);
+                    let n = bake[2].fetch_add(1, Relaxed);
+                    if work == Work::Dispatches && (n < 64 || n.is_power_of_two()) {
+                        tracing::warn!(
+                            pipeline,
+                            index,
+                            key = format!("{key:#x}"),
+                            placed = placed.is_some(),
+                            covered,
+                            evicted,
+                            mir,
+                            shown_now = now,
+                            null_sources = n + 1,
+                            "a heap-indexed dispatch names a texture its entry did not show: made again before the dispatch"
+                        );
+                    } else if n < 64 || n.is_power_of_two() {
+                        tracing::warn!(
+                            pipeline,
+                            index,
+                            key = format!("{key:#x}"),
+                            placed = placed.is_some(),
+                            covered,
+                            evicted,
+                            mir,
+                            shown_now = now,
+                            null_sources = n + 1,
+                            "a heap-indexed draw names a texture its entry did not show: made again before the draw"
+                        );
+                    }
+                    (shown, version) = self.host.entry_bake_shown(heap, index, &record, key);
                 }
             }
             let owner = self.owner_of(key);
@@ -1380,16 +1724,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 self.unloaded.insert(owner);
             }
             if memo.is_some() {
-                let version = self.host.resource_version(key);
-                let stored = !queue_upload
-                    && heap.shows_at(index) == Some(key)
-                    && self.host.texture_at(key).is_some()
-                    && self.host.mirror_carries(heap, index, &record, key, version);
-                if stored {
+                if !queue_upload && shown {
                     let serial = self.sync_serial;
-                    self.ensure_memo.insert((heap.start, index), EnsureMemo { record, shown: Some((key, version)), serial });
+                    self.ensure_memo.insert(
+                        heap.start,
+                        index,
+                        EnsureMemo {
+                            record,
+                            shown: Some((key, version)),
+                            serial,
+                            mirror_epoch: heap.mirror_epoch.get(),
+                            res_epoch: self.host.resources_epoch(),
+                        },
+                    );
                 } else {
-                    self.ensure_memo.remove(&(heap.start, index));
+                    self.ensure_memo.remove(heap.start, index);
                 }
             }
             if memoed {
@@ -1452,7 +1801,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             self.covered_history.revived(key);
         }
         match placed {
-            Some((address, res)) if !self.host.knows(key) || self.host.texture_at(key).is_none() => {
+            Some((address, res)) if !self.host.knows(key) || !self.host.has_texture(key) => {
                 let Some(info) = crate::resource::placed_info(address, &res) else {
                     if self.pending.contains_key(&key) {
                         self.realize(key);
@@ -1665,7 +2014,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             }
                             let (_, mir) = self.host.entry_mirror_status(heap, idx, Some(key));
                             let shown_at = heap.shows_at(idx);
-                            let shown_ok = shown_at == Some(key) && self.host.texture_at(key).is_some();
+                            let shown_ok = shown_at == Some(key) && self.host.has_texture(key);
                             let cov = self.host.is_covered(key);
                             let ev = self.host.is_evicted(key);
                             let owner = self.owner_of(key);
@@ -1865,7 +2214,12 @@ mod tests {
             StageHeapElem::Pairs { writes: false },
         ];
         let b = Binding {
-            ps_heap_access: Some(crate::native::list::StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+            ps_heap_access: Some(crate::native::list::StageHeapAccess {
+                unbounded: true,
+                unbounded_buffers: false,
+                unbounded_writes: false,
+                bounded,
+            }),
             ..Default::default()
         };
         for slot in 0..3 {

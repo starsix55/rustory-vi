@@ -61,9 +61,11 @@ enum Retired {
 unsafe impl Send for Retired {}
 
 static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
+static RETIRED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn retire(item: Retired) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+    RETIRED_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 fn retire_heap(rc: Rc<NativeHeap<Metal>>) {
@@ -99,10 +101,14 @@ pub(super) fn retire_targets(targets: Targets<Metal>) {
 
 /// Drops all retired `Rc`-bearing objects. Caller MUST hold `TITLE`.
 pub(super) fn drain_retired() {
+    if !RETIRED_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     loop {
         let batch = {
             let mut q = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
+                RETIRED_ANY.store(false, std::sync::atomic::Ordering::Release);
                 break;
             }
             std::mem::take(&mut *q)
@@ -287,6 +293,7 @@ enum PublishedPipe {
     MeshRefused(MeshRefusal),
     Skipped,
     Refused(&'static str),
+    PutOff { reason: &'static str, frame: u64 },
 }
 
 #[derive(Default)]
@@ -301,6 +308,15 @@ struct PublishedPipes {
 static PUBLISHED_PIPES: RwLock<Option<PublishedPipes>> = RwLock::new(None);
 
 fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>, ambient: Option<super::ambient::Role>) -> Option<PublishedPipe> {
+    convert_pipe_at(t, p, ambient, crate::frame::current())
+}
+
+fn convert_pipe_at(
+    t: &MetalTitle,
+    p: &Pipe<Metal>,
+    ambient: Option<super::ambient::Role>,
+    frame: u64,
+) -> Option<PublishedPipe> {
     Some(match p {
         Pipe::Compute(pso) => PublishedPipe::Compute {
             threads: pso.threads,
@@ -337,7 +353,13 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>, ambient: Option<super::ambient:
         Pipe::MeshRefused(r) => PublishedPipe::MeshRefused(*r),
         Pipe::Skipped => PublishedPipe::Skipped,
         Pipe::Refused(w) if !why::is_put_off(w) => PublishedPipe::Refused(w),
-        Pipe::Refused(_) => return None,
+        Pipe::Refused(w) => {
+            if frame >= 300 {
+                PublishedPipe::PutOff { reason: w, frame }
+            } else {
+                return None;
+            }
+        }
     })
 }
 
@@ -429,10 +451,24 @@ pub(super) fn publish_thread_pipe(t: &MetalTitle, key: usize, made: &Pipe<Metal>
     guard.get_or_insert_with(Default::default).thread_pipes.insert(key, entry);
 }
 
+fn resolve_put_off(pipe: PublishedPipe) -> Option<PublishedPipe> {
+    resolve_put_off_at(pipe, crate::frame::current())
+}
+
+fn resolve_put_off_at(pipe: PublishedPipe, frame: u64) -> Option<PublishedPipe> {
+    match pipe {
+        PublishedPipe::PutOff { reason, frame: put_off_frame } => {
+            (frame == put_off_frame).then_some(PublishedPipe::Refused(reason))
+        }
+        other => Some(other),
+    }
+}
+
 fn lookup_compute(key: usize, thread_counted: bool) -> Option<PublishedPipe> {
     let guard = PUBLISHED_PIPES.read().unwrap_or_else(|e| e.into_inner());
     let p = guard.as_ref()?;
-    if thread_counted { p.thread_pipes.get(&key) } else { p.pipes.get(&key) }.cloned()
+    let hit = if thread_counted { p.thread_pipes.get(&key) } else { p.pipes.get(&key) }?;
+    resolve_put_off(hit.clone())
 }
 
 fn lookup_graphics(
@@ -453,10 +489,10 @@ fn lookup_graphics(
     match base {
         PublishedPipe::Guess => {
             let cs = CompactStrides::from_slice(strides)?;
-            let resolved = p.guessed_pipes.get(&(key, ct, cs, rect, one))?.clone();
-            Some((resolved, true))
+            let resolved = p.guessed_pipes.get(&(key, ct, cs, rect, one))?;
+            Some((resolve_put_off(resolved.clone())?, true))
         }
-        other => Some((other.clone(), false)),
+        other => Some((resolve_put_off(other.clone())?, false)),
     }
 }
 
@@ -1045,69 +1081,75 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
 
 /// Populates `scan` with the heap-draw and dispatch sources of `lists` under `TITLE`.
 pub(super) fn scan_heap_draw_sources(
-    t: &mut MetalTitle,
+    t: &MetalTitle,
     lists: &glue::Lists,
+    scan: &mut super::textures::bake::HeapDrawScan<Metal>,
+) {
+    lists.each(|l| scan_heap_draw_sources_for_list(t, l, scan));
+}
+
+pub(super) fn scan_heap_draw_sources_for_list(
+    t: &MetalTitle,
+    l: &MetalList,
     scan: &mut super::textures::bake::HeapDrawScan<Metal>,
 ) {
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
     let recorded = super::textures::bake::record_sources();
-    lists.each(|l| {
-        for (seg_list, _) in &l.done {
-            scan.visit_native_list(t, seg_list);
-        }
-        scan.visit_native_list(t, &l.list);
-        let mut visit_fast = |record: &FastRecording<Metal>| {
-            let (b, scalars, tables, h_slot, indirect, dispatch) = match &record.cmd {
-                FastCmd::Draw {
-                    binding: Some(b_arc),
-                    scalars,
-                    tables,
-                    heaps: (Some(h_slot), _),
-                    indirect,
-                    ..
-                } => (&**b_arc.get(t), scalars, tables, h_slot, indirect, false),
-                FastCmd::Dispatch { pso, scalars, tables, heaps: (Some(h_slot), _), indirect, .. } => {
-                    let Some(b) = &pso.get(t).binding else { return };
-                    (b, scalars, tables, h_slot, indirect, true)
-                }
-                _ => return,
-            };
-            if (!recorded || dispatch) && !super::textures::bake::is_heap_draw(b) {
-                return;
+    for (seg_list, _) in &l.done {
+        scan.visit_native_list(t, seg_list);
+    }
+    scan.visit_native_list(t, &l.list);
+    let mut visit_fast = |record: &FastRecording<Metal>| {
+        let (b, scalars, tables, h_slot, indirect, dispatch) = match &record.cmd {
+            FastCmd::Draw {
+                binding: Some(b_arc),
+                scalars,
+                tables,
+                heaps: (Some(h_slot), _),
+                indirect,
+                ..
+            } => (&**b_arc.get(t), scalars, tables, h_slot, indirect, false),
+            FastCmd::Dispatch { pso, scalars, tables, heaps: (Some(h_slot), _), indirect, .. } => {
+                let Some(b) = &pso.get(t).binding else { return };
+                (b, scalars, tables, h_slot, indirect, true)
             }
-            let heap = l.fast.heaps[*h_slot as usize].get(t);
-            root_scratch.clear();
-            let len = scalars.len().max(tables.len());
-            slots.clear();
-            for slot in 0..len {
-                if let Some(Some((th_slot, idx))) = tables.get(slot) {
-                    let th = l.fast.heaps[*th_slot as usize].get(t).clone();
-                    slots.push(slot);
-                    root_scratch.push(Root::Table(th, *idx));
-                } else if let Some(Some(r)) = scalars.get(slot) {
-                    slots.push(slot);
-                    root_scratch.push(r.clone());
-                }
-            }
-            let roots = slots.iter().copied().zip(root_scratch.iter());
-            if dispatch {
-                scan.visit_dispatch(t, b, heap, roots, *indirect);
-            } else {
-                scan.visit_draw(t, b, heap, roots, *indirect);
-            }
+            _ => return,
         };
-        if recorded {
-            let dispatches = super::textures::switch::on(super::textures::switch::BAKE_DISPATCH_SOURCES);
-            if dispatches {
-                l.fast.cmds.iter().for_each(visit_fast);
-            } else {
-                l.fast.bake_draws.iter().for_each(|&i| visit_fast(&l.fast.cmds[i]));
-            }
-        } else {
-            l.fast.cmds.iter().for_each(visit_fast);
+        if (!recorded || dispatch) && !super::textures::bake::is_heap_draw(b) {
+            return;
         }
-    });
+        let heap = l.fast.heaps[*h_slot as usize].get(t);
+        root_scratch.clear();
+        let len = scalars.len().max(tables.len());
+        slots.clear();
+        for slot in 0..len {
+            if let Some(Some((th_slot, idx))) = tables.get(slot) {
+                let th = l.fast.heaps[*th_slot as usize].get(t).clone();
+                slots.push(slot);
+                root_scratch.push(Root::Table(th, *idx));
+            } else if let Some(Some(r)) = scalars.get(slot) {
+                slots.push(slot);
+                root_scratch.push(r.clone());
+            }
+        }
+        let roots = slots.iter().copied().zip(root_scratch.iter());
+        if dispatch {
+            scan.visit_dispatch(t, b, heap, roots, *indirect);
+        } else {
+            scan.visit_draw(t, b, heap, roots, *indirect);
+        }
+    };
+    if recorded {
+        let dispatches = super::textures::switch::on(super::textures::switch::BAKE_DISPATCH_SOURCES);
+        if dispatches {
+            l.fast.cmds.iter().for_each(visit_fast);
+        } else {
+            l.fast.bake_draws.iter().for_each(|&i| visit_fast(&l.fast.cmds[i]));
+        }
+    } else {
+        l.fast.cmds.iter().for_each(visit_fast);
+    }
 }
 
 impl FastState<Metal> {
@@ -1157,17 +1199,39 @@ impl FastState<Metal> {
             scan.visit(reads, binding, h, roots, |_, _| {}, false);
         }
     }
+
+    /// Visits every bound resource/sampler table span across fast-recorded dispatches and draws
+    /// without touching `TITLE`, `Rc` refcounts, or backend objects.
+    pub(super) fn visit_table_spans(
+        &self,
+        mut f: impl FnMut(&super::list::NativeHeap<Metal>, usize, usize, Option<&Binding>),
+    ) {
+        let heap = |slot: u32| self.heaps[slot as usize].inner.as_deref().unwrap();
+        for record in &self.cmds {
+            let (tables, binding) = match &record.cmd {
+                FastCmd::Dispatch { pso, tables, .. } => {
+                    (tables, pso.inner.as_deref().and_then(|p| p.binding.as_ref()))
+                }
+                FastCmd::Draw { binding, tables, .. } => {
+                    (tables, binding.as_ref().and_then(|b| b.inner.as_deref()))
+                }
+                FastCmd::Ambient { .. } | FastCmd::ClearRtv { .. } | FastCmd::ClearDsv { .. } => {
+                    continue
+                }
+            };
+            for (slot, entry) in tables.iter().enumerate() {
+                if let Some((th_slot, at)) = entry {
+                    f(heap(*th_slot), slot, *at, binding);
+                }
+            }
+        }
+    }
 }
 
-/// Scans `lists` and any held segments for resource-table texture names without materialising
-/// or cloning `NativeList` segments.
-pub(super) fn keep_named_for_lists(
-    t: &mut MetalTitle,
+fn collect_named_tables(
+    t: &MetalTitle,
     lists: &glue::Lists,
-) -> FxSet<usize> {
-    if !t.names_wanted() {
-        return FxSet::default();
-    }
+) -> (Vec<std::rc::Rc<super::list::NativeHeap<Metal>>>, Vec<(usize, usize, usize)>) {
     let mut heaps = Vec::new();
     let mut tables = Vec::new();
     lists.each(|l| {
@@ -1195,6 +1259,21 @@ pub(super) fn keep_named_for_lists(
     for seg in t.held.segments() {
         t.host.collect_list_tables(seg, &mut heaps, &mut tables);
     }
+    (heaps, tables)
+}
+
+/// Scans `lists` and any held segments for resource-table texture names without materialising
+/// or cloning `NativeList` segments.
+pub(super) fn scan_named_for_lists(t: &MetalTitle, lists: &glue::Lists) -> FxSet<usize> {
+    let (heaps, tables) = collect_named_tables(t, lists);
+    t.host.resources_named_from(&heaps, tables)
+}
+
+pub(super) fn keep_named_for_lists(t: &mut MetalTitle, lists: &glue::Lists) -> FxSet<usize> {
+    if !t.names_wanted() {
+        return FxSet::default();
+    }
+    let (heaps, tables) = collect_named_tables(t, lists);
     t.keep_named_tables(&heaps, tables)
 }
 
@@ -1709,6 +1788,9 @@ pub(super) fn try_dispatch_mesh(
             }
             PublishedPipe::Refused(reason) => {
                 pipeline_trace::record(Work::Mesh, Skip::from_reason(reason), n);
+                if why::is_put_off(reason) {
+                    glue::put_off_draws(records);
+                }
                 MeshRefusal::NoPipeline
             }
             PublishedPipe::Skipped => {
@@ -1718,7 +1800,7 @@ pub(super) fn try_dispatch_mesh(
             PublishedPipe::Render { is_mesh: false, .. } | PublishedPipe::Compute { .. } => {
                 MeshRefusal::NoPipeline
             }
-            PublishedPipe::Guess => return false,
+            PublishedPipe::Guess | PublishedPipe::PutOff { .. } => return false,
         };
         for _ in 0..n {
             glue::refuse_mesh(failure, record.is_some());
@@ -1773,7 +1855,7 @@ fn resolve_fast_graphics(l: &MetalList, one: bool, records: u32) -> FastGraphics
             glue::dropped_for("a draw without a host render pipeline", "a compute pipeline");
             return FastGraphics::Dropped;
         }
-        PublishedPipe::Guess => return FastGraphics::Miss,
+        PublishedPipe::Guess | PublishedPipe::PutOff { .. } => return FastGraphics::Miss,
     };
     if is_mesh {
         glue::dropped("a draw of a mesh pipeline");
@@ -2665,5 +2747,27 @@ mod tests {
         glue::with_title(|_| {});
         crate::list::free_for_native_test(warm_list);
         crate::list::free_for_native_test(list);
+    }
+
+    #[test]
+    fn put_off_pipe_suppresses_fallbacks_for_the_rest_of_the_frame() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let startup = glue::with_title(|t| {
+            convert_pipe_at(t, &Pipe::Refused(why::PUT_OFF_COMPILE), None, 299)
+        })
+        .flatten();
+        assert!(startup.is_none(), "startup put-offs stay uncached");
+        let published = glue::with_title(|t| {
+            convert_pipe_at(t, &Pipe::Refused(why::PUT_OFF_COMPILE), None, 300)
+        })
+        .flatten()
+        .expect("world put-offs publish for the rest of the frame");
+        assert!(matches!(
+            resolve_put_off_at(published.clone(), 300),
+            Some(PublishedPipe::Refused(w)) if w == why::PUT_OFF_COMPILE
+        ));
+        assert!(resolve_put_off_at(published, 301).is_none());
     }
 }

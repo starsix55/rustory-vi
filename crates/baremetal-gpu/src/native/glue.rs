@@ -116,6 +116,7 @@ impl TitleGuard {
         self.drain(true);
         let mut elapsed = std::time::Duration::ZERO;
         if !std::thread::panicking()
+            && !matches!(self.kind, Metric::HoldSync)
             && REFRESH_DUE.swap(false, Ordering::AcqRel)
             && let Some(t) = self.guard.as_mut().and_then(|guard| guard.as_mut())
         {
@@ -184,13 +185,27 @@ impl Drop for TitleGuard {
     }
 }
 
+fn needs_deferred_drain(kind: Metric) -> bool {
+    matches!(
+        kind,
+        Metric::HoldSubmit
+            | Metric::HoldSync
+            | Metric::HoldTimer
+            | Metric::HoldMirror
+            | Metric::HoldResource
+            | Metric::HoldOther
+    )
+}
+
 fn lock(kind: Metric) -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
-    guard.drain(false);
+    if needs_deferred_drain(kind) {
+        guard.drain(false);
+    }
     guard
 }
 
@@ -243,12 +258,19 @@ enum DeferredOp {
     },
 }
 
-#[cfg(test)]
 impl DeferredOp {
-    fn handle(&self) -> u64 {
+    #[inline]
+    fn handle_raw(&self) -> u64 {
         match *self {
             Self::Created { handle, .. } | Self::Copied { handle, .. } => handle,
         }
+    }
+}
+
+#[cfg(test)]
+impl DeferredOp {
+    fn handle(&self) -> u64 {
+        self.handle_raw()
     }
 
     fn record(&self) -> [u8; 12] {
@@ -328,14 +350,14 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
     if queued.is_empty() {
         return;
     }
-    t.host.begin_mirror_scope();
     let check = raw_publish::checking();
-    // Filter stale deferred copies and extract realizations under one `view_records` lock.
-    let mut ready = Vec::with_capacity(queued.len());
-    {
+    // Fast unbatched diagnostic comparison path for BAREMETAL_RAW_HEAP_PUBLISH=check.
+    if check {
+        t.host.begin_mirror_scope();
+        let mut ready = Vec::with_capacity(queued.len());
         let mut views = None;
         for op in queued {
-            let candidate = check.then(|| raw_publish::candidate(&op)).flatten();
+            let candidate = raw_publish::candidate(&op);
             match op {
                 DeferredOp::Created { handle, record, realize, in_heap } => {
                     ready.push((handle, record, realize, in_heap, true, candidate));
@@ -344,30 +366,178 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                     if in_heap && !t.host.slot_matches(handle, record) {
                         continue;
                     }
-                    let views = views.get_or_insert_with(crate::descriptor::view_records);
-                    let realize = views
-                        .get(record)
-                        .ok()
-                        .map(|v| crate::descriptor::view_realize(&v))
-                        .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+                    let realize = if crate::descriptor::might_name_resource(record) {
+                        crate::descriptor::with_record_cached(&mut views, record, |v| {
+                            v.ok()
+                                .map(crate::descriptor::view_realize)
+                                .unwrap_or(crate::descriptor::CreatedRealize::Nothing)
+                        })
+                    } else {
+                        crate::descriptor::CreatedRealize::Nothing
+                    };
                     ready.push((handle, record, realize, in_heap, false, candidate));
                 }
             }
         }
-    }
-    for (handle, record, realize, in_heap, placement, candidate) in ready {
-        apply_realize(t, realize, placement);
-        if in_heap {
-            if placement {
-                mirror_slot_expected(t, handle, Some(record));
-            } else if let Err(e) = t.host.mirror_verified(handle, record) {
-                mirror_slot_log_err(handle, &e);
+        for (handle, record, realize, in_heap, placement, candidate) in ready {
+            apply_realize(t, realize, placement);
+            if in_heap {
+                if let Some((heap, _)) = t.host.heap_at(handle) {
+                    t.host.note_deferred_heap(heap.start);
+                }
+                if placement {
+                    mirror_slot_expected(t, handle, Some(record));
+                } else if let Err(e) = t.host.mirror_verified(handle, record) {
+                    mirror_slot_log_err(handle, &e);
+                }
+            }
+            if let Some((handle, record)) = candidate {
+                raw_publish::compare(t, handle, record);
             }
         }
-        if let Some((handle, record)) = candidate {
-            raw_publish::compare(t, handle, record);
+        return;
+    }
+
+    // Single reverse pass: collapse overwritten heap writes, resolve heaps via 1-entry cache,
+    // verify live records once, and extract only texture realizations that may create/update resources.
+    struct ReadyOp {
+        realize: crate::descriptor::CreatedRealize,
+        placement: bool,
+        heap_slot: Option<(usize, usize, [u8; 12])>,
+    }
+    let mut heaps = Vec::new();
+    let mut last_heap = None;
+    let mut ready = Vec::with_capacity(queued.len());
+    let mut any_in_heap = false;
+    {
+        let mut seen = if queued.len() > 1 {
+            let mut s = super::FxSet::default();
+            s.reserve(queued.len());
+            Some(s)
+        } else {
+            None
+        };
+        let mut views = None;
+        let check_object = t.needs_realize_any();
+        for op in queued.into_iter().rev() {
+            let first_seen = seen.as_mut().is_none_or(|s| s.insert(op.handle_raw()));
+            match op {
+                DeferredOp::Created { handle, record, realize, in_heap } => {
+                    let keep_heap = first_seen && in_heap;
+                    if !keep_heap && matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
+                        continue;
+                    }
+                    let heap_slot = if keep_heap
+                        && let Some((heap_idx, index, readable)) =
+                            t.host.cached_heap_at(handle, &mut heaps, &mut last_heap)
+                    {
+                        let live = super::host::NativeHost::<baremetal_metal::metal::Metal>::read_live_record(handle, readable);
+                        (live == record).then_some((heap_idx, index, record))
+                    } else {
+                        None
+                    };
+                    if heap_slot.is_some() || !matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
+                        any_in_heap |= heap_slot.is_some();
+                        ready.push(ReadyOp { realize, placement: true, heap_slot });
+                    }
+                }
+                DeferredOp::Copied { handle, record, in_heap } => {
+                    if !first_seen && in_heap {
+                        continue;
+                    }
+                    if !in_heap && !crate::descriptor::might_name_resource(record) {
+                        continue;
+                    }
+                    let heap_slot = if in_heap {
+                        let Some((heap_idx, index, readable)) =
+                            t.host.cached_heap_at(handle, &mut heaps, &mut last_heap)
+                        else {
+                            continue;
+                        };
+                        let live = super::host::NativeHost::<baremetal_metal::metal::Metal>::read_live_record(handle, readable);
+                        if live != record {
+                            continue;
+                        }
+                        Some((heap_idx, index, record))
+                    } else {
+                        None
+                    };
+                    let realize = if crate::descriptor::might_name_resource(record)
+                        && (check_object || !in_heap || crate::descriptor::might_be_placed_or_table(record))
+                    {
+                        crate::descriptor::with_record_cached(&mut views, record, |v| match v {
+                            Ok(v) => crate::descriptor::view_realize(v),
+                            Err(_) => crate::descriptor::CreatedRealize::Nothing,
+                        })
+                    } else {
+                        crate::descriptor::CreatedRealize::Nothing
+                    };
+                    if heap_slot.is_some() || !matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
+                        any_in_heap |= heap_slot.is_some();
+                        ready.push(ReadyOp { realize, placement: false, heap_slot });
+                    }
+                }
+            }
         }
     }
+    if ready.is_empty() {
+        return;
+    }
+    if any_in_heap {
+        t.host.begin_mirror_scope();
+        for h in &heaps {
+            t.host.note_deferred_heap(h.0);
+        }
+    }
+
+    // Iterate `ready.into_iter().rev()` to restore original submission order while batching
+    // consecutive non-realizing heap mirrors through `run_quick` + `write_raw_batch`.
+    let mut batch_heap: Option<usize> = None;
+    let mut batch_entries: Vec<(usize, [u8; 12])> = Vec::new();
+    let mut pre_views: super::FxMap<usize, crate::descriptor::View> = super::FxMap::default();
+    let mut views_buf = Vec::new();
+    let flush_batch = |t: &MetalTitle,
+                       batch_heap: &mut Option<usize>,
+                       batch_entries: &mut Vec<(usize, [u8; 12])>,
+                       pre_views: &mut super::FxMap<usize, crate::descriptor::View>,
+                       views_buf: &mut Vec<(usize, crate::descriptor::View)>| {
+        if let Some(hi) = batch_heap.take()
+            && !batch_entries.is_empty()
+        {
+            t.host.mirror_deferred_heap_run(
+                &heaps[hi].3,
+                batch_entries,
+                pre_views,
+                views_buf,
+                &mut |h, e| {
+                    mirror_slot_log_err(h, e);
+                },
+            );
+            batch_entries.clear();
+            pre_views.clear();
+        }
+    };
+    for item in ready.into_iter().rev() {
+        let active_realize = match &item.realize {
+            crate::descriptor::CreatedRealize::Nothing => false,
+            crate::descriptor::CreatedRealize::Object(r) => t.needs_realize(*r),
+            crate::descriptor::CreatedRealize::Placed(addr, res) => {
+                t.needs_placed_realize(*addr, res, item.placement)
+            }
+        };
+        if active_realize {
+            flush_batch(t, &mut batch_heap, &mut batch_entries, &mut pre_views, &mut views_buf);
+            apply_realize(t, item.realize, item.placement);
+        }
+        if let Some((hi, index, record)) = item.heap_slot {
+            if batch_heap != Some(hi) {
+                flush_batch(t, &mut batch_heap, &mut batch_entries, &mut pre_views, &mut views_buf);
+                batch_heap = Some(hi);
+            }
+            batch_entries.push((index, record));
+        }
+    }
+    flush_batch(t, &mut batch_heap, &mut batch_entries, &mut pre_views, &mut views_buf);
 }
 
 fn drain_deferred(guard: &mut TitleGuard) {
@@ -391,7 +561,9 @@ fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
     let mut guard = TitleGuard { guard: Some(guard), held, kind, drained: 0 };
     guard.drain(true);
-    guard.drain(false);
+    if needs_deferred_drain(kind) {
+        guard.drain(false);
+    }
     Some(guard)
 }
 
@@ -601,9 +773,7 @@ fn refresh(t: &mut MetalTitle) {
     // The 8 ms completion fallback is already slower than the periodic timer.
     // Keep its retry cadence even when a submit has announced a handoff.
     if !super::timer_wake::coalesce_pump()
-        || t.timer_should_pump(
-            !super::timer_wake::enabled() && super::timer_wake::SubmitHandoff::imminent(),
-        )
+        || t.timer_should_pump(super::timer_wake::SubmitHandoff::imminent())
     {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
@@ -1192,6 +1362,7 @@ fn submit_now(
         segments
     };
     let mut named = Default::default();
+    let mut remirror_snap = None;
     if unlocked {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("BAREMETAL_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
@@ -1204,6 +1375,7 @@ fn submit_now(
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let prepared_bake = super::packet_prep_bake::prepare(lists);
+        handoff.arm();
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
             texture_readers = t.texture_upload_readers();
@@ -1211,10 +1383,7 @@ fn submit_now(
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                {
-                    let _tables = Timer::new(Metric::SyncNamedTables);
-                    named = super::list_local::keep_named_for_lists(t, lists);
-                }
+                named = t.keep_submission_names(lists);
                 if !super::packet_prep_bake::apply(t, lists, prepared_bake) {
                     super::list_local::keep_heap_draw_sources_for_lists(t, lists);
                 }
@@ -1251,6 +1420,7 @@ fn submit_now(
                 t.sync_jobs()
             };
             if jobs.is_empty() && probes.is_none() {
+                remirror_snap = super::packet_prep_remirror::snapshot(t);
                 handoff.arm();
             }
             jobs
@@ -1266,13 +1436,19 @@ fn submit_now(
             drop(timer);
             let extra = with_title_kind(Metric::HoldSync, |t| {
                 let _t = Timer::new(Metric::SyncApplyProbes);
-                t.apply_probes(results)
+                let extra = t.apply_probes(results);
+                if jobs.is_empty() && extra.is_empty() {
+                    remirror_snap = super::packet_prep_remirror::snapshot(t);
+                }
+                extra
             })
             .unwrap_or_default();
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
-        for batch in super::textures::batches(jobs) {
+        let batches = super::textures::batches(jobs);
+        let batch_count = batches.len();
+        for (bi, batch) in batches.into_iter().enumerate() {
             // Without the lock: the title's other threads go on recording.
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
@@ -1283,11 +1459,16 @@ fn submit_now(
             }
             with_title_kind(Metric::HoldSync, |t| {
                 let _t = Timer::new(Metric::SyncUpload);
-                super::submit_timing::sync_apply(t, prepared)
+                let out = super::submit_timing::sync_apply(t, prepared);
+                if bi + 1 == batch_count {
+                    remirror_snap = super::packet_prep_remirror::snapshot(t);
+                }
+                out
             });
         }
     }
     let mut packets = super::packet_prep::prepare_lists(lists);
+    let prepared_remirror = remirror_snap.and_then(|snap| super::packet_prep_remirror::prepare(lists, snap));
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
@@ -1320,12 +1501,14 @@ fn submit_now(
         for (list, _) in &mut segments {
             list.frame_leases.extend_from_slice(frame);
         }
+        t.host.set_prepared_remirror(prepared_remirror);
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
             t.submit(queue as usize, segments);
         }
-        t.let_named_go(named);
+        t.host.clear_prepared_remirror();
+        t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
         // interval, so the title's first store into each is seen.
         if super::descriptor_trace::sites() {
@@ -1363,6 +1546,16 @@ pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
+        if !t.held.is_empty() && DEFERRED_ANY.load(Ordering::Acquire) {
+            let queued = take_deferred();
+            if !queued.is_empty() {
+                let started = frame_time::start();
+                apply_deferred(t, queued);
+                if let Some(started) = started {
+                    frame_time::count(Metric::DrainDeferred, started.elapsed().as_nanos() as u64);
+                }
+            }
+        }
         t.pump();
         let value = t.fence_value(fence as usize, initial);
         crate::fence::sync_host(fence, value);
@@ -3026,11 +3219,11 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
         };
         let in_heap = heap_defined(handle);
         if placement {
-            let realize = crate::descriptor::view_records()
-                .get(record)
-                .ok()
-                .map(|v| crate::descriptor::view_realize(&v))
-                .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+            let realize = crate::descriptor::with_record(record, |v| {
+                v.ok()
+                    .map(crate::descriptor::view_realize)
+                    .unwrap_or(crate::descriptor::CreatedRealize::Nothing)
+            });
             if !in_heap && matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
                 return;
             }
@@ -3199,6 +3392,36 @@ pub(crate) fn barrier(this: This) {
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
 /// `one`: a rectangle list's variant for instances of one rectangle ([`state::Graphics::one_rect`]).
+const BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn has_bake_pixel(stages: &[(&'static str, Arc<crate::pipeline::Shader>)]) -> bool {
+    stages.iter().any(|(stage, s)| *stage == "pixel" && super::shaders::is_bake_pixel_hash(&s.hash))
+}
+
+fn translation_drop_key(
+    stages: &[(&'static str, Arc<crate::pipeline::Shader>)],
+    rect: bool,
+    integer: u32,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(rect)]);
+    h.update(&integer.to_le_bytes());
+    for (stage, s) in stages {
+        h.update(stage.as_bytes());
+        h.update(&s.digest);
+    }
+    *h.finalize().as_bytes()
+}
+
+fn guessed_drop_key(g: &Guessed<Metal>, rect: bool) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"guess");
+    h.update(&[u8::from(rect)]);
+    h.update(&g.vs_source.digest);
+    h.update(g.name.as_bytes());
+    *h.finalize().as_bytes()
+}
+
 fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool, one: bool) -> Pipe<Metal> {
     pipe_lookup(t, key, targets, rect, one, false)
 }
@@ -3225,35 +3448,61 @@ fn pipe_lookup(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bo
         t.pipelines.insert(key, made.clone());
         return made;
     }
+    let native = crate::pipeline::native_stages(key as This);
+    let bake = native.as_ref().is_some_and(|(stages, _)| has_bake_pixel(stages));
+    let tkey = native.as_ref().map(|(stages, _)| translation_drop_key(stages, rect, 0));
+    let crashed = frame_spent_by_crash();
+    let redrop = !bake && tkey.as_ref().is_some_and(|k| t.was_translation_dropped(k));
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
     // not translated yet is put off: its work is dropped this time (not cached, so a later draw
-    // makes it), and its shaders go to the front of the prewarm pool.
+    // makes it), and its shaders go to the front of the prewarm pool. Never drop one-time bake
+    // shaders or pipelines that have already been dropped once.
     let left = frame_left();
     // The first lookup already admitted this pipeline's preparation under the frame's budget.
-    if !resuming_mesh && left.is_zero()
-        && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
+    if !resuming_mesh && !bake && !redrop && left.is_zero()
+        && let Some((stages, graphics)) = native
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
+        if let Some(k) = tkey {
+            t.mark_translation_dropped(k);
+        }
+        let console = graphics.as_ref().is_some_and(|g| !g.names_targets());
         defer_translations(stages.iter().map(|(_, shader)| shader));
-        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        let made = Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        if rect {
+            super::list_local::publish_rect_pipe(t, key, targets, one, &made);
+        } else if console {
+            super::list_local::publish_console_pipe(t, key, targets, &made);
+        } else {
+            super::list_local::publish_direct_pipe(t, key, &made);
+        }
+        return made;
     }
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
-    t.compile_wait = compile_wait(t);
+    let budget_wait = if bake || (redrop && !crashed) { BAKE_WAIT } else { compile_wait(t) };
+    t.set_budget_wait(budget_wait, crashed);
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, rect, one);
-    if t.shaders.put_off != put_off || baremetal_metal::metal::render_compile_wait_pending() {
+    let was_put_off = t.shaders.put_off != put_off;
+    if baremetal_metal::metal::render_compile_wait_pending() {
         return made;
     }
     if rect {
         super::list_local::publish_rect_pipe(t, key, targets, one, &made);
-        t.rect_pipes.insert((key, targets.clone(), one), made.clone());
+        if !was_put_off {
+            t.rect_pipes.insert((key, targets.clone(), one), made.clone());
+        }
     } else if console {
         super::list_local::publish_console_pipe(t, key, targets, &made);
-        t.console_pipes.insert(console_key, made.clone());
+        if !was_put_off {
+            t.console_pipes.insert(console_key, made.clone());
+        }
     } else {
         super::list_local::publish_direct_pipe(t, key, &made);
-        t.pipelines.insert(key, made.clone());
+        if !was_put_off {
+            t.pipelines.insert(key, made.clone());
+        }
     }
     made
 }
@@ -3952,6 +4201,10 @@ static DROP_TOTALS: Mutex<Vec<(&'static str, &'static str, u64)>> = Mutex::new(V
 /// in `no_pipeline`: `no_pipeline - put_off` is what refusals cost.
 static PUT_OFF_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+pub(super) fn put_off_draws(n: u64) {
+    PUT_OFF_DRAWS.fetch_add(n, Ordering::Relaxed);
+}
+
 /// [`dropped`] work `what` whose pipeline is missing for reason `why` (a [`why`] constant):
 /// warned the first time for each pair, and counted by pair.
 pub(super) fn dropped_for(what: &'static str, why: &'static str) {
@@ -4110,17 +4363,34 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         return p.clone();
     }
     let builder = crate::pipeline::is_builder(key as This);
+    let thread_key = crate::pipeline::compute_shader(key as This)
+        .map(|s| translation_drop_key(&[("threads", s)], false, 1));
+    let crashed = frame_spent_by_crash();
+    let redrop = !builder && thread_key.as_ref().is_some_and(|k| t.was_translation_dropped(k));
     if !builder
+        && !redrop
         && frame_left().is_zero()
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
     {
+        if let Some(k) = thread_key {
+            t.mark_translation_dropped(k);
+        }
         put_off(format!("{} threads", s.hash), move || drop(s.native_threads_shader()));
-        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        let made = Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        super::list_local::publish_thread_pipe(t, key, &made);
+        return made;
     }
     let (hash, shader) = crate::pipeline::native_threads(key as This);
     let name = format!("compute {hash} by thread counts");
-    t.compile_wait = if builder { BUILDER_WAIT } else { compile_wait(t) };
+    let wait = if builder {
+        BUILDER_WAIT
+    } else if redrop && !crashed {
+        BAKE_WAIT
+    } else {
+        compile_wait(t)
+    };
+    t.set_budget_wait(wait, crashed);
     let put_off = t.shaders.put_off;
     let made = match shader {
         Ok(cs) => t.compute_pipe(&cs, &name),
@@ -4135,8 +4405,8 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
         t.thread_pipes.insert(key, made.clone());
         return made;
     }
+    super::list_local::publish_thread_pipe(t, key, &made);
     if t.shaders.put_off == put_off {
-        super::list_local::publish_thread_pipe(t, key, &made);
         t.thread_pipes.insert(key, made.clone());
     }
     made
@@ -4151,6 +4421,10 @@ fn make_host_pipe(
     if stages.is_empty() && graphics.as_ref().is_some_and(|g| g.is_guessed()) {
         return Pipe::Skipped;
     }
+    let bake = has_bake_pixel(&stages);
+    let crashed = frame_spent_by_crash();
+    let base_key = translation_drop_key(&stages, rect, 0);
+    let base_redrop = !bake && t.was_translation_dropped(&base_key);
     let name = stages
         .iter()
         .map(|(stage, s)| format!("{stage} {}", s.hash))
@@ -4163,7 +4437,8 @@ fn make_host_pipe(
         }
         let pixel_arc = stages.iter().find(|s| s.0 == "pixel").map(|s| Arc::clone(&s.1));
         let pixel = pixel_arc.as_deref();
-        if frame_left().is_zero() && !mesh.linked_ready(pixel) {
+        if !bake && !base_redrop && frame_left().is_zero() && !mesh.linked_ready(pixel) {
+            t.mark_translation_dropped(base_key);
             let mesh = Arc::clone(mesh);
             let label = match &pixel_arc {
                 Some(p) => format!("{} {} linked", mesh.hash, p.hash),
@@ -4174,6 +4449,9 @@ fn make_host_pipe(
             });
             t.shaders.put_off += 1;
             return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        }
+        if (bake || base_redrop) && !crashed {
+            t.set_budget_wait(t.compile_wait.max(BAKE_WAIT), false);
         }
         return match (graphics.as_ref(), mesh.native_linked(pixel)) {
             // Use the source mesh identity for the once-per-shader output-limit warning,
@@ -4199,10 +4477,13 @@ fn make_host_pipe(
     // A pixel shader drawing into integer targets is translated for them (Metal refuses a float
     // output for an integer attachment).
     let integer = graphics.as_ref().and_then(|g| g.color_formats().ok()).map_or(0, |c| super::shaders::integer_targets(&c));
+    let int_key = translation_drop_key(&stages, rect, u32::from(integer));
+    let stage_redrop = base_redrop || (!bake && t.was_translation_dropped(&int_key));
     let mut hosts = Vec::new();
     for (stage, shader) in &stages {
         let rectangle = rect && *stage == "vertex" && graphics.as_ref().is_some_and(|g| !g.is_guessed());
-        if rectangle && frame_left().is_zero() && !shader.rect_ready() {
+        if !bake && !stage_redrop && rectangle && frame_left().is_zero() && !shader.rect_ready() {
+            t.mark_translation_dropped(int_key);
             let shader = shader.clone();
             put_off(format!("{} rect", shader.hash), move || { let _ = shader.native_rect(); });
             t.shaders.put_off += 1;
@@ -4211,7 +4492,8 @@ fn make_host_pipe(
         let made = (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned);
         let made = match made {
             Ok(_) if *stage == "pixel" && integer != 0 => {
-                if frame_left().is_zero() && !shader.targets_cached(integer) {
+                if !bake && !stage_redrop && frame_left().is_zero() && !shader.targets_cached(integer) {
+                    t.mark_translation_dropped(int_key);
                     let s = shader.clone();
                     put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
                     // Counted as put off, so `pipe` does not keep the refusal.
@@ -4230,6 +4512,9 @@ fn make_host_pipe(
             }
         }
     }
+    if (bake || stage_redrop) && !crashed {
+        t.set_budget_wait(t.compile_wait.max(BAKE_WAIT), false);
+    }
     let find = |stage: &str| hosts.iter().find(|h| h.0 == stage).map(|h| &*h.1);
     match graphics {
         None => match find("compute") {
@@ -4244,6 +4529,7 @@ fn make_host_pipe(
                 name,
                 state: g.clone(),
                 made: Default::default(),
+                pending: Default::default(),
             })),
             None => Pipe::Refused(why::NO_VERTEX),
         },
@@ -4509,10 +4795,19 @@ fn with_compute_dispatch(
         } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
             .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
         {
+            let kind_tag = match kind {
+                ComputeDispatch::Groups => ("compute", 0),
+                ComputeDispatch::Threads => ("threads", 1),
+            };
+            let tkey = translation_drop_key(&[(kind_tag.0, Arc::clone(&shader))], false, kind_tag.1);
             // The BVH builder must run each stage, including when the frame is out of budget.
-            if crate::pipeline::is_builder(l.pipeline as This) || !frame_left().is_zero() {
+            if crate::pipeline::is_builder(l.pipeline as This)
+                || t.was_translation_dropped(&tkey)
+                || !frame_left().is_zero()
+            {
                 return Some(shader);
             }
+            t.mark_translation_dropped(tkey);
             match kind {
                 ComputeDispatch::Groups => defer_translations([&shader]),
                 ComputeDispatch::Threads => {
@@ -4521,7 +4816,12 @@ fn with_compute_dispatch(
                     });
                 }
             }
-            Pipe::Refused(why::PUT_OFF_TRANSLATION)
+            let made = Pipe::Refused(why::PUT_OFF_TRANSLATION);
+            match kind {
+                ComputeDispatch::Groups => super::list_local::publish_direct_pipe(t, l.pipeline, &made),
+                ComputeDispatch::Threads => super::list_local::publish_thread_pipe(t, l.pipeline, &made),
+            }
+            made
         } else {
             match kind {
                 ComputeDispatch::Groups => pipe(t, l.pipeline, &TargetFormats::default(), false, false),
@@ -5050,13 +5350,13 @@ static FLOW_DRAW_TEXTURES: Mutex<Vec<FlowTexture>> = Mutex::new(Vec::new());
 /// `BAREMETAL_TRACE_FLOW_DUMP=<hash>,<hash>`: for these shaders, the words (at most 96) of every
 /// buffer of `limit` bytes or fewer they name, as title memory has them when the dispatch or
 /// draw is recorded (constants the title's CPU wrote).
-fn flow_buffer_words(hashes: &[String], views: &[String], limit: u64) {
+fn flow_buffer_words(hashes: &[String], views: &[String], limit: u64) -> bool {
     static DUMP: OnceLock<Vec<String>> = OnceLock::new();
     let dump = DUMP.get_or_init(|| {
         std::env::var("BAREMETAL_TRACE_FLOW_DUMP").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default()
     });
     if !hashes.iter().any(|h| dump.iter().any(|d| h.ends_with(d.as_str()))) {
-        return;
+        return false;
     }
     for v in views {
         let mut parts = v.split(' ');
@@ -5073,6 +5373,7 @@ fn flow_buffer_words(hashes: &[String], views: &[String], limit: u64) {
             tracing::info!(shader = ?hashes, view = name, at = format!("{at:#x}"), words = words.join(" "), "flow: buffer words");
         }
     }
+    true
 }
 
 /// `BAREMETAL_TRACE_FLOW` with `BAREMETAL_TRACE_FLOW_DRAWS=1`: every draw the capture records into
@@ -5128,10 +5429,15 @@ fn trace_flow_draw(t: &MetalTitle, l: &MetalList, state: &str, how: &str) {
     tracing::info!(seq, pipeline = ?hashes, state, how, topology = l.topology, ?targets, depth_target = ?l.targets.depth, ?views, "flow: draw");
     // The constants of the first few draws of the shaders `BAREMETAL_TRACE_FLOW_DUMP` names.
     static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if DUMPED.load(Ordering::Relaxed) < 6 {
-        let constants: Vec<String> = views.iter().filter(|v| v.starts_with('c')).cloned().collect();
-        flow_buffer_words(&hashes, &constants, 0x1000);
-        DUMPED.fetch_add(1, Ordering::Relaxed);
+    if DUMPED.load(Ordering::Relaxed) < 12 {
+        let constants: Vec<String> = views
+            .iter()
+            .filter(|v| (v.starts_with('c') || v.starts_with('s')) && !v.contains(" tex "))
+            .cloned()
+            .collect();
+        if flow_buffer_words(&hashes, &constants, 0x10000) {
+            DUMPED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -5272,6 +5578,11 @@ fn flow_late_draw_textures(after: u32) {
             if after == 1 && depth == 1 && matches!(info.format, 10) && w * h > 1 << 16 {
                 tracing::info!(key = format!("{key:#x}"), w, h, grid = ?texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0)), "flow: late draw texture where not zero");
             }
+            if after == 1 && depth == 1 && (w == 853 || w == 426 || w == 427) {
+                if let Ok(dir) = std::env::var("BAREMETAL_TRACE_FLOW_IMAGES") {
+                    let _ = std::fs::write(format!("{dir}/raw_a{:x}_f{}_{w}x{h}.bin", info.address, info.format), &raw);
+                }
+            }
         }
         if after == 1 {
             for (key, plane, tex, [w, h, bpp]) in t.host.twin_planes() {
@@ -5316,6 +5627,10 @@ fn flow_late_draw_textures(after: u32) {
                 let mut raw = vec![0u8; texels * bpp];
                 baremetal_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
                 tracing::info!(seq, what, format, w, h, depth = format!("depth {depth}"), stats = texel_stats(&raw, bpp), hdr_max = ?hdr_max(format, &raw, bpp), not_finite = ?not_finite(format, &raw, bpp), grid = ?(depth == 1).then(|| texel_grid(w, h, |i| raw[i * bpp..][..bpp].iter().any(|&b| b != 0))), "flow: target as the GPU had it");
+                if let Ok(dir) = std::env::var("BAREMETAL_TRACE_FLOW_IMAGES") {
+                    let safe_what: String = what.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                    let _ = std::fs::write(format!("{dir}/snap_s{seq}_f{format}_{w}x{h}_{safe_what}.bin"), &raw);
+                }
             }
         }
     });
@@ -5980,18 +6295,48 @@ pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[Vertex
 /// The host pipeline of a guessed pipeline for the targets and vertex buffers the list has bound.
 fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one: bool) -> Pipe<Metal> {
     let key = (l.strides.clone(), rect);
-    if let Some(p) = g.made.borrow().get(&key) {
-        super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, p);
-        return p.clone();
+    let cached = g.made.borrow().get(&key).cloned();
+    if let Some(p) = cached {
+        super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, &p);
+        return p;
+    }
+    let bake = super::shaders::is_bake_pixel_name(&g.name);
+    let tkey = guessed_drop_key(g, rect);
+    let crashed = frame_spent_by_crash();
+    let redrop = !bake && t.was_translation_dropped(&tkey);
+    let budget_wait = if bake || (redrop && !crashed) { BAKE_WAIT } else { compile_wait(t) };
+    let pkey = (key.clone(), l.targets.clone());
+    let pending = g.pending.borrow().get(&pkey).cloned();
+    if let Some(pg) = pending {
+        let vs = pg.vs.as_deref().unwrap_or(&g.vs);
+        t.set_budget_wait(budget_wait, crashed);
+        let put_off = t.shaders.put_off;
+        let made = t.render_pipe_keyed(pg.render_key, vs, g.ps.as_deref(), &pg.state, &g.name);
+        let wait_pending = baremetal_metal::metal::render_compile_wait_pending();
+        if !wait_pending {
+            super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, &made);
+        }
+        if t.shaders.put_off == put_off && !wait_pending {
+            g.pending.borrow_mut().remove(&pkey);
+            tracing::info!(name = %g.name, reads = ?pg.reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");
+            if tracing_targets() {
+                tracing::info!(name = %g.name, state = ?pg.state, depth_test = ?pg.state.depth_test(), stencil = ?pg.state.stencil(), cull = ?pg.state.cull(), color = ?pg.state.color_state(), "guessed pipeline state");
+            }
+            g.made.borrow_mut().insert(key, made.clone());
+        }
+        return made;
     }
     // As in `pipe`: past the frame's budget, a translation not made yet goes to a worker and the
     // draw is dropped this time (nothing is cached; the worker's result is, on disk or in the
-    // shader).
-    let spent = frame_left().is_zero();
+    // shader). Never drop one-time bake shaders or guessed draws already dropped once.
+    let spent = !bake && !redrop && frame_left().is_zero();
     if spent && rect && !g.vs_source.rect_ready() {
+        t.mark_translation_dropped(tkey);
         let s = g.vs_source.clone();
         put_off(format!("{} rect", s.hash), move || drop(s.native_rect()));
-        return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        let made = Pipe::Refused(why::PUT_OFF_TRANSLATION);
+        super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, &made);
+        return made;
     }
     let rect_vs = if rect {
         match g.vs_source.native_rect() {
@@ -6026,9 +6371,12 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
             }
         }
         if spent && !g.vs_source.extra_cached(rect, extra, copy, reads) {
+            t.mark_translation_dropped(tkey);
             let s = g.vs_source.clone();
             put_off(format!("{} {rect} {extra} {copy:?} {reads:?}", s.hash), move || drop(s.translate_extra(rect, extra, copy, reads)));
-            return Pipe::Refused(why::PUT_OFF_TRANSLATION);
+            let made = Pipe::Refused(why::PUT_OFF_TRANSLATION);
+            super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, &made);
+            return made;
         }
         match g.vs_source.translate_extra(rect, extra, copy, reads) {
             Ok(h) => Some(h),
@@ -6043,17 +6391,31 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
     let vs = widened.as_deref().unwrap_or(base_vs);
     let reads = super::state::vertex_inputs(&vs.dxil).unwrap_or_default();
     let state = g.state.for_draw(l.targets.color.clone(), l.targets.depth, l.strides.clone(), &reads, rect);
-    t.compile_wait = compile_wait(t);
+    let rkey = super::shaders::render_key_of(vs, &[], g.ps.as_deref(), &state);
+    t.set_budget_wait(budget_wait, crashed);
     let put_off = t.shaders.put_off;
-    let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
+    let made = t.render_pipe_keyed(rkey, vs, g.ps.as_deref(), &state, &g.name);
+    let wait_pending = baremetal_metal::metal::render_compile_wait_pending();
+    if !wait_pending {
+        super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, &made);
+    }
     // Put off, it is asked for again at every draw until Metal has made it: logged once made.
-    if t.shaders.put_off == put_off {
+    if t.shaders.put_off == put_off && !wait_pending {
         tracing::info!(name = %g.name, ?reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");
         if tracing_targets() {
             tracing::info!(name = %g.name, ?state, depth_test = ?state.depth_test(), stencil = ?state.stencil(), cull = ?state.cull(), color = ?state.color_state(), "guessed pipeline state");
         }
-        super::list_local::publish_guessed_pipe(t, l.pipeline, &l.targets, &l.strides, rect, one, &made);
         g.made.borrow_mut().insert(key, made.clone());
+    } else {
+        g.pending.borrow_mut().insert(
+            pkey,
+            super::title::PendingGuess {
+                vs: widened.or(rect_vs),
+                state,
+                reads,
+                render_key: rkey,
+            },
+        );
     }
     made
 }
@@ -7536,4 +7898,598 @@ fn a_list_executed_again_resubmits_its_kept_recording() {
     // Recorded anew after a reset: the old recording is given back to be retired.
     let (_, replaced) = kept.store(vec![(1, Some("again"))]);
     assert_eq!(replaced, vec!["draws"]);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn profile_stage2_remirror_and_deferred() {
+    use super::list::{Binding, Root};
+    use super::memory::{PoolInfo, PoolObserver};
+    use baremetal_backend::resources::{HeapKind, TexDim, TextureDesc};
+    use baremetal_metal::mem::Alias;
+    use baremetal_metal::metal::Metal;
+
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let mut t = MetalTitle::new(metal, Arc::new(super::memory::PoolTable::default()));
+    let backing = Alias::new(4 * 1024 * 1024).unwrap();
+    let pool = PoolInfo {
+        id: 92_001,
+        base: backing.primary as usize,
+        len: backing.len,
+        memory_entry: None,
+    };
+    t.host.memory().pool_created(&pool);
+    t.host.memory().mapped(backing.alias as usize, backing.len, &pool, 0);
+    let addr = backing.alias as u64;
+
+    // Register ~2,000 resources + 20 textures to match world-scale `resources` HashMap & `mirror_cache` (~12,000 entries).
+    const BUF_COUNT: usize = 1024;
+    const TEX_COUNT: usize = 64;
+    for i in 0..BUF_COUNT {
+        t.host.register_buffer(0x5e00_0000 + i, addr + ((i as u64) & 63) * 4096, 65536);
+    }
+    let tex = t
+        .host
+        .texture(&TextureDesc {
+            dim: TexDim::D2,
+            depth_or_layers: 1,
+            mips: 4,
+            ..TextureDesc::d2(baremetal_backend::resources::Format::Rgba8Unorm, 64, 64)
+        })
+        .unwrap();
+    for i in 0..TEX_COUNT {
+        t.host.register_texture(0x5e10_0000 + i, &tex);
+    }
+
+    // Main heap (~65,536 slots) + dummy extra heaps (like real GTA6 multi-heap list for `heap_at`).
+    const SLOTS: usize = 65_536;
+    let mut raw_heap_mem = vec![[0u32; 8]; SLOTS];
+    let heap_start = raw_heap_mem.as_mut_ptr() as u64;
+    let mut extra_heaps_mem = vec![[0u32; 8]; 32];
+    for e in 0..16u64 {
+        let h = extra_heaps_mem.as_mut_ptr() as u64 + e * 64;
+        t.host.heap(HeapKind::Resource, h, 2).unwrap();
+    }
+    let heap = t.host.heap(HeapKind::Resource, heap_start, SLOTS).unwrap();
+    // Note: keep default `Records::Title` (not Owned) like title-allocated shader-visible heaps!
+    let extra_writes = if heap.writes.get().is_none() {
+        let r = baremetal_core::desc_writes::register(heap_start, heap_start + (SLOTS * 32) as u64);
+        heap.writes.set(r);
+        r
+    } else {
+        None
+    };
+
+    // Populate ~12,000 distinct cached Image/Typed/Null + Buffer/Constant/Foreign records.
+    let mut srv_tex = [0u32; 10];
+    srv_tex[0] = 28; // Rgba8Unorm
+    srv_tex[1] = 4; // Texture2D
+    srv_tex[2] = 5768;
+    let mut typed_desc = [0u32; 10];
+    typed_desc[0] = 28;
+    typed_desc[1] = 1; // BUFFER
+    typed_desc[2] = 5768;
+    typed_desc[6] = 64;
+    typed_desc[7] = 4;
+
+    const POOL_RECORDS: usize = 4096;
+    let mut records_pool: Vec<[u8; 12]> = Vec::with_capacity(POOL_RECORDS);
+    for k in 0..POOL_RECORDS {
+        let slot = heap_start + (k as u64) * 32;
+        match k % 16 {
+            0..=3 => crate::descriptor::record(slot, crate::descriptor::View::Shader(0x5e00_0000 + (k % BUF_COUNT), None)),
+            4 | 5 => crate::descriptor::record(slot, crate::descriptor::View::Constant(addr + (k as u64 & 255) * 256, 256)),
+            6..=10 => {
+                srv_tex[5] = (1 + (k % 4)) as u32;
+                srv_tex[6] = (k % 128) as u32;
+                crate::descriptor::record(slot, crate::descriptor::View::Shader(0x5e10_0000 + (k % TEX_COUNT), Some(srv_tex)));
+            }
+            11 | 12 => {
+                typed_desc[4] = ((k % 64) * 16) as u32;
+                crate::descriptor::record(slot, crate::descriptor::View::Shader(0x5e00_0000 + (k % BUF_COUNT), Some(typed_desc)));
+            }
+            13 => crate::descriptor::record(slot, crate::descriptor::View::Constant(0, 256)),
+            // SAFETY: slot is inside live `raw_heap_mem`.
+            14 => unsafe {
+                (slot as *mut [u8; 12]).write_unaligned([0xde; 12]);
+            },
+            // SAFETY: slot is inside live `raw_heap_mem`.
+            _ => unsafe {
+                (slot as *mut [u8; 12]).write_unaligned([0u8; 12]);
+            },
+        }
+        // SAFETY: slot is inside live `raw_heap_mem`.
+        records_pool.push(unsafe { (slot as *const [u8; 12]).read_unaligned() });
+    }
+    for i in POOL_RECORDS..SLOTS {
+        let slot = heap_start + (i as u64) * 32;
+        // SAFETY: slot is inside live `raw_heap_mem`.
+        unsafe { (slot as *mut [u8; 12]).write_unaligned(records_pool[i % POOL_RECORDS]) };
+    }
+
+    // Warm up the mirror cache across all POOL_RECORDS.
+    {
+        let _scope = t.host.begin_clean_for_test(true, false);
+        for off in (0..POOL_RECORDS).step_by(64) {
+            t.host.remirror_tables_for_test(&[Some(Root::Table(heap.clone(), off))], None);
+        }
+    }
+
+    let binding_16 = std::rc::Rc::new(Binding {
+        name: "prof_16".into(),
+        heap: true,
+        table_entries: vec![(0, 16)],
+        ..Default::default()
+    });
+    let frames = 3usize;
+    let measure_remirror = |t: &mut MetalTitle, prep_offlock: bool, armed: bool| -> (f64, f64) {
+        let mut onlock_ms = 0.0;
+        let mut offlock_ms = 0.0;
+        // Build one dummy PSO + reusable MetalList representing one frame's 3,875 draws.
+        let pso = if prep_offlock {
+            let attrs = [
+                baremetal_backend::resources::VertexAttr {
+                    format: baremetal_backend::resources::VertexFormat::Float2,
+                    slot: 0,
+                    offset: 0,
+                },
+                baremetal_backend::resources::VertexAttr {
+                    format: baremetal_backend::resources::VertexFormat::Float2,
+                    slot: 0,
+                    offset: 8,
+                },
+                baremetal_backend::resources::VertexAttr {
+                    format: baremetal_backend::resources::VertexFormat::Float4,
+                    slot: 0,
+                    offset: 16,
+                },
+            ];
+            Some(
+                t.host
+                    .render_pipeline(&baremetal_backend::resources::RenderPipelineDesc {
+                        vs: &super::tests::fixture("tri_vs"),
+                        ps: Some(&super::tests::fixture("tri_ps")),
+                        attributes: &attrs,
+                        streams: &[baremetal_backend::resources::VertexStream {
+                            slot: 0,
+                            stride: 32,
+                            per_instance: false,
+                            constant: false,
+                        }],
+                        color: &[baremetal_backend::resources::Format::Rgba8Unorm],
+                        cull: baremetal_backend::resources::Cull::None,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let mut list = MetalList::default();
+        if let Some(pso) = &pso {
+            list.list.set_heaps(Some(&heap), None);
+            list.list
+                .set_graphics_pipeline(pso, baremetal_backend::resources::Topology::Triangles);
+            for d in 0..3875usize {
+                let base = (d * 8) % (SLOTS / 2 - 32);
+                list.list.set_graphics_binding(Some(binding_16.clone()));
+                list.list.set_graphics_root_table(0, &heap, base);
+                list.list.draw_instanced(3, 1, 0, 0).unwrap();
+            }
+        }
+        // Pre-mark 2,000 static clean tables.
+        {
+            let _scope = t.host.begin_clean_for_test(true, true);
+            for c in 0..2000usize {
+                let base = (SLOTS / 2) + (c * 16) % (SLOTS / 2 - 32);
+                t.host
+                    .remirror_tables_for_test(&[Some(Root::Table(heap.clone(), base))], Some(&binding_16));
+            }
+        }
+        for frame in 0..frames {
+            // Advance ring slots before submission prep.
+            for d in 0..3875usize {
+                let base = (d * 8) % (SLOTS / 2 - 32);
+                for j in 0..16usize {
+                    let slot = heap_start + ((base + j) as u64) * 32;
+                    let rec = records_pool[(base + j + frame + 1) % POOL_RECORDS];
+                    // SAFETY: slot is inside live `raw_heap_mem`.
+                    unsafe { (slot as *mut [u8; 12]).write_unaligned(rec) };
+                }
+            }
+            if prep_offlock {
+                let mut snap = t.host.remirror_snapshot();
+                snap.desc_sites_armed = armed;
+                let t_off = std::time::Instant::now();
+                let prep = super::packet_prep_remirror::prepare_with_mode(
+                    &Lists::Owned(&[&list]),
+                    snap,
+                    super::packet_prep_remirror::Mode::On,
+                );
+                offlock_ms += t_off.elapsed().as_secs_f64() * 1e3;
+                t.host.set_prepared_remirror(prep);
+            } else {
+                t.host.set_prepared_remirror(None);
+            }
+            let _scope = t.host.begin_clean_for_test(true, true);
+            let t0 = std::time::Instant::now();
+            for d in 0..3875usize {
+                let base = (d * 8) % (SLOTS / 2 - 32);
+                t.host.invalidate_clean_for_test(heap_start, base, base + 16);
+                t.host
+                    .remirror_tables_for_test(&[Some(Root::Table(heap.clone(), base))], Some(&binding_16));
+                if d % 2 == 0 {
+                    let clean_base = (SLOTS / 2) + ((d / 2) * 16) % (SLOTS / 2 - 32);
+                    t.host.remirror_tables_for_test(
+                        &[Some(Root::Table(heap.clone(), clean_base))],
+                        Some(&binding_16),
+                    );
+                }
+            }
+            onlock_ms += t0.elapsed().as_secs_f64() * 1e3;
+            t.host.clear_prepared_remirror();
+        }
+        (onlock_ms / frames as f64, offlock_ms / frames as f64)
+    };
+
+    let (sync_ms, _) = measure_remirror(&mut t, false, false);
+    let (lifted_on_ms, lifted_off_ms) = measure_remirror(&mut t, true, false);
+    let (armed_on_ms, armed_off_ms) = measure_remirror(&mut t, true, true);
+
+    // Benchmark 2: drain_deferred (`apply_deferred`) with 4,600 ops (world frame average),
+    // targeting realistic ring slots on `Records::Title`, 15% overwritten, 85% valid.
+    let mut deferred_total_ms = 0.0;
+    for batch in 0..frames {
+        let mut queued = Vec::with_capacity(4600);
+        for i in 0..4600usize {
+            let idx = 4096 + i;
+            let handle = heap_start + (idx as u64) * 32;
+            let rec = records_pool[(i + batch * 17 + 9) % POOL_RECORDS];
+            // SAFETY: handle is inside live `raw_heap_mem`.
+            unsafe { (handle as *mut [u8; 12]).write_unaligned(rec) };
+            let op_rec = if i % 7 == 0 {
+                records_pool[(i + batch * 17 + 10) % POOL_RECORDS]
+            } else {
+                rec
+            };
+            if i % 10 == 0 {
+                queued.push(DeferredOp::Created {
+                    handle,
+                    record: op_rec,
+                    realize: crate::descriptor::CreatedRealize::Nothing,
+                    in_heap: true,
+                });
+            } else {
+                queued.push(DeferredOp::Copied {
+                    handle,
+                    record: op_rec,
+                    in_heap: true,
+                });
+            }
+        }
+        let t0 = std::time::Instant::now();
+        apply_deferred(&mut t, queued);
+        deferred_total_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
+
+    eprintln!(
+        "PROFILE_STAGE2 (frames={frames} 3875x16=~62k_scanned+1938_clean 4600_deferred): sync_remirror={sync_ms:.3}ms/frame lifted_remirror_onlock={lifted_on_ms:.3}ms (offlock={lifted_off_ms:.3}ms) armed_remirror_onlock={armed_on_ms:.3}ms (offlock={armed_off_ms:.3}ms) drain_deferred={:.3}ms/frame",
+        deferred_total_ms / frames as f64
+    );
+
+    if let Some(w) = extra_writes {
+        baremetal_core::desc_writes::unregister(w, heap_start);
+        heap.writes.set(None);
+    }
+    for e in 0..16u64 {
+        t.host.drop_heap(extra_heaps_mem.as_mut_ptr() as u64 + e * 64);
+    }
+    t.host.drop_heap(heap_start);
+    for i in 0..BUF_COUNT {
+        t.host.release_resource(0x5e00_0000 + i);
+    }
+    for i in 0..TEX_COUNT {
+        t.host.release_resource(0x5e10_0000 + i);
+    }
+    drop(tex);
+    drop(heap);
+    drop(t);
+    drop(backing);
+}
+
+#[cfg(test)]
+#[test]
+fn profile_stage2_sync_and_census() {
+    use super::list::{Binding, Root};
+    use super::memory::{PoolInfo, PoolObserver};
+    use baremetal_backend::resources::ResourceBackend as _;
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let mut t = MetalTitle::new(metal, std::sync::Arc::new(super::memory::PoolTable::default()));
+
+    const SLOTS: usize = 4096;
+    let mut raw_heap = vec![[0u32; 8]; SLOTS];
+    let heap_start = raw_heap.as_mut_ptr() as u64;
+    let heap = t.host.heap(baremetal_backend::resources::HeapKind::Resource, heap_start, SLOTS).unwrap();
+
+    let mut mem = vec![0u8; 64 * 1024];
+    let addr = 0x7200_0000usize;
+    let pool = PoolInfo {
+        id: 95_800,
+        base: mem.as_mut_ptr() as usize,
+        len: mem.len(),
+        memory_entry: None,
+    };
+    let other_mem = vec![0u8; 32 * 1024];
+    let other_pool = PoolInfo {
+        id: 95_801,
+        base: other_mem.as_ptr() as usize,
+        len: other_mem.len(),
+        memory_entry: None,
+    };
+    t.host.memory().pool_created(&pool);
+    t.host.memory().pool_created(&other_pool);
+    t.host.memory().mapped(addr, mem.len(), &pool, 0);
+
+    const BUF_N: usize = 16;
+    const TEX_N: usize = 32;
+    for i in 0..BUF_N {
+        t.host.register_buffer(0x5f00_0000 + i, addr as u64 + (i as u64) * 512, 256);
+    }
+    let desc = baremetal_backend::resources::TextureDesc::d2(baremetal_backend::resources::Format::Rgba8Unorm, 16, 16);
+    let mut textures = Vec::with_capacity(TEX_N);
+    for i in 0..TEX_N {
+        let tex = Rc::new(t.host.backend.create_texture(&desc).unwrap());
+        t.host.register_texture(0x5f10_0000 + i, &tex);
+        textures.push(tex);
+    }
+
+    // Build alternating buffer + cached texture records across 2,048 slots.
+    let mut recs = Vec::with_capacity(2048);
+    for s in 0..2048usize {
+        if s % 2 == 0 {
+            crate::descriptor::record(heap_start + (s as u64) * 32, crate::descriptor::View::Shader(0x5f00_0000 + (s % BUF_N), None));
+        } else {
+            crate::descriptor::record(heap_start + (s as u64) * 32, crate::descriptor::View::Shader(0x5f10_0000 + (s % TEX_N), None));
+        }
+        // SAFETY: slot is inside live `raw_heap`.
+        recs.push(unsafe { super::host::record_loaded(heap_start + (s as u64) * 32) });
+    }
+    // Warm mirror_cache on textures.
+    t.host.remirror_tables_for_test(&[Some(Root::Table(heap.clone(), 0))], Some(&Binding { table_entries: vec![(0, 2048)], ..Binding::default() }));
+
+    let binding_16 = Rc::new(Binding {
+        name: "stage2_part2_mix".into(),
+        heap: true,
+        table_entries: vec![(0, 16)],
+        ..Binding::default()
+    });
+    let pso = {
+        use baremetal_backend::resources::{Cull, Format, RenderPipelineDesc, VertexAttr, VertexFormat, VertexStream};
+        let attrs = [
+            VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+            VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+            VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+        ];
+        Rc::new(
+            t.host
+                .render_pipeline(&RenderPipelineDesc {
+                    vs: &super::tests::fixture("tri_vs"),
+                    ps: Some(&super::tests::fixture("tri_ps")),
+                    attributes: &attrs,
+                    streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+                    color: &[Format::Rgba8Unorm],
+                    cull: Cull::None,
+                    ..Default::default()
+                })
+                .unwrap(),
+        )
+    };
+    let mut list = MetalList::default();
+    list.list.set_heaps(Some(&heap), None);
+    list.list.set_graphics_pipeline(&pso, baremetal_backend::resources::Topology::Triangles);
+    for d in 0..1024usize {
+        list.list.set_graphics_binding(Some(binding_16.clone()));
+        list.list.set_graphics_root_table(0, &heap, (d * 2) % 2000);
+        list.list.draw_instanced(3, 1, 0, 0).unwrap();
+    }
+    list.list.may_bake = true;
+
+    let frames = 5usize;
+    let mut remirror_mix_ms = 0.0;
+    let mut sync_census_ms = 0.0;
+    let mut lifted_census_ms = 0.0;
+    let mut armed_census_ms = 0.0;
+
+    // 1. Batched General + Buffer remirror
+    for frame in 0..frames {
+        let _scope = t.host.begin_clean_for_test(true, true);
+        t.host.set_prepared_remirror(None);
+        let t0 = std::time::Instant::now();
+        for d in 0..2000usize {
+            let base = (d * 8 + frame) % 2000;
+            t.host.invalidate_clean_for_test(heap_start, base, base + 16);
+            t.host.remirror_tables_for_test(&[Some(Root::Table(heap.clone(), base))], Some(&binding_16));
+        }
+        remirror_mix_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
+
+    // 2. Texture census 50x/frame (Sync vs PreparedRemirror lifted vs PreparedRemirror armed)
+    t.host.set_prepared_remirror(None);
+    for _ in 0..frames {
+        let t1 = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = t.host.resources_named(std::iter::once(&list.list));
+        }
+        sync_census_ms += t1.elapsed().as_secs_f64() * 1e3;
+    }
+
+    let snap_lifted = {
+        let mut s = t.host.remirror_snapshot();
+        s.desc_sites_armed = false;
+        super::packet_prep_remirror::prepare_with_mode(&Lists::Owned(&[&list]), s, super::packet_prep_remirror::Mode::On)
+    };
+    t.host.set_prepared_remirror(snap_lifted);
+    for _ in 0..frames {
+        let t2 = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = t.host.resources_named(std::iter::once(&list.list));
+        }
+        lifted_census_ms += t2.elapsed().as_secs_f64() * 1e3;
+    }
+
+    let snap_armed = {
+        let mut s = t.host.remirror_snapshot();
+        s.desc_sites_armed = true;
+        super::packet_prep_remirror::prepare_with_mode(&Lists::Owned(&[&list]), s, super::packet_prep_remirror::Mode::On)
+    };
+    t.host.set_prepared_remirror(snap_armed);
+    for _ in 0..frames {
+        let t3 = std::time::Instant::now();
+        for _ in 0..50 {
+            let _ = t.host.resources_named(std::iter::once(&list.list));
+        }
+        armed_census_ms += t3.elapsed().as_secs_f64() * 1e3;
+    }
+    t.host.clear_prepared_remirror();
+
+    // 3. refresh_spans over 2,000 unmapped slots on same 64 KiB page
+    let unmapped_va = 0x7800_0000u64;
+    for i in 2048..4048usize {
+        let va = unmapped_va + (i as u64 - 2048) * 16;
+        crate::descriptor::record(heap_start + (i as u64) * 32, crate::descriptor::View::Constant(va, 64));
+        let _ = t.host.mirror(heap_start + (i as u64) * 32);
+    }
+    let mut refresh_ms = 0.0;
+    for k in 0..10usize {
+        if k % 2 == 0 {
+            t.host.memory().mapped(0x7800_8000, other_mem.len(), &other_pool, 0);
+        } else {
+            t.host.memory().unmapped(0x7800_8000, other_mem.len());
+        }
+        let t0 = std::time::Instant::now();
+        t.host.refresh_spans();
+        refresh_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
+
+    // 4. Held bake prep + chunked scan_held + EnsureMemoTable across 25 held segments overlapping 0..2048
+    let wait = super::title::Wait {
+        address: addr as u64 + 65500,
+        bytes: 4,
+        comparison: 3,
+        reference: 1,
+        mask: u64::MAX,
+    };
+    let _ = t.ensure_queue(1);
+    let big_bind = Rc::new(Binding { name: "held_big".into(), heap: true, table_entries: vec![(0, 1024)], ..Binding::default() });
+    for s in 0..25usize {
+        let mut hl = MetalList::default();
+        hl.list.set_heaps(Some(&heap), None);
+        hl.list.set_graphics_pipeline(&pso, baremetal_backend::resources::Topology::Triangles);
+        hl.list.set_graphics_binding(Some(big_bind.clone()));
+        hl.list.set_graphics_root_table(0, &heap, (s * 16) % 512);
+        hl.list.draw_instanced(3, 1, 0, 0).unwrap();
+        hl.list.may_bake = true;
+        t.submit_synced(1, vec![(hl.list.snapshot(), vec![wait])]);
+    }
+    let lists_ref = Lists::Owned(&[&list]);
+    let mut bake_sync_ms = 0.0;
+    for _ in 0..frames {
+        t.sync_serial += 1;
+        let prep = super::packet_prep_bake::prepare(&lists_ref);
+        let t0 = std::time::Instant::now();
+        let _ = super::packet_prep_bake::apply(&mut t, &lists_ref, prep);
+        bake_sync_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
+    mem[65500..65504].copy_from_slice(&1u32.to_le_bytes());
+    t.pump();
+
+    eprintln!(
+        "PROFILE_STAGE2_PART2 (frames={frames}): remirror_mix={:.3}ms/frame sync_census_50x={:.3}ms lifted_census_50x={:.3}ms armed_census_50x={:.3}ms refresh_spans_10x2000unmapped={:.3}ms bake_held25x1024={:.3}ms/frame",
+        remirror_mix_ms / frames as f64,
+        sync_census_ms / frames as f64,
+        lifted_census_ms / frames as f64,
+        armed_census_ms / frames as f64,
+        refresh_ms,
+        bake_sync_ms / frames as f64,
+    );
+
+    t.host.drop_heap(heap_start);
+    for i in 0..BUF_N {
+        t.host.release_resource(0x5f00_0000 + i);
+    }
+    for i in 0..TEX_N {
+        t.host.release_resource(0x5f10_0000 + i);
+    }
+    drop(textures);
+    drop(heap);
+    drop(t);
+    drop(mem);
+}
+
+#[cfg(test)]
+#[test]
+fn guess_promotes_pending_pipeline_without_refcell_reborrow() {
+    use baremetal_shader::HwStage;
+    let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else {
+        return;
+    };
+    let mut t = MetalTitle::new(metal, std::sync::Arc::new(super::memory::PoolTable::default()));
+    let translate = |stage, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let c = baremetal_shader::emit::graphics::container(stage, &bytes, &[0; 0x10]).unwrap();
+        let host = std::sync::Arc::new(super::shaders::translate(&c).unwrap());
+        (c, host)
+    };
+    let vs_words = [0x7E00_0280u32, 0x7E02_02F2, 0xF800_08CF, 0x0100_0000, 0xBF81_0000];
+    let (vs_bytes, vs) = translate(HwStage::Vs, &vs_words);
+    let ps_words = [0x7E00_0280u32, 0xF800_180F, 0x0000_0000, 0xBF81_0000];
+    let (_, ps) = translate(HwStage::Ps, &ps_words);
+    let targets = TargetFormats {
+        color: vec![baremetal_backend::resources::Format::Rgba8Unorm],
+        depth: None,
+    };
+    let draw_state = super::state::Graphics::guess_base().for_draw(
+        targets.color.clone(),
+        targets.depth,
+        vec![],
+        &[],
+        false,
+    );
+    let render_key = super::shaders::render_key_of(&vs, &[], Some(&ps), &draw_state);
+    let g = Guessed {
+        vs,
+        ps: Some(ps),
+        name: "pending guess test".into(),
+        state: super::state::Graphics::guess_base(),
+        vs_source: std::sync::Arc::new(crate::pipeline::Shader::for_test("vertex", &vs_bytes)),
+        made: Default::default(),
+        pending: Default::default(),
+    };
+    g.pending.borrow_mut().insert(
+        ((vec![], false), targets.clone()),
+        super::title::PendingGuess {
+            vs: None,
+            state: draw_state,
+            reads: vec![],
+            render_key,
+        },
+    );
+    let mut l = MetalList::default();
+    l.targets = targets;
+    let mut pipe = Pipe::Refused(why::PUT_OFF_COMPILE);
+    for _ in 0..50 {
+        pipe = guess(&mut t, &l, &g, false, false);
+        if matches!(pipe, Pipe::Render(..)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(matches!(pipe, Pipe::Render(..)), "pending guess did not compile");
+    assert!(g.pending.borrow().is_empty(), "pending entry should be removed once made");
+    assert_eq!(g.made.borrow().len(), 1, "resolved guess should be cached in made");
+    assert!(matches!(guess(&mut t, &l, &g, false, false), Pipe::Render(..)));
 }

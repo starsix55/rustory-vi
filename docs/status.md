@@ -34,3 +34,13 @@ Configs in order below:
 spread: median fps 9.1-12.3
 
 *Traced runs (`BAREMETAL_TRACE_FRAME_TIME=1`): base `--lifted` (`20261202-223034-lXzXsP`) scored `7.4` median / `6.0` p10 (`cpu_union=114.0 ms`, `gpu_union=48.0 ms`); static `lifted-opt` (`20261202-223649-zzHcW4`) scored `8.1` / `4.8` (`cpu_union=108.7 ms`, `gpu_union=47.9 ms`); warm `BAREMETAL_WAVE32_SAFE=proved` on base under heavy swap (`20261202-212331-1iHTHR`) scored `6.5` / `5.5` (`cpu_union=134.4 ms`, `gpu_union=55.9 ms` vs `5.5` / `72.7 ms` baseline in the same swap state). Caveat: `BAREMETAL_LIFT_FIXED_BASE=1` hit intermittent macOS ASLR collisions at `0x140000000` (`exit code 1`) on ~half of cold spawns; omitting `FIXED_BASE` keeps 100% single-try boots.*
+
+## GPU/Host Lock Shrinking, Compute Budget, and Memory Guard Fixes (2026-12-03)
+
+Follow-up fixes on `--lifted` (`lifted-opt-pgo`, `--console series-s`, `--max-fps`, no `--low-memory`, `BAREMETAL_TRACE_FRAME_TIME=1`):
+
+- **Safe memory without `--low-memory` (`BAREMETAL_COLD_HEAP_EVICT=auto`):** Pressure-gating cold heap eviction off Metal's working-set ratio keeps post-diner streaming peak `alloc_mib` at `12,386–13,070 MiB` cleanly below the `13,639 MiB` guard ceiling (`exit code 143`, zero OOM kills).
+- **Compute pipeline compile stalls (`--max-fps`):** `BAREMETAL_COMPUTE_BUDGET_MS=25` now caps post-frame-300 compute pipeline compile waits on the first timeout and publishes `PutOff` pipelines per frame to avoid `HoldList` re-materialization loops (`hold_list: 244.7 -> 0.0 ms`).
+- **Host descriptor & lock shrinking (`CACHE_LIMIT = 32768`, lock-free `descriptor::with_record` / `is_resource_view_record`, unified single-pass `descriptors::classify_view`, lock/clone reduction in `textures/bake`):**
+  - On the live post-diner save (`~/.cache/baremetal/data`, 150s headless), median performance improved from `2.49 FPS` (`1.42 p10`, `wall=401.5 ms`, `lock_held=371.4 ms`, `BbtSlE`) -> `5.76 FPS` (`wall=173.6 ms`, `c6Fu6j`) -> **`9.12 FPS` (`5.66 p10`, `wall=109.7 ms`, `lock_held=97.1 ms`, `remirror=19.9 ms`, `drain_deferred=9.0 ms`, `562` world frames, `d7D9gz`)** — and `-43.0 ms/frame` (`173.6 -> 130.6 ms`) in the matched first 103 world frames vs `c6Fu6j`.
+  - On the `1280x720` world benchmark (`43AMjD`), matched 504-frame `hold_refresh_due` dropped `11.4 -> 3.65 ms`, `total_evictions` dropped `31,325 -> 19,255` (`texture_reuploads` median `3 -> 0`), and `max wall` dropped `916.8 -> 555.8 ms` (`10.71 FPS` traced). Adding `FRAME_GENERATION_OVERLAP=1`, `MERGE_SAME_TARGETS=1`, `PRIVATE_TARGETS=256`, and `BAKE_RESCAN_AGE=4` (`OlxDjX`, `10.67 FPS`, `wall=93.7 vs 93.25 ms`) showed zero net gain (`cpu_union=84.2 vs 84.5 ms`), so those switches remain opt-in.

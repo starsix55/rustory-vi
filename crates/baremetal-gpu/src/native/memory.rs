@@ -10,7 +10,7 @@
 //! forward per method; this crate does not depend on `baremetal-hle`.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
 #[derive(Debug, PartialEq, Eq)]
@@ -87,10 +87,6 @@ struct Inner {
     released: Vec<usize>,
     /// Counts every change to pools and mappings ([`PoolTable::generation`]).
     generation: u64,
-    /// [`PoolTable::signature`]s computed at generation `.0`, by range: a world frame asks for
-    /// the same large views' signatures thousands of times between two changes of the table, and
-    /// each walks every mapping the view spans (`mir_resolve` about 50 ms a frame).
-    signatures: (u64, std::collections::HashMap<(usize, usize), Option<u64>>),
     /// The title ranges mappings changed over, with the generation of each change, oldest first
     /// ([`PoolTable::changed_since`]); at most [`CHANGES_KEPT`]. `changes_floor`: the generation
     /// from which the log is whole.
@@ -211,7 +207,10 @@ fn collect_table_mappings(g: &Inner) -> Vec<super::addr::Mapping> {
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
+    /// [`PoolTable::signature`]s computed at generation `.0`, by range: kept outside `inner` so
+    /// cached signature hits never touch `inner` and misses take only a shared read lock.
+    signatures: Mutex<(u64, super::FxMap<(usize, usize), Option<u64>>)>,
     published_generation: std::sync::atomic::AtomicU64,
     released_pending_flag: std::sync::atomic::AtomicBool,
     /// This table's shown bytes as last published to [`WATCH`], so the process's live count is the
@@ -232,8 +231,11 @@ impl PoolTable {
             WATCH[2].fetch_sub(last - mapped, Relaxed);
         }
     }
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn read_lock(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write_lock(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(target_os = "macos")]
@@ -252,6 +254,16 @@ impl PoolTable {
         self.with_linear_mapping(addr, len, |pool, ptr, _| (pool.clone(), ptr))
     }
 
+    /// Runs with `PoolTable::inner` held across a batch of volatile reads/comparisons, caching the
+    /// last contiguous linear mapping to eliminate per-entry mutex acquisitions and map searches.
+    pub(super) fn with_linear_reader<R>(&self, f: impl FnOnce(&mut LinearReader<'_>) -> R) -> R {
+        let mut reader = LinearReader {
+            guard: self.read_lock(),
+            last: None,
+        };
+        f(&mut reader)
+    }
+
     /// Runs with the mapped pool held stable against observer changes. The mapping version
     /// changes when any byte in the range is remapped, even to the same physical pages.
     pub(super) fn with_linear_mapping<T>(
@@ -261,7 +273,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.read_lock();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -287,7 +299,7 @@ impl PoolTable {
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.
     pub fn covering(&self, start: usize, end: usize) -> Vec<(usize, usize, usize, usize)> {
-        let g = self.lock();
+        let g = self.read_lock();
         let first = g
             .maps
             .range(..start)
@@ -322,7 +334,7 @@ impl PoolTable {
         }
         #[cfg(test)]
         POOL_RANGES_ASKED.with(|n| n.set(n.get() + 1));
-        let g = self.lock();
+        let g = self.read_lock();
         let start_map = g
             .maps
             .range(..addr)
@@ -367,7 +379,7 @@ impl PoolTable {
         if len == 0 {
             return false;
         }
-        let g = self.lock();
+        let g = self.read_lock();
         if g.maps
             .range(..addr)
             .next_back()
@@ -389,7 +401,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.read_lock();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -429,20 +441,24 @@ impl PoolTable {
         use std::hash::Hasher;
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
-        let mut g = self.lock();
+        let published = self.generation();
+        {
+            let mut sigs = self.signatures.lock().unwrap_or_else(|e| e.into_inner());
+            if sigs.0 != published {
+                sigs.0 = published;
+                sigs.1.clear();
+            } else if let Some(&known) = sigs.1.get(&(addr, len)) {
+                return known;
+            }
+        }
+        let g = self.read_lock();
         let generation = g.generation;
-        if g.signatures.0 != generation {
-            g.signatures = (generation, Default::default());
-        }
-        if let Some(&known) = g.signatures.1.get(&(addr, len)) {
-            return known;
-        }
         let walk = |g: &Inner| -> Option<u64> {
             let (&at, m) = g.maps.range(..=addr).next_back()?;
             if addr >= at + m.len {
                 return None;
             }
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let mut h = super::Fx::default();
             hash_mapping(&mut h, at, m.len, m.pool, m.offset);
             let mut title_end = at + m.len;
             while end > title_end {
@@ -453,8 +469,14 @@ impl PoolTable {
             Some(h.finish())
         };
         let signature = walk(&g);
-        if g.signatures.1.len() < 1 << 16 {
-            g.signatures.1.insert((addr, len), signature);
+        drop(g);
+        let mut sigs = self.signatures.lock().unwrap_or_else(|e| e.into_inner());
+        if sigs.0 != generation {
+            sigs.0 = generation;
+            sigs.1.clear();
+        }
+        if sigs.1.len() < 1 << 16 {
+            sigs.1.insert((addr, len), signature);
         }
         signature
     }
@@ -462,7 +484,7 @@ impl PoolTable {
     /// The same hash as `signature` for a range wholly within this captured mapping.
     pub(super) fn single_mapping_signature(m: &super::addr::Mapping) -> u64 {
         use std::hash::Hasher;
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut hash = super::Fx::default();
         hash_mapping(&mut hash, m.at as usize, m.len as usize, m.pool, m.offset as usize);
         hash.finish()
     }
@@ -476,7 +498,7 @@ impl PoolTable {
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
-        let g = self.lock();
+        let g = self.read_lock();
         if since < g.changes_floor {
             return None;
         }
@@ -500,7 +522,7 @@ impl PoolTable {
     /// The mapping containing title address `addr`, if any, without copying the table.
     pub(super) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
         let addr_usize = usize::try_from(addr).ok()?;
-        let g = self.lock();
+        let g = self.read_lock();
         let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
         if addr_usize - at >= m.len {
             return None;
@@ -518,7 +540,7 @@ impl PoolTable {
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
-        let g = self.lock();
+        let g = self.read_lock();
         let maps = g
             .maps
             .iter()
@@ -529,7 +551,7 @@ impl PoolTable {
 
     /// Live mappings overlapping `[0, 1 << 40)` in title-address order, and the generation read.
     pub(super) fn table_mappings(&self) -> (u64, Vec<super::addr::Mapping>) {
-        let g = self.lock();
+        let g = self.read_lock();
         (g.generation, collect_table_mappings(&g))
     }
 
@@ -537,7 +559,7 @@ impl PoolTable {
     /// the overlapping live mappings needed to patch an existing table atomically under one lock.
     pub(super) fn table_changes(&self, since: u64) -> TableChanges {
         use super::addr::PAGE;
-        let g = self.lock();
+        let g = self.read_lock();
         let generation = g.generation;
         if since == generation {
             return TableChanges::Unchanged(generation);
@@ -597,7 +619,7 @@ impl PoolTable {
 
     /// Pools released since the last call; the host drops their buffers.
     pub fn take_released(&self) -> Vec<usize> {
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         let released = std::mem::take(&mut g.released);
         self.released_pending_flag.store(false, std::sync::atomic::Ordering::Release);
         released
@@ -623,7 +645,7 @@ impl PoolTable {
         let mut inline_len = 0usize;
         let mut extra: Vec<(usize, usize)> = Vec::new();
         {
-            let g = self.lock();
+            let g = self.read_lock();
             let before = g
                 .maps
                 .range(..addr)
@@ -677,6 +699,101 @@ impl PoolTable {
         Some(whole)
     }
 
+    /// Reads `[addr, addr + out.len())` directly from live pool mappings (`pool.base != 0`) in
+    /// bounded stripes under shared read locks, avoiding `mach_vm_read_overwrite` syscalls while
+    /// keeping the same unmapped/partial semantics as [`Self::read_mapped_with`]. Falls back to
+    /// `fallback` only where a pool has `base == 0`.
+    pub(super) fn read_mapped_direct(
+        &self,
+        addr: usize,
+        out: &mut [u8],
+        mut fallback: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<bool> {
+        const STRIPE: usize = 256 << 10;
+        if out.is_empty() {
+            return Some(true);
+        }
+        let end = addr.checked_add(out.len())?;
+        let mut any = false;
+        let mut whole = true;
+        let mut unmapped_prefix = addr;
+        let mut fallbacks: Vec<(usize, usize)> = Vec::new();
+        let mut chunk_start = addr;
+        while chunk_start < end {
+            let chunk_end = end.min(chunk_start.saturating_add(STRIPE));
+            let mut chunk_any = false;
+            let mut cur = chunk_start;
+            {
+                let g = self.read_lock();
+                let before = g
+                    .maps
+                    .range(..chunk_start)
+                    .next_back()
+                    .filter(|&(&a, m)| a.saturating_add(m.len) > chunk_start);
+                for (&a, m) in before.into_iter().chain(g.maps.range(chunk_start..chunk_end)) {
+                    let Some(pool) = (m.len > 0).then(|| g.pools.get(&m.pool)).flatten() else {
+                        continue;
+                    };
+                    let start = chunk_start.max(a);
+                    let stop = chunk_end.min(a.saturating_add(m.len));
+                    if start >= stop {
+                        continue;
+                    }
+                    if !any {
+                        any = true;
+                        if unmapped_prefix > addr {
+                            out[..unmapped_prefix - addr].fill(0);
+                            whole = false;
+                        }
+                    }
+                    chunk_any = true;
+                    if cur < start {
+                        out[cur - addr..start - addr].fill(0);
+                        whole = false;
+                    }
+                    let off = m.offset.saturating_add(start - a);
+                    if pool.base != 0 && off.checked_add(stop - start).is_some_and(|e| e <= pool.len) {
+                        #[cfg(target_os = "macos")]
+                        baremetal_metal::frame_time::count(
+                            baremetal_metal::frame_time::Metric::PlainReads,
+                            1,
+                        );
+                        let src = (pool.base + off) as *const u8;
+                        // SAFETY: `pool.base..pool.base + pool.len` stays mapped read-write until
+                        // `pool_released` (`write_lock`), and `[off, off + stop - start]` fits `pool.len`.
+                        unsafe { copy_volatile(src, &mut out[start - addr..stop - addr]) };
+                    } else if let Some(last) = fallbacks.last_mut().filter(|last| last.1 == start) {
+                        last.1 = stop;
+                    } else {
+                        fallbacks.push((start, stop));
+                    }
+                    cur = stop;
+                }
+            }
+            if chunk_any {
+                if cur < chunk_end {
+                    out[cur - addr..chunk_end - addr].fill(0);
+                    whole = false;
+                }
+            } else if any {
+                out[chunk_start - addr..chunk_end - addr].fill(0);
+                whole = false;
+            } else {
+                unmapped_prefix = chunk_end;
+            }
+            chunk_start = chunk_end;
+        }
+        if !any {
+            return None;
+        }
+        for (start, stop) in fallbacks {
+            if !fallback(start, &mut out[start - addr..stop - addr]) {
+                whole = false;
+            }
+        }
+        Some(whole)
+    }
+
     /// Copies `[addr, addr + out.len())` of title memory out of the pool's own mapping when one
     /// pool shows all of it in one contiguous run ([`Self::with_linear_mapping`]); false when it
     /// does not (unmapped bytes, two pools, a gap), when `out` is empty or longer than
@@ -717,7 +834,7 @@ impl PoolTable {
         if len == 0 {
             return 0;
         }
-        let g = self.lock();
+        let g = self.read_lock();
         let before = g
             .maps
             .range(..addr)
@@ -748,6 +865,243 @@ pub const PLAIN_READ_MAX: usize = 64 << 10;
 ///
 /// # Safety
 /// `src..src + out.len()` must be mapped and readable for the whole call.
+/// Scoped batch reader holding `PoolTable::inner` once while caching the last contiguous linear
+/// pool span.
+pub(super) struct LinearReader<'a> {
+    guard: std::sync::RwLockReadGuard<'a, Inner>,
+    last: Option<(usize, usize, usize)>,
+}
+
+impl LinearReader<'_> {
+    fn ptr_for(&mut self, addr: u64, len: usize) -> Option<*const u8> {
+        if addr == 0 {
+            return None;
+        }
+        let addr_usize = usize::try_from(addr).ok()?;
+        let end = addr_usize.checked_add(len.max(1))?;
+        if let Some((start, stop, delta)) = self.last
+            && addr_usize >= start
+            && end <= stop
+        {
+            return Some(addr_usize.wrapping_add(delta) as *const u8);
+        }
+        let (&at, m) = self.guard.maps.range(..=addr_usize).next_back()?;
+        if addr_usize >= at + m.len {
+            return None;
+        }
+        let mut title_end = at + m.len;
+        let mut pool_end = m.offset + m.len;
+        while end > title_end {
+            let next = self.guard.maps.get(&title_end)?;
+            if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
+                return None;
+            }
+            title_end += next.len;
+            pool_end += next.len;
+        }
+        let pool = self.guard.pools.get(&m.pool)?;
+        if pool.base == 0 {
+            return None;
+        }
+        let delta = (pool.base + m.offset).wrapping_sub(at);
+        self.last = Some((at, title_end, delta));
+        Some(addr_usize.wrapping_add(delta) as *const u8)
+    }
+
+    /// Reads `[addr, addr + out.len())` via volatile word loads when linearly mapped with a live
+    /// pool base (`pool.base != 0`). Returns `false` if unmapped/scattered/null-base.
+    pub(super) fn read_volatile_bytes(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        if out.is_empty() || addr == 0 {
+            return false;
+        }
+        let Some(ptr) = self.ptr_for(addr, out.len()) else {
+            return false;
+        };
+        // SAFETY: `ptr` lies inside a pool mapping pinned by `guard` for `out.len()` bytes.
+        unsafe { copy_volatile(ptr, out) };
+        true
+    }
+
+    /// Compares `[addr, addr + expected.len())` against `expected` using volatile loads without
+    /// copying into a scratch buffer. Returns `None` if not linearly mapped in one live pool.
+    pub(super) fn slice_eq_volatile(
+        &mut self,
+        addr: u64,
+        expected: &[u8],
+        descriptor_stride: Option<usize>,
+    ) -> Option<bool> {
+        if expected.is_empty() || addr == 0 {
+            return None;
+        }
+        let ptr = self.ptr_for(addr, expected.len())?;
+        // SAFETY: `ptr` covers `expected.len()` mapped bytes held live by `guard`.
+        Some(unsafe { slice_eq_volatile_raw(ptr, expected, descriptor_stride) })
+    }
+
+    /// Looks up the single live mapping covering `[addr, addr + len.max(1))` while keeping
+    /// `PoolTable::inner` held across a batch, without per-lookup mutex acquisitions.
+    pub(super) fn mapping_for(&mut self, addr: u64, len: u64) -> Option<super::addr::Mapping> {
+        let addr_usize = usize::try_from(addr).ok()?;
+        let end = addr_usize.checked_add(usize::try_from(len.max(1)).ok()?)?;
+        let (&at, m) = self.guard.maps.range(..=addr_usize).next_back()?;
+        if addr_usize >= at + m.len || end > at.saturating_add(m.len) {
+            return None;
+        }
+        let pool = self.guard.pools.get(&m.pool)?;
+        Some(super::addr::Mapping {
+            at: at as u64,
+            len: m.len as u64,
+            pool: pool.id,
+            base: pool.base,
+            pool_len: pool.len as u64,
+            offset: m.offset as u64,
+        })
+    }
+
+    #[inline]
+    pub(super) fn overlaps_any_mapping(&self, addr: u64, len: u64) -> bool {
+        let Some(addr_usize) = usize::try_from(addr).ok() else {
+            return false;
+        };
+        let end = usize::try_from(len.max(1))
+            .ok()
+            .and_then(|n| addr_usize.checked_add(n))
+            .unwrap_or(usize::MAX);
+        if let Some((&at, m)) = self.guard.maps.range(..=addr_usize).next_back()
+            && at + m.len > addr_usize
+        {
+            return true;
+        }
+        self.guard.maps.range(addr_usize..end).next().is_some()
+    }
+
+    /// Reads `out.len()` 12-byte descriptor records starting at `addr` spaced by `step` bytes
+    /// via volatile loads when one contiguous pool mapping holds the span.
+    pub(super) fn read_descriptor_records(
+        &mut self,
+        addr: u64,
+        step: usize,
+        out: &mut [[u8; 12]],
+    ) -> bool {
+        if out.is_empty() {
+            return true;
+        }
+        if addr == 0 || step < 12 {
+            return false;
+        }
+        let Some(total) = (out.len() - 1).checked_mul(step).and_then(|n| n.checked_add(12)) else {
+            return false;
+        };
+        let Some(ptr) = self.ptr_for(addr, total) else {
+            return false;
+        };
+        for (i, dst) in out.iter_mut().enumerate() {
+            // SAFETY: `ptr..ptr + total` lies inside a contiguous live pool mapping held by `guard`,
+            // and `i * step + 12 <= total`.
+            let src = unsafe { ptr.add(i * step) };
+            // SAFETY: 12 volatile byte-equivalent loads inside `src..src + 12`.
+            *dst = unsafe { (src as *const [u8; 12]).read_volatile() };
+        }
+        true
+    }
+
+    /// Reads `max_len` (or `256` if `fallback_256 && max_len > 256`) in place and computes the
+    /// same 4-byte Fx hash as `textures::bake::hash_bytes` without copying into a scratch buffer.
+    pub(super) fn hash_buf_volatile(
+        &mut self,
+        addr: u64,
+        max_len: usize,
+        fallback_256: bool,
+        fold_fn: impl Fn(u64, u64) -> u64,
+    ) -> Option<(usize, u64)> {
+        if addr == 0 || max_len == 0 {
+            return None;
+        }
+        let (ptr, n) = if let Some(ptr) = self.ptr_for(addr, max_len) {
+            (ptr, max_len)
+        } else if fallback_256 && max_len > 256 {
+            (self.ptr_for(addr, 256)?, 256)
+        } else {
+            return None;
+        };
+        let quads = n / 8;
+        let mut h = 0u64;
+        for i in 0..quads {
+            // SAFETY: `[u8; 8]` has alignment 1 and lies within `n` mapped bytes.
+            let v = u64::from_le_bytes(unsafe { ptr.add(i * 8).cast::<[u8; 8]>().read_volatile() });
+            h = fold_fn(h, v & 0xffff_ffff);
+            h = fold_fn(h, v >> 32);
+        }
+        if n - quads * 8 >= 4 {
+            // SAFETY: remaining 4 bytes lie within `n` mapped bytes.
+            let w = unsafe { ptr.add(quads * 8).cast::<[u8; 4]>().read_volatile() };
+            h = fold_fn(h, u64::from(u32::from_le_bytes(w)));
+        }
+        Some((n, fold_fn(h, n as u64)))
+    }
+}
+
+unsafe fn slice_eq_volatile_raw(
+    ptr: *const u8,
+    expected: &[u8],
+    descriptor_stride: Option<usize>,
+) -> bool {
+    let compare_plain = |base_off: usize, slice: &[u8]| -> bool {
+        let (quads, rest) = slice.as_chunks::<8>();
+        for (i, chunk) in quads.iter().enumerate() {
+            let v = unsafe { ptr.add(base_off + i * 8).cast::<[u8; 8]>().read_volatile() };
+            if v != *chunk {
+                return false;
+            }
+        }
+        let tail_base = base_off + quads.len() * 8;
+        let (dwords, tail) = rest.as_chunks::<4>();
+        for (i, chunk) in dwords.iter().enumerate() {
+            let v = unsafe { ptr.add(tail_base + i * 4).cast::<[u8; 4]>().read_volatile() };
+            if v != *chunk {
+                return false;
+            }
+        }
+        let byte_base = tail_base + dwords.len() * 4;
+        for (j, &b) in tail.iter().enumerate() {
+            if unsafe { ptr.add(byte_base + j).read_volatile() } != b {
+                return false;
+            }
+        }
+        true
+    };
+    match descriptor_stride {
+        None => compare_plain(0, expected),
+        Some(32) => {
+            let (slots, tail) = expected.as_chunks::<32>();
+            for (i, slot) in slots.iter().enumerate() {
+                let p = unsafe { ptr.add(i * 32) };
+                let lo = unsafe { p.cast::<[u8; 8]>().read_volatile() };
+                let hi = unsafe { p.add(8).cast::<[u8; 4]>().read_volatile() };
+                if lo != slot[..8] || hi != slot[8..12] {
+                    return false;
+                }
+            }
+            if !tail.is_empty() {
+                let cmp = &tail[..tail.len().min(12)];
+                return compare_plain(slots.len() * 32, cmp);
+            }
+            true
+        }
+        Some(stride) => {
+            let mut off = 0;
+            while off < expected.len() {
+                let cmp_len = (expected.len() - off).min(stride).min(12);
+                if !compare_plain(off, &expected[off..off + cmp_len]) {
+                    return false;
+                }
+                off += stride;
+            }
+            true
+        }
+    }
+}
+
 unsafe fn copy_volatile(src: *const u8, out: &mut [u8]) {
     let (words, tail) = out.as_chunks_mut::<8>();
     for (i, dst) in words.iter_mut().enumerate() {
@@ -771,7 +1125,7 @@ impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
         watch_add(0, 1);
         watch_add(1, pool.len as u64);
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         g.generation += 1;
         if g.pools.insert(pool.id, pool.clone()).is_some_and(|old| {
             old.base != pool.base || old.len != pool.len
@@ -790,7 +1144,7 @@ impl PoolObserver for PoolTable {
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         g.generation += 1;
         g.pools.remove(&pool.id);
         let gone: Vec<(usize, usize)> = g.maps.iter().filter(|(_, m)| m.pool == pool.id).map(|(&at, m)| (at, at + m.len)).collect();
@@ -818,7 +1172,7 @@ impl PoolObserver for PoolTable {
             self.mapping_hull[0].fetch_max(!at, Relaxed);
             self.mapping_hull[1].fetch_max(at.saturating_add(len), Relaxed);
         }
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         let shown_before = g.mapped_bytes;
         g.cut(at, len);
@@ -847,7 +1201,7 @@ impl PoolObserver for PoolTable {
     }
 
     fn unmapped(&self, at: usize, len: usize) {
-        let mut g = self.lock();
+        let mut g = self.write_lock();
         let shown_before = g.mapped_bytes;
         g.cut(at, len);
         watch_add(4, shown_before - g.mapped_bytes);
@@ -1459,6 +1813,47 @@ mod plain_read_tests {
         let gen2 = t.generation();
         t.mapped(0x7000_0000, 0, &b, 0);
         assert_eq!(t.changed_since(gen2), Some(vec![(0x7000_0000, 0x7001_0000)]));
+    }
+
+    #[test]
+    fn read_mapped_direct_handles_multi_stripe_gaps_and_zero_base_fallback() {
+        const TOTAL: usize = (600 << 10) + 17;
+        let pool_bytes: Vec<u8> = (0..TOTAL).map(|i| (i.wrapping_mul(13) ^ 0x5A) as u8).collect();
+        let t = PoolTable::default();
+        let pool = PoolInfo { id: 11, base: pool_bytes.as_ptr() as usize, len: TOTAL, memory_entry: None };
+        let nobase = PoolInfo { id: 12, base: 0, len: 0x2000, memory_entry: None };
+        t.pool_created(&pool);
+        t.pool_created(&nobase);
+        let addr = 0x5000_0000usize;
+
+        // Completely unmapped leaves `out` untouched and returns `None`.
+        let mut out = vec![0x77u8; 4096];
+        assert_eq!(t.read_mapped_direct(addr, &mut out, |_, _| true), None);
+        assert!(out.iter().all(|&b| b == 0x77));
+
+        // Leave an unmapped 280 KiB prefix, map 300 KiB directly, zero-base 4 KiB, then tail.
+        let hole = 280 << 10;
+        let mid = 300 << 10;
+        t.mapped(addr + hole, mid, &pool, hole);
+        t.mapped(addr + hole + mid, 0x1000, &nobase, 0);
+        t.mapped(addr + hole + mid + 0x1000, TOTAL - (hole + mid + 0x1000), &pool, hole + mid + 0x1000);
+
+        let mut direct_out = vec![0xAAu8; TOTAL];
+        let mut fell_back = Vec::new();
+        let res = t.read_mapped_direct(addr, &mut direct_out, |at, dst| {
+            fell_back.push((at, dst.len()));
+            dst.fill(0xEE);
+            true
+        });
+        assert_eq!(res, Some(false), "unmapped prefix makes it partial");
+        assert_eq!(fell_back, vec![(addr + hole + mid, 0x1000)]);
+        assert!(direct_out[..hole].iter().all(|&b| b == 0));
+        assert_eq!(direct_out[hole..hole + mid], pool_bytes[hole..hole + mid]);
+        assert!(direct_out[hole + mid..hole + mid + 0x1000].iter().all(|&b| b == 0xEE));
+        assert_eq!(
+            direct_out[hole + mid + 0x1000..],
+            pool_bytes[hole + mid + 0x1000..]
+        );
     }
 }
 

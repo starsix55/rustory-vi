@@ -44,6 +44,8 @@ pub(super) const GUARDED_SCALAR_LOADS: u32 = 16384;
 pub(super) const MIN_MAX3: u32 = 65536;
 /// Use one barrier for adjacent plain LDS reads in split console flow.
 pub(super) const ADJACENT_LDS_READS: u32 = 131072;
+/// Run proven wave64 compute as 32-lane waves (`native32.rs`).
+pub(super) const NATIVE_WAVE32: u32 = 262144;
 
 /// Whether `emit_attempts` also translates `p` in lockstep, to keep the one of fewer group
 /// barriers (bit 8192): wave64 compute whose group is one console wave the host splits in two

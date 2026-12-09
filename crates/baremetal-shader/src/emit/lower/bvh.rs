@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::resource::Source;
@@ -258,34 +258,30 @@ impl Lower<'_> {
         let c = self.cur;
         let seven = self.s.m.i32(7);
         let ty = self.s.m.bin(c, Bin::And, node, seven);
-        // The rest of a box32 node, read only for one.
-        let five = self.s.m.i32(5);
-        let is32 = self.s.m.cmp(c, pred::EQ, ty, five);
-        let at = self.begin_guarded(Some(is32));
-        let tail = match self.node_dwords(nodes, 16, 12) {
-            Ok(t) => t,
-            Err(why) => {
-                self.end_guarded(at, &[]);
-                return Err(why);
-            }
-        };
-        let zero = self.s.m.i32(0);
-        let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
-        let tail = self.end_guarded(at, &pairs);
-        let w: Vec<V> = w.into_iter().chain(tail).collect();
-        let boxes = self.bvh_box(&w, ty, ray);
-        let tri = self.bvh_triangle(&w, ty, ray);
-        let c = self.cur;
         let four = self.s.m.i32(4);
         let six = self.s.m.i32(6);
         let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
         let t6 = self.s.m.bin(c, Bin::And, ty, six);
         let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
         let none = self.s.m.i32(INVALID);
-        Ok(std::array::from_fn(|k| {
-            let x = self.s.m.select(c, is_box, boxes[k], none);
-            self.s.m.select(c, is_tri, tri[k], x)
-        }))
+
+        // A triangle needs neither the box slab tests nor their sorting network.
+        // Instance and procedural nodes miss without either intersection test.
+        let tri_at = self.begin_guarded(Some(is_tri));
+        let tri = self.bvh_triangle(&w, ty, ray);
+        let tri = self.end_guarded(tri_at, &tri.map(|v| (v, none)));
+        let box_at = self.begin_guarded(Some(is_box));
+        let bounds = match self.box_bounds(nodes, &w, ty) {
+            Ok(b) => b,
+            Err(why) => {
+                self.end_guarded(box_at, &[]);
+                return Err(why);
+            }
+        };
+        let boxes = self.bvh_box(&w[..4], &bounds, ray);
+        let pairs: Vec<_> = boxes.into_iter().zip(tri).collect();
+        let result = self.end_guarded(box_at, &pairs);
+        Ok(std::array::from_fn(|i| result[i]))
     }
 
     /// `n` dwords of the node from dword `from`.
@@ -358,13 +354,47 @@ impl Lower<'_> {
         Ok(out)
     }
 
-    /// The child pointers of a box node (`w`: its 28 dwords, past 16 zero
-    /// unless box32), sorted by distance.
-    fn bvh_box(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
-        let c = self.cur;
-        let four = self.s.m.i32(4);
-        let is16 = self.s.m.cmp(c, pred::EQ, ty, four);
+    /// Decode one node layout before the four children share the slab test.
+    /// Full-width boxes fetch a tail; packed boxes fit entirely in the head.
+    fn box_bounds(&mut self, nodes: &Nodes, w: &[V], ty: V) -> Result<[[V; 6]; 4], Why> {
+        let wide = self.s.m.new_block();
+        let packed = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        let five = self.s.m.i32(5);
+        let is_wide = self.s.m.cmp(self.cur, pred::EQ, ty, five);
+        self.s.m.terminate(self.cur, Term::CondBr(is_wide, wide, packed));
+
+        self.cur = wide;
+        let tail = self.node_dwords(nodes, 16, 12)?;
+        let full: Vec<_> = w[4..].iter().chain(&tail).map(|&v| self.as_float(v)).collect();
+        let wide_end = self.cur;
+        self.s.m.terminate(wide_end, Term::Br(join));
+
+        self.cur = packed;
         let f32t = self.s.t.f32;
+        let shift = self.s.m.i32(16);
+        let mut halves = Vec::with_capacity(24);
+        for &pair in &w[4..] {
+            let upper = self.s.m.bin(packed, Bin::LShr, pair, shift);
+            halves.push(self.s.op(packed, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[pair]));
+            halves.push(self.s.op(packed, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[upper]));
+        }
+        self.s.m.terminate(packed, Term::Br(join));
+
+        self.cur = join;
+        Ok(std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let k = 6 * i + j;
+                let v = self.s.m.phi(join, f32t);
+                self.s.m.set_phi(v, vec![(full[k], wide_end), (halves[k], packed)]);
+                v
+            })
+        }))
+    }
+
+    /// The child pointers whose boxes intersect the ray, sorted by distance.
+    fn bvh_box(&mut self, children: &[V], bounds: &[[V; 6]; 4], ray: &Ray) -> [V; 4] {
+        let c = self.cur;
         let zero = self.s.m.f32(0);
         let (inf, ninf) = (
             self.s.m.f32(f32::INFINITY.to_bits()),
@@ -373,24 +403,7 @@ impl Lower<'_> {
         let none = self.s.m.i32(INVALID);
         let mut child = [none; 4];
         let mut key = [zero; 4];
-        for i in 0..4 {
-            // min xyz, max xyz.
-            let mut b = [zero; 6];
-            for (j, x) in b.iter_mut().enumerate() {
-                let wide = self.as_float(w[4 + 6 * i + j]);
-                // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
-                let half = w[4 + 3 * i + j / 2];
-                let half = if j % 2 == 1 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, half, k16)
-                } else {
-                    half
-                };
-                let half = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half]);
-                *x = self.s.m.select(c, is16, half, wide);
-            }
+        for (i, b) in bounds.iter().enumerate() {
             let mut nan = self.s.m.bool(false);
             let (mut near, mut far) = (zero, inf);
             for a in 0..3 {
@@ -425,7 +438,7 @@ impl Lower<'_> {
             let t = self.s.m.bool(true);
             let not_nan = self.s.m.bin(c, Bin::Xor, nan, t);
             let hit = self.s.m.bin(c, Bin::And, within, not_nan);
-            child[i] = self.s.m.select(c, hit, w[i], none);
+            child[i] = self.s.m.select(c, hit, children[i], none);
             key[i] = near;
         }
         // GPURT's network: a valid child moves before a farther or invalid one.

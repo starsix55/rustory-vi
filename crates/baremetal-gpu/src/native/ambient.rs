@@ -103,12 +103,10 @@ fn numbers<const N: usize>(value: Option<&str>, mut defaults: [f32; N]) -> [f32;
 
 impl Settings {
     fn read(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        // On by default while the ray-tracing structure builder is off: without it rooms render
-        // near black and the exposure saturates. `BAREMETAL_AMBIENT=0` turns it off.
-        let builder_on = get("BAREMETAL_BVH_BUILDER").is_some_and(|value| value.trim() == "1");
+        // On by default even with the ray-tracing structure builder on: without it rooms and walls
+        // render near black and the exposure saturates. `BAREMETAL_AMBIENT=0` turns it off.
         let mode = match get("BAREMETAL_AMBIENT") {
             Some(mode) => mode,
-            None if builder_on => return None,
             None => "1".to_owned(),
         };
         if !matches!(mode.trim(), "1" | "estimate") {
@@ -470,7 +468,7 @@ mod tests {
         let off = |key: &str| (key == "BAREMETAL_AMBIENT").then(|| "0".to_owned());
         assert!(Settings::read(off).is_none());
         let builder = |key: &str| (key == "BAREMETAL_BVH_BUILDER").then(|| "1".to_owned());
-        assert!(Settings::read(builder).is_none());
+        assert!(Settings::read(builder).is_some());
         let both = |key: &str| match key {
             "BAREMETAL_BVH_BUILDER" | "BAREMETAL_AMBIENT" => Some("1".to_owned()),
             _ => None,

@@ -47,6 +47,11 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Per-thread heap global allocator (MIT; Microsoft's mimalloc, no malloc override):
+# shader translation, descriptor sync and command threads do not contend on the
+# system heap lock. Used by the baremetal app on macOS (the MacBox GDK fork's
+# allocator choice, ported 2026-12).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -63,6 +68,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Thin LTO (as in the MacBox GDK fork): cross-crate inlining of the hot host
+# paths costs the frame in shader translation and descriptor sync.
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p baremetal --features diagnostics`),

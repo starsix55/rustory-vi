@@ -112,6 +112,84 @@ impl Range {
         })
     }
 
+    /// Inclusive-exclusive chunk bounds covering byte range `first..end`, if valid.
+    #[inline]
+    pub fn chunk_bounds(&self, first: usize, end: usize) -> Option<(usize, usize)> {
+        let bytes = self.bytes()?;
+        (end <= bytes && first < end).then(|| (first / CHUNK, end.div_ceil(CHUNK)))
+    }
+
+    /// Reads `dst.len()` chunk generations starting at `first_chunk` with one pointer load.
+    #[inline]
+    pub fn fill_chunks(&self, first_chunk: usize, dst: &mut [u64]) {
+        // SAFETY: `first_chunk..first_chunk + dst.len()` lies inside this registered entry's
+        // static generation array.
+        unsafe {
+            let gens = TABLE[self.0].gens.load(Ordering::Relaxed) as *const AtomicU64;
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = (*gens.add(first_chunk + i)).load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Returns whether chunks `first_chunk..first_chunk + expected.len()` still match `expected`.
+    #[inline]
+    pub fn chunks_match(&self, first_chunk: usize, expected: &[u64]) -> bool {
+        // SAFETY: `first_chunk..first_chunk + expected.len()` lies inside this registered entry's
+        // static generation array.
+        unsafe {
+            let gens = TABLE[self.0].gens.load(Ordering::Relaxed) as *const AtomicU64;
+            for (i, &want) in expected.iter().enumerate() {
+                if (*gens.add(first_chunk + i)).load(Ordering::Relaxed) != want {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Pushes merged descriptor slot sub-ranges `[a, b)` inside `first..end` (`step` bytes per
+    /// entry) whose chunk generation in `TABLE[self.0]` differs from `expected`.
+    pub fn push_dirty_slots(
+        &self,
+        first_chunk: usize,
+        expected: &[u64],
+        first: usize,
+        end: usize,
+        step: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        if first >= end || step == 0 || expected.is_empty() {
+            return;
+        }
+        // SAFETY: `first_chunk..first_chunk + expected.len()` lies inside this registered entry's
+        // static generation array (checked when `SpanGens` was constructed).
+        unsafe {
+            let gens = TABLE[self.0].gens.load(Ordering::Relaxed) as *const AtomicU64;
+            let mut run: Option<(usize, usize)> = None;
+            for (i, &want) in expected.iter().enumerate() {
+                if (*gens.add(first_chunk + i)).load(Ordering::Relaxed) != want {
+                    let c = first_chunk + i;
+                    let a = ((c * CHUNK) / step).max(first);
+                    let b = ((c + 1) * CHUNK).div_ceil(step).min(end);
+                    if a < b {
+                        match run {
+                            Some((ra, rb)) if a <= rb => run = Some((ra, rb.max(b))),
+                            Some((ra, rb)) => {
+                                out.push((ra, rb));
+                                run = Some((a, b));
+                            }
+                            None => run = Some((a, b)),
+                        }
+                    }
+                }
+            }
+            if let Some((ra, rb)) = run {
+                out.push((ra, rb));
+            }
+        }
+    }
+
     /// Chunk `c`'s write generation now.
     pub fn chunk_gen(&self, c: usize) -> u64 {
         // SAFETY: a registered range's generation array is allocated with its

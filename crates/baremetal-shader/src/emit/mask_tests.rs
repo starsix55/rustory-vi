@@ -1130,3 +1130,53 @@ fn an_opaque_mask_with_a_high_dword_written_apart_is_refused() {
         }
     }
 }
+
+/// Wave64 (`console_cf`): an SGPR pair holding a scalar word (e.g. a reused constant or descriptor
+/// word) on a dead/skipped branch edge to a mask phi must fold to false rather than turning the
+/// arbitrary word into per-lane mask bits via `lane_bit`.
+#[test]
+fn dead_edge_scalar_word_does_not_become_lane_bits_under_console_cf() {
+    let prog = |clear_before_branch: bool| -> Vec<u32> {
+        let mut body = vec![
+            0xBE8A_03FF, 0x1234_5678, // s_mov_b32 s10, 0x12345678
+            0xBE8B_03FF, 0x9ABC_DEF0, // s_mov_b32 s11, 0x9abcdef0
+        ];
+        if clear_before_branch {
+            body.push(0xBE8A_0480); // s_mov_b64 s[10:11], 0
+        }
+        body.extend_from_slice(&[
+            0x7D82_0085,         // v_cmp_lt_u32_e32 vcc, 5, v0
+            0xBE8C_046A,         // s_mov_b64 s[12:13], vcc
+            0xBE82_240C,         // s_and_saveexec_b64 s[2:3], s[12:13]
+            0xBF88_0002,         // s_cbranch_execz skip (+2)
+            0x7D82_0088,         // v_cmp_lt_u32_e32 vcc, 8, v0
+            0xBE8A_046A,         // s_mov_b64 s[10:11], vcc
+            0x88FE_027E,         // skip: s_or_b64 exec, exec, s[2:3]
+            0xBE84_240C,         // s_and_saveexec_b64 s[4:5], s[12:13]
+            0xBF88_0002,         // s_cbranch_execz done (+2)
+            0xD501_0001, 0x0029_0280, // v_cndmask_b32_e64 v1, 0, 1, s[10:11]
+            0x88FE_047E,         // done: s_or_b64 exec, exec, s[4:5]
+        ]);
+        body
+    };
+    let dxil_cleared = lowered(&prog(true), 64, true).expect("zero dead edge").dxil;
+    let dxil_scalar = lowered(&prog(false), 64, true).expect("scalar dead edge").dxil;
+    assert_eq!(dxil_cleared, dxil_scalar, "dead-edge scalar words leaked into console_cf lane_bit");
+    // Dynamic untracked SGPRs (e.g. s_getpc_b64) on a dead edge must also fold away to 0 rather than failing or emitting lane bits.
+    let tail: &[u32] = &[
+        0x7D82_0085,         // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE8C_046A,         // s_mov_b64 s[12:13], vcc
+        0xBE82_240C,         // s_and_saveexec_b64 s[2:3], s[12:13]
+        0xBF88_0002,         // s_cbranch_execz skip (+2)
+        0x7D82_0088,         // v_cmp_lt_u32_e32 vcc, 8, v0
+        0xBE8A_046A,         // s_mov_b64 s[10:11], vcc
+        0x88FE_027E,         // skip: s_or_b64 exec, exec, s[2:3]
+        0xBE84_240C,         // s_and_saveexec_b64 s[4:5], s[12:13]
+        0xBF88_0002,         // s_cbranch_execz done (+2)
+        0xD501_0001, 0x0029_0280, // v_cndmask_b32_e64 v1, 0, 1, s[10:11]
+        0x88FE_047E,         // done: s_or_b64 exec, exec, s[4:5]
+    ];
+    let dxil_dynamic = lowered(&[&[0xBE8A_1F00], tail].concat(), 64, true);
+    assert!(dxil_dynamic.is_ok(), "dynamic dead edge was refused: {:?}", dxil_dynamic.err());
+}
+

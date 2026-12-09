@@ -14,6 +14,7 @@
 | 16384 | Group aligned dynamic-offset scalar raw loads in wave32 compute when the full range lies inside the bound view. Partial views and wrapping offsets keep the individual dword reads. | #745 / #885 (expires 2026-12-16). |
 | 65536 | Correct signed zero once at the end of dynamic `v_min3_f32` and `v_max3_f32` results. | #907 |
 | 131072 | Share one split-wave group barrier across consecutive plain LDS reads in the same block. | #901 |
+| 262144 | A wave64 compute program proven not to need 64-lane waves runs as 32-lane host waves, each a wave of its own, on the per-lane path. The proof refuses a program that reads other lanes or a lane mask as a number, branches on VCC or on a mask-made SCC, writes scalar memory, sends messages, reads the group info, keeps a scalar from a loop lanes leave apart, has a title barrier some thread skips, or passes LDS between lanes of one console wave. A first-lane read must read a value the same in both halves. Elsewhere the output is as before. On a 21,579-program corpus 65 compute programs change, all from console flow taken only for their first-lane reads. | #745 (C3.1) |
 
 These bits preserve the ordinary lowering's inputs, outputs, and lane selection (or declared depth order for bit 512). Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 

@@ -265,21 +265,29 @@ impl Audit {
             for spans in writes.ranges.values_mut() {
                 merge(spans);
             }
+            let has_global = writes.ranges.contains_key(&None);
+            let mut hints = Vec::new();
             for (&key, t) in textures
                 .iter_mut()
                 .filter(|(_, t)| !t.kept_from_memory() && !t.gpu_written && !t.info.written_kind())
             {
+                let has_pool = t.pool_origin.is_some_and(|(id, _)| writes.ranges.contains_key(&Some(id)));
+                if !has_global && !has_pool {
+                    continue;
+                }
                 let size = t.info.size;
-                let mut hints: Vec<_> =
-                    writes.overlap(None, t.info.memory as usize, size).collect();
-                if let Some((id, offset)) = t.pool_origin {
+                hints.clear();
+                if has_global {
+                    hints.extend(writes.overlap(None, t.info.memory as usize, size));
+                }
+                if has_pool && let Some((id, offset)) = t.pool_origin {
                     hints.extend(writes.overlap(Some(id), offset as usize, size));
                 }
                 if hints.is_empty() {
                     continue;
                 }
                 self.matched += 1;
-                t.write_watch.hints.extend(hints);
+                t.write_watch.hints.extend(hints.iter().cloned());
                 merge(&mut t.write_watch.hints);
                 if t.write_watch.hints.len() > 64 {
                     t.write_watch.hints.clear();

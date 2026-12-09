@@ -256,6 +256,15 @@ impl<B: GraphicsBackend> Clone for Pipe<B> {
 
 pub type GuessKey = (Vec<u32>, bool);
 
+/// Cached preparation for a guessed pipeline draw whose Metal compile was put off.
+#[derive(Clone)]
+pub struct PendingGuess {
+    pub vs: Option<Arc<baremetal_shader::emit::HostShader>>,
+    pub state: super::state::Graphics,
+    pub reads: Vec<(String, u32)>,
+    pub render_key: [u8; 32],
+}
+
 /// The shaders of a guessed pipeline and the host pipelines made from them so far.
 pub struct Guessed<B: GraphicsBackend> {
     pub vs: Arc<baremetal_shader::emit::HostShader>,
@@ -268,6 +277,8 @@ pub struct Guessed<B: GraphicsBackend> {
     pub(crate) vs_source: Arc<crate::pipeline::Shader>,
     /// By the strides and rectangle-strip flag they were made for.
     pub made: std::cell::RefCell<HashMap<GuessKey, Pipe<B>>>,
+    /// Guessed draws waiting on a background Metal compile.
+    pub pending: std::cell::RefCell<HashMap<(GuessKey, TargetFormats), PendingGuess>>,
 }
 
 /// An operation that must keep its place between list submissions in the held FIFO.
@@ -404,7 +415,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) sync_serial: u64,
     pub(super) sweep_frame: super::textures::sweep::SweepFrame,
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
-    pub(super) ensure_memo: super::FxMap<(u64, usize), super::textures::bake::EnsureMemo>,
+    pub(super) ensure_memo: super::textures::bake::EnsureMemoTable,
     /// Held segments by address: a weak handle (so the address cannot be reused while listed),
     /// the `sync_serial` they were last scanned at, and cached scan inputs (`BAREMETAL_BAKE_HELD_ONCE`).
     #[allow(clippy::type_complexity)]
@@ -453,9 +464,12 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) trimmed: super::FxSet<usize>,
     pub(super) trimmed_queue: Vec<usize>,
     pub(super) trimmed_pool_gen: u64,
-    /// `BAREMETAL_COLD_HEAP_EVICT=1` (off by default): allow `keep_to_budget` to evict
+    /// `BAREMETAL_COLD_HEAP_EVICT` (`auto`, `1`, or `0`): allow `keep_to_budget` to evict
     /// memory-only textures still shown by descriptor heap entries once idle and retired.
     pub(super) cold_heap_evict: bool,
+    /// True when `cold_heap_evict` was enabled automatically by `auto` on `<= 24 GiB` Macs
+    /// (pressure-gated in `keep_to_budget`), false when forced on explicitly or in unit tests.
+    pub(super) cold_heap_auto: bool,
     /// Monotonic GPU submission epoch advanced on each executed piece, and the highest epoch whose
     /// in-flight work has completed across all queues.
     pub(super) gpu_epoch: u64,
@@ -526,6 +540,20 @@ const TRACE_ACTION_HOLD: std::time::Duration = std::time::Duration::from_secs(1)
 /// `BAREMETAL_HOLD_LIMIT` read as a limit: none when unset, `0` or not a number. Off by default:
 /// in a world load (M5 Max, 2026-11-28) waits that went on by themselves were held for up to
 /// 29.6 s, and a 20 s limit broke one of them, after which the run drew no frame again.
+/// Enables cold-heap texture eviction by default on `<= 24 GiB` Macs (`auto`) so post-cutscene
+/// streaming stays under Metal's working-set guard (`13,639 MiB` on 24 GB) even without
+/// `--low-memory`. Returns `(enabled, auto)`.
+fn cold_heap_evict_setting(var: Option<&str>, physical_memory: u64) -> (bool, bool) {
+    match var.map(str::trim) {
+        Some("1") | Some("on") | Some("true") => (true, false),
+        Some("0") | Some("off") | Some("false") => (false, false),
+        _ => {
+            let auto = (physical_memory >> 30) <= 24;
+            (auto, auto)
+        }
+    }
+}
+
 fn parse_hold_limit(value: Option<&str>) -> Option<std::time::Duration> {
     match value.and_then(|v| v.trim().parse::<u64>().ok()) {
         None | Some(0) => None,
@@ -589,7 +617,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_mapped: super::FxSet::default(),
             sync_serial: 0,
             sweep_frame: Default::default(),
-            ensure_memo: super::FxMap::default(),
+            ensure_memo: Default::default(),
             held_scanned: super::FxMap::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
@@ -615,7 +643,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,
-            cold_heap_evict: std::env::var("BAREMETAL_COLD_HEAP_EVICT").as_deref() == Ok("1"),
+            cold_heap_evict: {
+                let var = baremetal_core::switches::COLD_HEAP_EVICT.var().ok();
+                #[cfg(all(target_os = "macos", not(test)))]
+                { cold_heap_evict_setting(var.as_deref(), baremetal_metal::metal::physical_memory()).0 }
+                #[cfg(not(all(target_os = "macos", not(test))))]
+                { cold_heap_evict_setting(var.as_deref(), u64::MAX).0 }
+            },
+            cold_heap_auto: {
+                let var = baremetal_core::switches::COLD_HEAP_EVICT.var().ok();
+                #[cfg(all(target_os = "macos", not(test)))]
+                { cold_heap_evict_setting(var.as_deref(), baremetal_metal::metal::physical_memory()).1 }
+                #[cfg(not(all(target_os = "macos", not(test))))]
+                { cold_heap_evict_setting(var.as_deref(), u64::MAX).1 }
+            },
             gpu_epoch: 0,
             retired_epoch: 0,
             queue_fences: super::FxMap::default(),
@@ -1452,6 +1493,8 @@ mod timer_cpu_tests {
     #[test]
     fn a_signal_whose_fence_or_queue_was_not_made_is_kept_until_it_can_be() {
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        // Copy-back (on by default) gives each queue's work a signal of its own; this counts the title's.
+        t.set_texture_back(false);
         t.host.backend.refuse_fences.set(true);
         t.signal_queue(1, 2, 0, 3);
         t.held
@@ -1582,6 +1625,8 @@ mod timer_cpu_tests {
     #[test]
     fn a_kept_cpu_signal_does_not_outlive_its_fence() {
         let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        // Copy-back (on by default) gives each queue's work a signal of its own; this counts the title's.
+        t.set_texture_back(false);
         t.host.backend.refuse_fences.set(true);
         t.signal_cpu(10, 0, 5);
         t.forget_fence(10);
@@ -1673,5 +1718,15 @@ mod timer_cpu_tests {
         assert_eq!(parse_hold_limit(Some("0")), None);
         assert_eq!(parse_hold_limit(Some("soon")), None);
         assert_eq!(parse_hold_limit(Some(" 45 ")), Some(std::time::Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn cold_heap_evict_defaults_on_for_small_macs_unless_overridden() {
+        assert_eq!(cold_heap_evict_setting(None, 24 << 30), (true, true));
+        assert_eq!(cold_heap_evict_setting(None, 16 << 30), (true, true));
+        assert_eq!(cold_heap_evict_setting(None, 48 << 30), (false, false));
+        assert_eq!(cold_heap_evict_setting(Some("0"), 24 << 30), (false, false));
+        assert_eq!(cold_heap_evict_setting(Some("off"), 24 << 30), (false, false));
+        assert_eq!(cold_heap_evict_setting(Some("1"), 48 << 30), (true, false));
     }
 }

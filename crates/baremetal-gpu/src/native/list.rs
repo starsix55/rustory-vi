@@ -227,6 +227,9 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// the view's range: tried again when the pool table changes over that range
     /// (`NativeHost::refresh_spans`).
     pub unmapped: std::cell::RefCell<std::collections::BTreeMap<usize, (u64, u64)>>,
+    /// Conservative page-aligned VA bounds `(min_start, max_end)` over entries currently in
+    /// [`Self::unmapped`] (`(u64::MAX, 0)` when empty) so `refresh_spans` skips untouched heaps.
+    pub unmapped_bounds: std::cell::Cell<(u64, u64)>,
     /// The entries that show a plane of a depth texture's writable twin (an unordered access
     /// view of the depth texture, `NativeHost::twin_plane`), with the depth texture's key.
     pub twin_uavs: std::cell::RefCell<Entries<usize>>,
@@ -250,9 +253,41 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,
+    /// Bumped whenever `mirrored` or `images` mutates so `EnsureMemo` can validate unchanged slots
+    /// without borrowing `images`/`mirrored`/`resource_versions` per index.
+    pub mirror_epoch: std::cell::Cell<u64>,
+    /// Conservative superset bitmask (`META_*`) of non-empty auxiliary slot maps (`spanned`,
+    /// `unmapped`, `own_buffers`, `twin_uavs`, `twin_srvs`, `depth_srvs`). Allows fast paths to
+    /// skip `RefCell` borrows on clean/empty heaps.
+    pub(crate) aux_bits: std::cell::Cell<u16>,
     /// `BAREMETAL_TRACE_DESCRIPTORS` (#15): the entries last attempted from a record that could
     /// not be read, with what that attempt left them compared with. Here, they go with the heap.
     pub(crate) unread: super::descriptor_trace::Unread,
+}
+
+impl<B: GraphicsBackend> NativeHeap<B> {
+    /// Expands [`Self::unmapped_bounds`] to cover `[addr, addr + len)` rounded out to 64 KiB pages.
+    #[inline]
+    pub(crate) fn note_unmapped_range(&self, addr: u64, len: u64) {
+        const PAGE: u64 = 1 << 16;
+        let a = addr & !(PAGE - 1);
+        let b = match addr.checked_add(len).and_then(|end| end.checked_add(PAGE - 1)) {
+            Some(end) => end & !(PAGE - 1),
+            None => u64::MAX,
+        };
+        let (cur_min, cur_max) = self.unmapped_bounds.get();
+        if b < a {
+            self.unmapped_bounds.set((0, u64::MAX));
+        } else {
+            self.unmapped_bounds.set((cur_min.min(a), cur_max.max(b)));
+        }
+    }
+
+    /// Clears [`Self::unmapped_bounds`] when [`Self::unmapped`] becomes empty.
+    #[inline]
+    pub(crate) fn clear_unmapped_bounds(&self) {
+        self.unmapped_bounds.set((u64::MAX, 0));
+    }
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -483,6 +518,20 @@ impl Shown {
     pub fn new(count: usize, dense: bool) -> Self {
         Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
     }
+
+    #[inline]
+    pub(super) fn shows_mut(&mut self, index: usize, resource: Option<usize>) {
+        match resource {
+            Some(r) => {
+                if self.of.insert(index, r) != Some(r) {
+                    self.entries.entry(r).or_default().push(index);
+                }
+            }
+            None => {
+                self.of.remove(&index);
+            }
+        }
+    }
 }
 
 /// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
@@ -499,6 +548,52 @@ impl OwnShown {
 }
 
 impl<B: GraphicsBackend> NativeHeap<B> {
+    #[inline]
+    pub(crate) fn note_aux(&self, bit: u16) {
+        let cur = self.aux_bits.get();
+        if cur & bit == 0 {
+            self.aux_bits.set(cur | bit);
+        }
+    }
+
+    #[inline]
+    pub(super) fn bump_mirror_epoch(&self) {
+        self.mirror_epoch.set(self.mirror_epoch.get().wrapping_add(1));
+    }
+
+    #[inline]
+    pub(super) fn remove_mirrored(&self, index: usize) {
+        if self.mirrored.borrow_mut().remove(&index).is_some() {
+            self.bump_mirror_epoch();
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove_mirrored_meta(&self, index: usize) -> u16 {
+        match self.mirrored.borrow_mut().remove(&index) {
+            Some(old) => {
+                self.bump_mirror_epoch();
+                old.meta()
+            }
+            None => super::host::META_ALL,
+        }
+    }
+
+    #[inline]
+    pub(super) fn swap_mirrored(&self, index: usize, stamp: super::host::MirrorStamp) -> u16 {
+        let mut pending = self.pending_mirror.borrow_mut();
+        if !pending.is_empty() { pending.remove(&index); }
+        let old = self.mirrored.borrow_mut().insert(index, stamp);
+        self.bump_mirror_epoch();
+        old.map_or(super::host::META_ALL, |s| s.meta())
+    }
+
+    #[inline]
+    pub(super) fn insert_mirrored(&self, index: usize, stamp: super::host::MirrorStamp) {
+        self.mirrored.borrow_mut().insert(index, stamp);
+        self.bump_mirror_epoch();
+    }
+
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
         let Shown { of, entries, .. } = &mut *self.images.borrow_mut();
@@ -512,12 +607,12 @@ impl<B: GraphicsBackend> NativeHeap<B> {
                 of.remove(&index);
             }
         }
+        self.bump_mirror_epoch();
     }
 
+    #[inline]
     pub fn mark_mirrored(&self, index: usize, stamp: super::host::MirrorStamp) {
-        let mut pending = self.pending_mirror.borrow_mut();
-        if !pending.is_empty() { pending.remove(&index); }
-        self.mirrored.borrow_mut().insert(index, stamp);
+        let _ = self.swap_mirrored(index, stamp);
     }
 
     pub fn shown(&self, index: usize) -> Option<usize> {
@@ -555,6 +650,9 @@ impl<B: GraphicsBackend> NativeHeap<B> {
         } else {
             gone.insert(resource, listed.clone());
         }
+        if !listed.is_empty() {
+            self.bump_mirror_epoch();
+        }
         listed
     }
 
@@ -590,6 +688,7 @@ impl<B: GraphicsBackend> NativeHeap<B> {
                 if own.of.insert(index, r) != Some(r) {
                     own.entries.entry(r).or_default().push(index);
                 }
+                self.note_aux(super::host::META_OWN);
             }
             None => {
                 if !own.of.is_empty() {
@@ -636,7 +735,7 @@ pub struct Binding {
     pub atomic_locks: bool,
     /// The pixel stage's own arguments, when the pipeline has a pixel shader that reads any
     /// (a stage has an argument block of its own; this one is the vertex stage's).
-    pub ps: Option<Rc<Binding>>,
+    pub ps: Option<std::sync::Arc<Binding>>,
     /// Some user data takes the heap index of a view of a root view's buffer (and the address's
     /// offset in it): the heap needs the view pairs.
     pub root_views: bool,
@@ -657,6 +756,8 @@ pub struct Binding {
     pub heap_access: StageHeapAccess,
     /// This compute stage uses only raw/structured buffers, CBVs and samplers.
     pub buffer_only: bool,
+    /// This compute stage has complete handle annotations and writes no texture or typed-buffer UAV.
+    pub texture_write_free: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
     pub texture_indices: Vec<StageTextureIndex>,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
@@ -666,7 +767,7 @@ pub struct Binding {
     /// describes its first pass only.
     pub split_mesh: bool,
     /// The pipeline's name (its shaders' hashes), for diagnostics.
-    pub name: Rc<str>,
+    pub name: std::sync::Arc<str>,
     /// A described pipeline's rectangle-list variant whose vertex shader fetches stage-in
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
@@ -717,6 +818,8 @@ pub enum StageHeapElem {
 pub struct StageHeapAccess {
     /// Whether this stage has any unbounded resource-heap read or write.
     pub unbounded: bool,
+    /// Whether this stage has an unbounded buffer, typed-buffer, writable, or unannotated handle.
+    pub unbounded_buffers: bool,
     /// Whether any unbounded resource-heap handle in this stage is an unordered-access view.
     pub unbounded_writes: bool,
     /// Deduplicated statically-bounded resource-heap accesses of this stage.
@@ -727,6 +830,7 @@ impl Default for StageHeapAccess {
     fn default() -> Self {
         StageHeapAccess {
             unbounded: true,
+            unbounded_buffers: true,
             unbounded_writes: true,
             bounded: Vec::new(),
         }
@@ -802,6 +906,7 @@ impl Binding {
             heap: shader.heap,
             heap_access: info.heap_access,
             buffer_only: info.buffer_only,
+            texture_write_free: info.texture_write_free,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
@@ -862,6 +967,7 @@ impl Binding {
 struct DxilInfo {
     typed_buffers: bool,
     buffer_only: bool,
+    texture_write_free: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
 }
@@ -887,6 +993,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
         .unwrap_or(DxilInfo {
             typed_buffers: true,
             buffer_only: false,
+            texture_write_free: false,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
         })
@@ -922,7 +1029,7 @@ fn scan_dxil_info(
 ) -> Option<DxilInfo> {
     use baremetal_shader::RootType;
     use baremetal_shader::emit::{
-        HEAP_VIEWS, MEMORY_SPACE, ROOT_SRV_VIEW, ROOT_UAV_VIEW, USER_DATA_SPACE,
+        HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW, ROOT_SRV_VIEW, ROOT_UAV_VIEW, USER_DATA_SPACE,
     };
 
     #[derive(Clone, Copy)]
@@ -963,6 +1070,8 @@ fn scan_dxil_info(
         annotated: bool,
         writes: bool,
         sampled: bool,
+        texture: bool,
+        non_texture: bool,
     }
 
     use baremetal_backend::dxil::BitReader;
@@ -994,6 +1103,9 @@ fn scan_dxil_info(
     let mut has_buf_load_store = false;
     let mut has_get_dims = false;
     let mut buffer_only = prove_buffer_only;
+    let mut all_annotated = prove_buffer_only;
+    let mut writes_textures = !prove_buffer_only;
+    let mut has_typed_handle = false;
     let mut seen_symtab = false;
     let mut fn_create_from_binding: Option<u64> = None;
     let mut fn_create_from_heap: Option<u64> = None;
@@ -1002,6 +1114,7 @@ fn scan_dxil_info(
     let mut fn_raw_buf_load_f32: Option<u64> = None;
     let mut texture_reads = Vec::new();
     let mut stage_unbounded = false;
+    let mut stage_unbounded_buffers = false;
     let mut stage_unbounded_writes = false;
     let mut stage_bounded: Vec<StageHeapElem> = Vec::new();
     let mut texture_indices = Vec::new();
@@ -1204,7 +1317,7 @@ fn scan_dxil_info(
                         }
                         let fty = *defined_func_tys.get(func_idx)?;
                         func_idx += 1;
-                        if fn_create_from_heap.is_none() && !buffer_only {
+                        if fn_create_from_heap.is_none() && !buffer_only && !all_annotated {
                             r.bit = sub_end;
                             continue;
                         }
@@ -1343,17 +1456,36 @@ fn scan_dxil_info(
                                             // The emitter creates every resource handle through
                                             // these two ops and annotates it in the same function.
                                             // Kind 10 (typed buffers) can use a Metal texture view.
-                                            if buffer_only {
+                                            if all_annotated {
                                                 if Some(callee) == fn_create_from_binding || Some(callee) == fn_create_from_heap {
                                                     unannotated.push(inst_id);
                                                 } else if Some(callee) == fn_annotate {
                                                     let props = arg(2).and_then(props_raw);
-                                                    buffer_only = ops.len() == 7 && matches!(props.map(|p| p & 0xff), Some(11..=14));
+                                                    let kind = props.map(|p| p & 0xff);
+                                                    let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
+                                                    if ops.len() != 7 || props.is_none() {
+                                                        buffer_only = false;
+                                                        all_annotated = false;
+                                                        writes_textures = true;
+                                                    } else {
+                                                        if !matches!(kind, Some(11..=14)) {
+                                                            buffer_only = false;
+                                                        }
+                                                        if kind == Some(10) {
+                                                            has_typed_handle = true;
+                                                        }
+                                                        if (is_uav && !matches!(kind, Some(11..=14)))
+                                                            || !matches!(kind, Some(1..=14))
+                                                        {
+                                                            writes_textures = true;
+                                                        }
+                                                    }
                                                     let handle = arg(1)?;
                                                     if let Some(i) = unannotated.iter().position(|&id| id == handle) {
                                                         unannotated.swap_remove(i);
                                                     } else {
                                                         buffer_only = false;
+                                                        all_annotated = false;
                                                     }
                                                 }
                                             }
@@ -1373,6 +1505,9 @@ fn scan_dxil_info(
                                                 if let Some(handle) = heap_handles.iter_mut().find(|h| h.id == h_val) {
                                                     handle.annotated = true;
                                                     handle.writes |= is_uav;
+                                                    let is_texture = matches!(kind, Some(1..=9));
+                                                    handle.texture |= is_texture;
+                                                    handle.non_texture |= !is_texture;
                                                     if !is_uav && kind == Some(11) {
                                                         raw = Some(handle.index);
                                                     }
@@ -1407,13 +1542,13 @@ fn scan_dxil_info(
                                                     Some(0) => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id, index: idx_val, annotated: false, writes: false, sampled: false,
+                                                            id: h_id, index: idx_val, annotated: false, writes: false, sampled: false, texture: false, non_texture: false,
                                                         });
                                                     }
                                                     _ => {
                                                         let h_id = u32::try_from(inst_id).ok()?;
                                                         heap_handles.push(HeapHandle {
-                                                            id: h_id, index: idx_val, annotated: true, writes: true, sampled: false,
+                                                            id: h_id, index: idx_val, annotated: true, writes: true, sampled: false, texture: false, non_texture: true,
                                                         });
                                                     }
                                                 }
@@ -1439,6 +1574,7 @@ fn scan_dxil_info(
                         }
                         r.bit = sub_end;
                         buffer_only &= unannotated.is_empty();
+                        all_annotated &= unannotated.is_empty();
 
                         let node_of = |id: u32| -> Option<Node> {
                             u64::from(id)
@@ -1634,9 +1770,18 @@ fn scan_dxil_info(
                         }
 
                         let constant = |v| eval_const(v, 0, value_base, &const_int, inst_base, &nodes);
-                        let skip_null_guard = |v| match node_of(v) {
-                            Some(Node::Select(t, f)) if constant(t) == Some(HEAP_VIEWS - 1) => f,
-                            _ => v,
+                        let is_guard = |v| {
+                            matches!(constant(v), Some(c) if (NULL_BUFFER_VIEW - 1..HEAP_VIEWS).contains(&c))
+                        };
+                        let skip_null_guard = |mut v| {
+                            for _ in 0..8 {
+                                match node_of(v) {
+                                    Some(Node::Select(t, f)) if is_guard(t) => v = f,
+                                    Some(Node::Select(t, f)) if is_guard(f) => v = t,
+                                    _ => break,
+                                }
+                            }
+                            v
                         };
                         fn strip_adds(
                             mut v: u32,
@@ -1796,6 +1941,9 @@ fn scan_dxil_info(
                             } else {
                                 stage_unbounded = true;
                                 stage_unbounded_writes |= writes;
+                                let ro_texture =
+                                    handle.annotated && !handle.writes && handle.texture && !handle.non_texture;
+                                stage_unbounded_buffers |= writes || !ro_texture;
                             }
                         }
                     }
@@ -1808,11 +1956,14 @@ fn scan_dxil_info(
     dedup_stage_elems(&mut stage_bounded);
     texture_indices.sort_unstable();
     texture_indices.dedup();
+    let valid = seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len();
     Some(DxilInfo {
-        typed_buffers: has_buf_load_store || (has_get_dims && has_typed_props),
-        buffer_only: buffer_only && seen_symtab && func_idx != 0 && func_idx == defined_func_tys.len(),
+        typed_buffers: has_buf_load_store || (has_get_dims && has_typed_props) || has_typed_handle,
+        buffer_only: buffer_only && valid,
+        texture_write_free: all_annotated && !writes_textures && valid,
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
+            unbounded_buffers: stage_unbounded_buffers,
             unbounded_writes: stage_unbounded_writes,
             bounded: stage_bounded,
         },

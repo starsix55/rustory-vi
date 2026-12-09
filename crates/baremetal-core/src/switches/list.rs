@@ -239,8 +239,10 @@ super::switches! {
         "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic, Value,
         "Seconds of real guest time before CLOCK_SLOW scaling starts", requires CLOCK_SLOW;
-    COLD_HEAP_EVICT: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Over the texture budget, also evicts textures heap entries still name once idle and retired on the GPU";
+    COLD_HEAP_EVICT: Enum = "auto", Gpu, Experimental, Value,
+        "Over texture budget, evicts idle retired heap textures (auto: on on <=24 GiB Macs; 0/off disables)";
+    COMPUTE_BUDGET_MS: Int = "unset", Gpu, Experimental, Value,
+        "Limits non-builder Metal compute waits per frame after frame 300 (ms; falls back to GRAPHICS_BUDGET_MS)";
     CONSOLE_COMPUTE: Bool = "off", Gpu, Experimental, Number,
         "Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0";
     CONSOLE_PIPELINES: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -357,10 +359,12 @@ super::switches! {
         "0 disables the bounded descriptor-content cache, so each changed slot is decoded again";
     MIRROR_CACHE_KEEP: Bool = "on", Gpu, KillSwitch, Number,
         "Pool-table change keeps untouched cached descriptor snapshots (0 turns off; #537)";
-    MIRROR_CACHE_LIMIT: Int = "8192", Gpu, Experimental, Value,
+    MIRROR_CACHE_LIMIT: Int = "32768", Gpu, Experimental, Value,
         "Entries in the descriptor-content cache; unset, 0 or not a number gives 8192";
     MIRROR_DEFER: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 takes the title lock at each device descriptor creation and copy instead of deferring it";
+    NAMES_ONCE_A_FRAME: Enum = "off", Gpu, Experimental, Value,
+        "1 reuses submission texture names within a frame; verify compares with a full scan (#745)";
     NAMES_SKIP_PROTECTED: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 restores the old names-path test that counts every covered copy, heap-read or not";
     NARROW_WAVES: Enum = "auto", Gpu, Deprecated, Value,
@@ -427,6 +431,8 @@ super::switches! {
         "Folds a whole-target clear into the next draw pass's load action (B2.1 #745, expires 14 days after merge)";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    REMIRROR_OFFLOCK: Enum = "on", Gpu, Stable, Value,
+        "1/on prepares descriptor table classifications off the title lock. 0/off disables; check compares with live scans (#745)";
     RENDER_COMPILE_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a cold vertex/pixel pipeline's shader translation and Metal compile wait run under the title lock again";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -467,8 +473,10 @@ super::switches! {
         "#500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy";
     TEXTURE_ALIAS_OWNER_INDEX: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Use a reverse index for placed texture aliases (0 turns off; #627)";
-    TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
+    TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
+    TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
+        "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
     TEXTURE_BAKE_RECORD: Enum = "on", Gpu, Stable, Value,
         "Records bake candidates and texture-memory write flags (0/off disables; check compares; #745)", requires BAKE_SOURCES;
     TEXTURE_CENSUS_CACHE: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -631,6 +639,8 @@ super::switches! {
         "Restricts each compute gate's output barrier to its indirect arguments buffer (0 off)", requires CONCURRENT_COMPUTE;
     COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "off", Metal, Diagnostic, OnlyOne,
         "1: no buffer-hazard barrier between back-to-back dispatches of one pipeline; bisection aid (#329 #681)";
+    COMPUTE_HAZARD_WAW_FREE: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: skip synthetic WAW compute barriers with no title barrier (keep RAW/WAR; #329)";
     COMPUTE_NARROW_BARRIERS: Enum = "on", Metal, Stable, Value,
         "Narrows barriers in buffer-only compute passes (0/off disables; verify counts; #681)";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
@@ -659,6 +669,8 @@ super::switches! {
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 24 GiB+, pool 48 GiB+";
     METALFX_FRAME_INTERPOLATION: Bool = "off", Metal, Experimental, OnlyOne,
         "Enables MetalFX frame interpolation scaffolding at 25 real FPS or more (#745; review by 2026-12-16)";
+    MSC_COMPAT: Enum = "off", Metal, Experimental, Value,
+        "MSC flags: gfx = PositionInvariance+VertexInfToNan+2dDerivErr+SampleNanToZero; 1/on = all (expires 2026-12-30)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_GPU_FAMILY: Enum = "off", Metal, Experimental, Value,
@@ -721,6 +733,12 @@ super::switches! {
         "Extends a guessed vertex shader's trailing root constants through consecutive scalar inputs";
     LDS_BOUNDS: Bool = "off", Shader, Experimental, Number,
         "Bounds-checks shader LDS accesses (audit tracker #528; review by 2026-12-15)";
+    LDS_FIRST_INIT: Bool = "on", Shader, KillSwitch, UnlessZero,
+        "Lets thread zero initialize LDS even when EXEC masks it out (ported from foxhound, #22, expires 2026-12-16)";
+    SHADER_WIDE_LOOP_EXITS: Bool = "on", Shader, KillSwitch, UnlessZero,
+        "Retries split-wave compute loops with host-wave-uniform exits (ported from foxhound, #22, expires 2026-12-16)";
+    SHADER_WATER_TILE_LIGHTING: Bool = "on", Shader, KillSwitch, UnlessZero,
+        "Rewrites water tile allocation and lighting writers on wave32 hosts (ported from foxhound, #22, expires 2026-12-16)";
     NO_CONSOLE_FLOW: Bool = "off", Shader, KillSwitch, Number,
         "Uses the upstream lowering alone, never the console-flow lowering; part of the shader cache key";
     NO_DEAD_EDGE_MEMO: Bool = "off", Shader, KillSwitch, Number,

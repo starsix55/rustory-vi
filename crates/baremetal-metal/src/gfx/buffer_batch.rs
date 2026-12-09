@@ -81,7 +81,7 @@ impl Metal {
     fn stage_dense_raw_entry(
         heap: &Heap,
         state: &mut crate::dense::Dense<Res, TextureObject>,
-        ro: &mut std::collections::HashSet<usize>,
+        ro: &mut std::collections::HashSet<usize, crate::metal::FxBuild>,
         index: usize,
         allocation: &ProtocolObject<dyn MTLResource>,
         id: usize,
@@ -135,7 +135,10 @@ impl Metal {
         assert!(entries.windows(2).all(|w| w[0].index < w[1].index));
         assert!(entries.last().is_some_and(|e| e.index < heap.count));
         let dense = heap.dense.as_ref().expect("dense heap");
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+        static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let workers = *WORKERS.get_or_init(|| {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(6))
+        });
         let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
 
         if entries.len() < MIN_PARALLEL || workers == 1 {
@@ -269,6 +272,127 @@ impl Metal {
             frame_time::count(Metric::MirrorBuffer, written - null);
         }
     }
+
+    /// Writes distinct pre-built descriptors in increasing index order while holding dense/residency
+    /// state across the batch instead of borrowing and querying `MTLBuffer::contents()` per slot.
+    pub fn write_descriptor_batch(&self, heap: &Heap, entries: &[(usize, Descriptor)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let Some(dense) = &heap.dense else {
+            for (index, entry) in entries {
+                self.write_descriptor(heap, *index, entry);
+            }
+            return;
+        };
+        if entries.len() == 1 {
+            self.write_descriptor(heap, entries[0].0, &entries[0].1);
+            return;
+        }
+        assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(entries.last().is_some_and(|(index, _)| *index < heap.count));
+
+        let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
+        let mut state = dense.borrow_mut();
+        let mut ro = heap.read_only.borrow_mut();
+        let (mut written, mut same_count) = (0u64, 0u64);
+        let (mut invalidate_sealed, mut slices_dirty) = (false, false);
+
+        for (index, entry) in entries {
+            let index = *index;
+            let keep = entry.keep.as_ref();
+            let new_id = keep.map(|r| (&*r.0 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize);
+            let (old_id, old_view) = match state.get(index) {
+                Some((id, _, view)) => (Some(id), view),
+                None => (None, None),
+            };
+            let same_view = match (old_view, keep.and_then(|r| r.1.as_ref())) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
+                _ => false,
+            };
+            // SAFETY: checked in bounds (`entries.last().0 < heap.count`); exclusive live slot.
+            let slot = unsafe { base.add(index) };
+            // SAFETY: all three words belong to the checked slot.
+            if old_id == new_id && same_view && unsafe { slot.read_volatile() } == entry.words {
+                same_count += 1;
+                continue;
+            }
+            // SAFETY: same live slot, with descriptor-write exclusion.
+            unsafe { slot.write_volatile(entry.words) };
+            written += 1;
+            if heap.trace_mirrors {
+                frame_time::count(entry.kind, 1);
+            }
+            let read_only = keep.is_some() && !entry.can_write;
+            let ro_changed = if read_only {
+                ro.insert(index)
+            } else {
+                !ro.is_empty() && ro.remove(&index)
+            };
+            if old_id == new_id && same_view {
+                if ro_changed {
+                    slices_dirty = true;
+                    invalidate_sealed = true;
+                }
+                continue;
+            }
+            let change = match keep {
+                Some(r) => state.set(index, new_id, || r.0.clone(), r.1.clone()),
+                None => state.set(index, None, || unreachable!("nothing is named"), None),
+            };
+            if ro_changed || change.added || change.retired {
+                slices_dirty = true;
+                invalidate_sealed = true;
+            }
+            let retired_views = state.retired_views();
+            let full = state.retired() + retired_views > RETIRED_OBJECTS;
+            if heap.set.is_none() || change.added || change.retired || !same_view {
+                invalidate_sealed = true;
+            }
+            if heap.set.is_some() {
+                if change.added || change.retired {
+                    heap.dirty.set(true);
+                }
+                if retired_views > 0 {
+                    heap.views_dirty.set(true);
+                }
+                if (change.retired || retired_views > 0) && full {
+                    heap.typed_views.set(state.typed());
+                    if slices_dirty {
+                        heap.slices_dirty.set(true);
+                        slices_dirty = false;
+                    }
+                    if invalidate_sealed {
+                        heap.invalidate_sealed();
+                        invalidate_sealed = false;
+                    }
+                    drop(ro);
+                    drop(state);
+                    if heap.dirty.get() {
+                        heap.commit_set(self);
+                    } else {
+                        heap.flush_retired_views(self);
+                    }
+                    state = dense.borrow_mut();
+                    ro = heap.read_only.borrow_mut();
+                }
+            }
+        }
+        heap.typed_views.set(state.typed());
+        if slices_dirty {
+            heap.slices_dirty.set(true);
+        }
+        if invalidate_sealed {
+            heap.invalidate_sealed();
+        }
+        drop(ro);
+        drop(state);
+        self.counts.add_entry_writes(written);
+        if heap.trace_mirrors && same_count != 0 {
+            frame_time::count(Metric::EntrySame, same_count);
+        }
+    }
 }
 
 struct Slots(*mut [u64; 3]);
@@ -339,6 +463,58 @@ mod tests {
                 );
             }
             assert_eq!(batch.allocation_counts(), scalar.allocation_counts());
+            batch.commit_set(&metal);
+            scalar.commit_set(&metal);
+            assert_eq!(batch.committed(), scalar.committed());
+        }
+    }
+
+    #[test]
+    fn descriptor_batch_matches_single_writes_and_tracks_residency() {
+        let metal = Metal::new().unwrap().with_heap_sets();
+        let src = metal.create_heap_as(HeapKind::Resource, 8, true).unwrap();
+        let (a, pa) = metal.host_buffer(65536).unwrap();
+        let (b, pb) = metal.host_buffer(65536).unwrap();
+        let tex = metal
+            .create_texture(&TextureDesc {
+                mips: 2,
+                ..TextureDesc::d2(Format::Rgba8Unorm, 16, 16)
+            })
+            .unwrap();
+        let rw_tex = metal
+            .create_texture(&TextureDesc {
+                unordered_access: true,
+                ..TextureDesc::d2(Format::Rgba8Unorm, 8, 8)
+            })
+            .unwrap();
+        metal.write_buffer(&src, 0, &a, pa, 64);
+        metal.write_buffer(&src, 1, &b, pb, 128);
+        metal.write_typed_buffer(&src, 2, &a, pa, 256, Format::R32Uint, true);
+        metal.write_texture(&src, 3, &tex, 0.0);
+        metal.write_texture(&src, 4, &rw_tex, 0.0);
+        metal.clear_entry(&src, 5);
+        let template: Vec<_> = (0..6).map(|i| src.capture_descriptor(i)).collect();
+
+        let count = 640;
+        let batch = metal.create_heap_as(HeapKind::Resource, count, true).unwrap();
+        let scalar = metal.create_heap_as(HeapKind::Resource, count, true).unwrap();
+
+        for pass in 0..3usize {
+            let entries: Vec<_> = (0..count)
+                .filter(|i| pass == 0 || i % 3 != 0)
+                .map(|i| {
+                    let kind = (i + pass * 5) % template.len();
+                    (i, template[kind].clone())
+                })
+                .collect();
+            metal.write_descriptor_batch(&batch, &entries);
+            for (index, entry) in &entries {
+                metal.write_descriptor(&scalar, *index, entry);
+                assert_eq!(batch.argument_words(*index), scalar.argument_words(*index));
+            }
+            assert_eq!(batch.allocation_counts(), scalar.allocation_counts());
+            assert_eq!(batch.typed_views.get(), scalar.typed_views.get());
+            assert_eq!(*batch.read_only.borrow(), *scalar.read_only.borrow());
             batch.commit_set(&metal);
             scalar.commit_set(&metal);
             assert_eq!(batch.committed(), scalar.committed());

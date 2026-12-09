@@ -967,6 +967,16 @@ fn a_compute_shader_stores_through_a_buffer_view_it_takes_from_the_heap() {
     let c = crate::pipeline::test_compute_container(CS_HEAP_BUFFER, &[uav], 7);
     let cs = shaders::translate(&c).unwrap();
     assert!(cs.heap && cs.root_srvs == [baremetal_shader::emit::VIEW_STRIDES]);
+    let buf_binding = crate::native::list::Binding::of(&cs);
+    assert!(
+        !buf_binding.heap_access.unbounded
+            && buf_binding.heap_access.bounded.iter().any(|e| matches!(
+                e,
+                crate::native::list::StageHeapElem::Fixed { index: 2, writes: true }
+            )),
+        "nested null guards should strip cleanly: {:?}",
+        buf_binding.heap_access
+    );
     let Some(mut t) = title() else { return };
     let f = super::addr_tests::Fixture::new(&t);
     let heap = Heap::new(&t);
@@ -3212,7 +3222,10 @@ fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
     .unwrap();
     let Pipe::Compute(pso_wf) = t.compute_pipe(&cs_wf, "wf") else { panic!("{:?}", t.shaders) };
     let wf_access = &pso_wf.binding.as_ref().unwrap().heap_access;
-    assert!(wf_access.unbounded && !wf_access.unbounded_writes, "{wf_access:?}");
+    assert!(
+        wf_access.unbounded && !wf_access.unbounded_writes && !wf_access.unbounded_buffers,
+        "{wf_access:?}"
+    );
     let before = t.host.backend.residency_counts().heap_resources;
     let mut l = NativeList::default();
     l.set_heaps(Some(&heap), None);

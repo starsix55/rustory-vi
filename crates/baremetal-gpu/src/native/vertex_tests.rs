@@ -44,6 +44,7 @@ pub(super) struct Capture {
     pub(super) refuse: std::cell::RefCell<Option<(bool, Vec<usize>)>>,
 }
 
+#[derive(Clone)]
 pub(super) enum CapturedDescriptor {
     Buffer(usize, usize, u32),
     Texture(TextureDesc),

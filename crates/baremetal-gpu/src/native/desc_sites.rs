@@ -54,13 +54,31 @@ impl Mode {
 /// it this keeps the worst case to today's behaviour, one scan late).
 pub const RESCAN_EVERY: u64 = 256;
 
+const INLINE_CHUNKS: usize = 4;
+
+#[derive(Clone, Debug)]
+enum Gens {
+    Inline([u64; INLINE_CHUNKS], u8),
+    Heap(Vec<u64>),
+}
+
+impl Gens {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
 /// The write generations of the chunks covering a table's span, read *before*
 /// its records: the mark that proves no write reached the span since.
 #[derive(Clone, Debug)]
 pub struct SpanGens {
     range: baremetal_core::desc_writes::Range,
     first_chunk: usize,
-    gens: Vec<u64>,
+    gens: Gens,
 }
 
 impl SpanGens {
@@ -74,29 +92,51 @@ impl SpanGens {
         step: u64,
     ) -> Option<Self> {
         let range = range?;
-        let gens = range.snapshot(at * step as usize, end * step as usize)?;
+        let (first_chunk, end_chunk) = range.chunk_bounds(at * step as usize, end * step as usize)?;
+        let count = end_chunk - first_chunk;
+        let gens = if count <= INLINE_CHUNKS {
+            let mut buf = [0u64; INLINE_CHUNKS];
+            range.fill_chunks(first_chunk, &mut buf[..count]);
+            Gens::Inline(buf, count as u8)
+        } else {
+            let mut v = vec![0u64; count];
+            range.fill_chunks(first_chunk, &mut v);
+            Gens::Heap(v)
+        };
         Some(Self {
             range,
-            first_chunk: at * step as usize / baremetal_core::desc_writes::CHUNK,
+            first_chunk,
             gens,
         })
     }
 
     /// Whether no write announced itself in this span's chunks since they
     /// were read.
+    #[inline]
     pub fn current(&self) -> bool {
-        self.gens
-            .iter()
-            .enumerate()
-            .all(|(i, g)| self.range.chunk_gen(self.first_chunk + i) == *g)
+        self.range.chunks_match(self.first_chunk, self.gens.as_slice())
+    }
+
+    /// Pushes merged descriptor slot sub-ranges `[a, b)` inside `first..end` (`step` bytes per
+    /// entry) whose chunk generation changed since this snapshot was taken.
+    pub fn dirty_slot_ranges(
+        &self,
+        first: usize,
+        end: usize,
+        step: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        self.range
+            .push_dirty_slots(self.first_chunk, self.gens.as_slice(), first, end, step, out);
     }
 
     /// How many of this span's chunks a write announced since `previous` read
     /// them (the announces between the two scans, for the check's counts).
     pub fn announced_since(&self, previous: &SpanGens) -> usize {
         self.gens
+            .as_slice()
             .iter()
-            .zip(&previous.gens)
+            .zip(previous.gens.as_slice())
             .filter(|(now, was)| now != was)
             .count()
     }
@@ -106,8 +146,11 @@ impl SpanGens {
     /// counts as written (the comparison is only asked of spans that match).
     pub fn wrote_entry_since(&self, previous: &SpanGens, index: usize, step: usize) -> bool {
         let chunk = index * step / baremetal_core::desc_writes::CHUNK;
-        let now = self.gens.get(chunk.wrapping_sub(self.first_chunk));
-        let was = previous.gens.get(chunk.wrapping_sub(previous.first_chunk));
+        let now = self.gens.as_slice().get(chunk.wrapping_sub(self.first_chunk));
+        let was = previous
+            .gens
+            .as_slice()
+            .get(chunk.wrapping_sub(previous.first_chunk));
         match (now, was) {
             (Some(now), Some(was)) => now != was,
             _ => true,

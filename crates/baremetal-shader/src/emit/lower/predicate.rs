@@ -486,7 +486,9 @@ impl Lower<'_> {
                 if self.block[q].is_none() {
                     continue;
                 }
-                let bit = if self.unneeded_edges().contains(&(v, n)) {
+                let bit = if self.unneeded_edges().contains(&(v, n))
+                    || self.unused_mask_input(b, n, v)
+                {
                     self.s.m.bool(false)
                 } else if let Some(&mask) = self.x.st.masks.get(&a) {
                     self.boolean(mask, at)?

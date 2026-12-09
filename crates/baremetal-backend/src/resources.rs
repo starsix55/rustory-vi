@@ -1038,6 +1038,30 @@ pub trait GraphicsBackend: ResourceBackend {
     ) -> Result<Option<Self::RenderPipeline>, String> {
         self.create_render_pipeline(desc).map(Some)
     }
+    /// Key for checking an in-flight `create_render_pipeline_within` compile without re-parsing
+    /// DXIL or re-hashing the descriptor. Default `None` always calls `create_render_pipeline_within`.
+    fn render_pipeline_compile_key(&self, _desc: &RenderPipelineDesc<'_>) -> Option<[u8; 32]> {
+        None
+    }
+    /// True if the compile identified by `key` is still in flight (capturing any defer wait).
+    fn is_render_pipeline_pending(
+        &self,
+        _key: &[u8; 32],
+        _wait: std::time::Duration,
+        _mesh: bool,
+    ) -> bool {
+        false
+    }
+    /// Waits up to `wait` for the render compile identified by `key` (capturing any defer wait),
+    /// returning `true` if still pending when `wait` expires.
+    fn wait_render_pipeline_pending(
+        &self,
+        key: &[u8; 32],
+        wait: std::time::Duration,
+        mesh: bool,
+    ) -> bool {
+        self.is_render_pipeline_pending(key, wait, mesh)
+    }
     fn submit_passes(
         &self,
         queue: &Self::Queue,

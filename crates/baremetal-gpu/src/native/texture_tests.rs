@@ -4427,7 +4427,7 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     list.set_graphics_pipeline(&pso, Topology::Triangles);
     list.set_graphics_binding(Some(Rc::new(Binding {
         name: "table_records_345".into(),
-        ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_writes: false, bounded }),
+        ps_heap_access: Some(StageHeapAccess { unbounded: true, unbounded_buffers: false, unbounded_writes: false, bounded }),
         ..Default::default()
     })));
     list.draw_instanced(3, 1, 0, 0).unwrap();
@@ -5035,6 +5035,7 @@ fn submission_sync_prepares_table_textures(exact: bool) {
         },
         ps_heap_access: (!exact).then_some(StageHeapAccess {
             unbounded: true,
+            unbounded_buffers: false,
             unbounded_writes: false,
             bounded: vec![StageHeapElem::Table { slot: 0, offset: 3, writes: false }],
         }),

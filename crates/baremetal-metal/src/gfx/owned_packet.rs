@@ -9,8 +9,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLSamplerState};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Capture<T> = Result<T, &'static str>;
@@ -35,24 +37,32 @@ impl OwnedPassPacket {
         work: &PassSubmission<'_, Metal>,
         heaps: Vec<Vec<SealedHeaps>>,
     ) -> Capture<Self> {
-        Self::capture_with_options(work, heaps, false)
+        Self::capture_with_options(work, heaps, false, true)
     }
 
-    pub(super) fn capture_for_worker(
+    pub(super) fn capture_for_worker_prevalidated(
         work: &PassSubmission<'_, Metal>,
         heaps: Vec<Vec<SealedHeaps>>,
     ) -> Capture<Self> {
-        Self::capture_with_options(work, heaps, true)
+        Self::capture_with_options(work, heaps, true, false)
     }
 
     fn capture_with_options(
         work: &PassSubmission<'_, Metal>,
         heaps: Vec<Vec<SealedHeaps>>,
         allow_host_leased: bool,
+        validate_heaps: bool,
     ) -> Capture<Self> {
         let slices: Vec<_> = heaps.iter().map(Vec::as_slice).collect();
-        pass_heaps::validate_generations_with(work.passes, &slices, allow_host_leased)
-            .map_err(|_| "invalid ready descriptor generations")?;
+        if validate_heaps {
+            pass_heaps::validate_generations_with(work.passes, &slices, allow_host_leased)
+                .map_err(|_| "invalid ready descriptor generations")?;
+        } else {
+            debug_assert!(
+                pass_heaps::validate_generations_with(work.passes, &slices, allow_host_leased)
+                    .is_ok()
+            );
+        }
         let mut capture = Graph {
             allow_host_leased,
             ..Default::default()
@@ -79,6 +89,17 @@ impl OwnedPassPacket {
 
     pub fn pass_count(&self) -> usize {
         self.passes.len()
+    }
+
+    pub(super) fn arm_worker_fences(&self) -> Vec<Arc<AtomicUsize>> {
+        let mut fences = Vec::with_capacity(self.waits.len() + self.signals.len());
+        for (fence, _) in self.waits.iter().chain(&self.signals) {
+            if !fences.iter().any(|seen| Arc::ptr_eq(seen, &fence.2)) {
+                fence.2.fetch_add(1, Ordering::AcqRel);
+                fences.push(fence.2.clone());
+            }
+        }
+        fences
     }
 
     /// Encode and commit every pass using the supplied descriptor generations and leases.
@@ -172,6 +193,7 @@ impl OwnedPassPacket {
 struct Store<T> {
     ids: HashMap<usize, usize, FxBuild>,
     objects: Vec<T>,
+    last: Option<(usize, usize)>,
 }
 
 impl<T> Default for Store<T> {
@@ -179,20 +201,26 @@ impl<T> Default for Store<T> {
         Self {
             ids: HashMap::with_hasher(FxBuild::default()),
             objects: Vec::new(),
+            last: None,
         }
     }
 }
 
 impl<T> Store<T> {
     fn retain(&mut self, object: &T, snapshot: impl FnOnce() -> T) -> usize {
-        *self
-            .ids
-            .entry(std::ptr::from_ref(object) as usize)
-            .or_insert_with(|| {
-                let index = self.objects.len();
-                self.objects.push(snapshot());
-                index
-            })
+        let ptr = std::ptr::from_ref(object) as usize;
+        if let Some((last_ptr, last_index)) = self.last
+            && last_ptr == ptr
+        {
+            return last_index;
+        }
+        let index = *self.ids.entry(ptr).or_insert_with(|| {
+            let index = self.objects.len();
+            self.objects.push(snapshot());
+            index
+        });
+        self.last = Some((ptr, index));
+        index
     }
 }
 
@@ -203,6 +231,9 @@ struct Graph {
     textures: Store<Texture>,
     compute: Store<Pipeline>,
     render: Store<RenderPipeline>,
+    resource_indices: Vec<usize>,
+    heap_ranges: Vec<HeapRange>,
+    vertex_buffers: Vec<(usize, BufferLocation)>,
 }
 
 struct Objects {
@@ -210,6 +241,9 @@ struct Objects {
     textures: Vec<Texture>,
     compute: Vec<Pipeline>,
     render: Vec<RenderPipeline>,
+    resource_indices: Vec<usize>,
+    heap_ranges: Vec<HeapRange>,
+    vertex_buffers: Vec<(usize, BufferLocation)>,
 }
 
 pub(super) struct GpuLease {
@@ -241,6 +275,9 @@ impl From<Graph> for Objects {
             textures: graph.textures.objects,
             compute: graph.compute.objects,
             render: graph.render.objects,
+            resource_indices: graph.resource_indices,
+            heap_ranges: graph.heap_ranges,
+            vertex_buffers: graph.vertex_buffers,
         }
     }
 }
@@ -337,34 +374,43 @@ impl Graph {
 
 struct Access {
     all_stages: u8,
+    all_buffer_stages: u8,
     all_writes: bool,
-    ranges: Vec<HeapRange>,
+    ranges: Range<usize>,
     ranges_complete: bool,
     buffer_only: bool,
+    writes_textures: bool,
+    reads_typed_buffers: bool,
     root_title_buffers: bool,
 }
 
-impl From<HeapAccess<'_>> for Access {
-    fn from(access: HeapAccess<'_>) -> Self {
+impl Access {
+    fn capture(graph: &mut Graph, access: HeapAccess<'_>) -> Self {
+        let start = graph.heap_ranges.len();
+        graph.heap_ranges.extend_from_slice(access.ranges);
         Self {
             all_stages: access.all_stages,
+            all_buffer_stages: access.all_buffer_stages,
             all_writes: access.all_writes,
-            ranges: access.ranges.to_vec(),
+            ranges: start..graph.heap_ranges.len(),
             ranges_complete: access.ranges_complete,
             buffer_only: access.buffer_only,
+            writes_textures: access.writes_textures,
+            reads_typed_buffers: access.reads_typed_buffers,
             root_title_buffers: access.root_title_buffers,
         }
     }
-}
 
-impl Access {
-    fn borrow(&self) -> HeapAccess<'_> {
+    fn borrow<'a>(&self, objects: &'a Objects) -> HeapAccess<'a> {
         HeapAccess {
             all_stages: self.all_stages,
+            all_buffer_stages: self.all_buffer_stages,
             all_writes: self.all_writes,
-            ranges: &self.ranges,
+            ranges: &objects.heap_ranges[self.ranges.clone()],
             ranges_complete: self.ranges_complete,
             buffer_only: self.buffer_only,
+            writes_textures: self.writes_textures,
+            reads_typed_buffers: self.reads_typed_buffers,
             root_title_buffers: self.root_title_buffers,
         }
     }
@@ -372,7 +418,7 @@ impl Access {
 
 struct Arguments {
     root: RootArgs,
-    resources: Vec<usize>,
+    resources: Range<usize>,
     access: Access,
     root_heap_views: Option<Vec<(usize, bool)>>,
     indirect: Option<BufferLocation>,
@@ -389,13 +435,16 @@ impl Graph {
         indirect: Option<(&Buffer, *const u8)>,
         count: Option<(&Buffer, *const u8, u32)>,
     ) -> Capture<Arguments> {
+        let res_start = self.resource_indices.len();
+        for buffer in resources {
+            let idx = self.buffer(buffer)?;
+            self.resource_indices.push(idx);
+        }
+        let res_end = self.resource_indices.len();
         Ok(Arguments {
             root: root.clone(),
-            resources: resources
-                .iter()
-                .map(|buffer| self.buffer(buffer))
-                .collect::<Capture<_>>()?,
-            access: access.into(),
+            resources: res_start..res_end,
+            access: Access::capture(self, access),
             root_heap_views: root_heap_views.clone(),
             indirect: indirect
                 .map(|(buffer, address)| self.location(buffer, address))
@@ -411,7 +460,7 @@ impl Graph {
 
 impl Arguments {
     fn resources<'a>(&self, objects: &'a Objects) -> Vec<&'a Buffer> {
-        self.resources
+        objects.resource_indices[self.resources.clone()]
             .iter()
             .map(|&index| &objects.buffers[index])
             .collect()
@@ -445,7 +494,7 @@ impl OwnedDispatch {
             root: args.root.clone(),
             resources: args.resources(objects),
             heaps: Default::default(),
-            heap_access: args.access.borrow(),
+            heap_access: args.access.borrow(objects),
             root_heap_views: args.root_heap_views.clone(),
             groups: self.groups,
             threads_per_group: self.threads_per_group,
@@ -463,7 +512,7 @@ struct OwnedDraw {
     arguments: Arguments,
     fragment_root: Option<RootArgs>,
     object_root: Option<RootArgs>,
-    vertex_buffers: Vec<(usize, BufferLocation)>,
+    vertex_buffers: Range<usize>,
     index_buffer: Option<BufferLocation>,
     call: DrawCall,
 }
@@ -479,10 +528,9 @@ impl OwnedDraw {
             fragment_root: self.fragment_root.clone(),
             object_root: self.object_root.clone(),
             heaps: Default::default(),
-            heap_access: args.access.borrow(),
+            heap_access: args.access.borrow(objects),
             resources: args.resources(objects),
-            vertex_buffers: self
-                .vertex_buffers
+            vertex_buffers: objects.vertex_buffers[self.vertex_buffers.clone()]
                 .iter()
                 .map(|&(slot, at)| {
                     let (buffer, address) = objects.buffer(at);
@@ -603,13 +651,14 @@ impl Graph {
                             )?,
                             fragment_root: d.fragment_root.clone(),
                             object_root: d.object_root.clone(),
-                            vertex_buffers: d
-                                .vertex_buffers
-                                .iter()
-                                .map(|&(slot, buffer, address)| {
-                                    self.location(buffer, address).map(|at| (slot, at))
-                                })
-                                .collect::<Capture<_>>()?,
+                            vertex_buffers: {
+                                let start = self.vertex_buffers.len();
+                                for &(slot, buffer, address) in &d.vertex_buffers {
+                                    let at = self.location(buffer, address)?;
+                                    self.vertex_buffers.push((slot, at));
+                                }
+                                start..self.vertex_buffers.len()
+                            },
                             index_buffer: d
                                 .index_buffer
                                 .map(|(buffer, address)| self.location(buffer, address))

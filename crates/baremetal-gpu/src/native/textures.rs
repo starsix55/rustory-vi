@@ -35,6 +35,20 @@ const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
 
+/// Maps a title DXGI format and resource flags to its host backend [`Format`].
+pub(crate) fn host_format(dxgi_format: u32, flags: u32) -> Option<Format> {
+    let mut fmt = format(dxgi_format)?;
+    // A typeless 32-bit or 16-bit float is a depth target when the texture is one.
+    if flags & DEPTH_STENCIL != 0 {
+        if fmt == Format::R32Float {
+            fmt = Format::D32Float;
+        } else if fmt == Format::R16Unorm {
+            fmt = Format::D16Unorm;
+        }
+    }
+    Some(fmt)
+}
+
 #[cfg(target_os = "macos")]
 mod attachments;
 #[cfg(target_os = "macos")]
@@ -43,6 +57,8 @@ pub(crate) mod helpers;
 mod in_title;
 #[cfg(target_os = "macos")]
 mod memory_trace;
+#[cfg(target_os = "macos")]
+pub(super) mod names;
 #[cfg(target_os = "macos")]
 pub(super) mod over_memory;
 pub(super) mod shared_views;
@@ -366,15 +382,7 @@ impl TextureInfo {
 
     /// The backend's description of it; `None` for formats or shapes the host does not know.
     pub fn desc(&self) -> Option<TextureDesc> {
-        let depth = self.flags & DEPTH_STENCIL != 0;
-        let mut format = format(self.format)?;
-        // A typeless 32-bit float is a depth target when the texture is one.
-        if depth && format == Format::R32Float {
-            format = Format::D32Float;
-        }
-        if depth && format == Format::R16Unorm {
-            format = Format::D16Unorm;
-        }
+        let format = host_format(self.format, self.flags)?;
         let (dim, d) = match self.dimension {
             Dimension::Tex3d => (TexDim::D3, self.depth_or_layers as usize),
             _ if self.depth_or_layers > 1 => (TexDim::D2Array, self.depth_or_layers as usize),
@@ -674,15 +682,20 @@ fn read_texture_chunk(
 /// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
+    let fall = |span_at: usize, dst: &mut [u8]| {
+        if super::safe_read(span_at as *const u8, dst) {
+            true
+        } else {
+            let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
+            false
+        }
+    };
     if let Some(whole) = memory.and_then(|m| {
-        m.read_mapped_with(at, out, |span_at, dst| {
-            if super::safe_read(span_at as *const u8, dst) {
-                true
-            } else {
-                let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
-                false
-            }
-        })
+        if super::plain_reads() {
+            m.read_mapped_direct(at, out, fall)
+        } else {
+            m.read_mapped_with(at, out, fall)
+        }
     }) {
         return whole;
     }
@@ -912,21 +925,22 @@ pub(super) enum BackMode {
 
 impl BackMode {
     pub(super) fn from_env() -> Self {
-        match std::env::var("BAREMETAL_TEXTURE_BACK").as_deref() {
-            Ok("1" | "water") => Self::Water,
-            Ok("all") => Self::All,
+        match baremetal_core::switches::TEXTURE_BACK.value().as_str() {
+            "1" | "water" => Self::Water,
+            "all" => Self::All,
             _ => Self::Off,
         }
     }
 
     fn includes(self, info: &TextureInfo) -> bool {
-        if info.flags & UNORDERED_ACCESS == 0 || info.render_target() {
+        if info.flags & UNORDERED_ACCESS == 0 {
             return false;
         }
         match self {
             Self::Off => false,
-            Self::All => true,
+            Self::All => !info.render_target(),
             Self::Water => {
+                // The water passes write UAVs that are also declared as render targets (#22).
                 // The shapes found by the CPU read watch in the Windows fix (victory-fork #999).
                 info.dimension == Dimension::Tex2d
                     && info.depth_or_layers == 1
@@ -936,6 +950,18 @@ impl BackMode {
                     )
             }
         }
+    }
+
+    fn accepts_layout(info: &TextureInfo, require_water_alignment: bool) -> bool {
+        let desc = &info.layout.desc;
+        // The aligned-height restriction is ported from readmet3xt-lab/foxhound (GPL-3.0), commit 467a5b5.
+        // TextureInfo already carries the console-specific XOR equations.
+        !require_water_alignment
+            || info.dimension != Dimension::Tex2d
+            || (info.width, info.height, info.depth_or_layers, info.format) != (256, 256, 1, 41)
+            || desc.swizzle != baremetal_formats::texture::Swizzle::SW_64KB_R_X
+            || (desc.mips, desc.samples) != (1, 1)
+            || (info.memory as usize).is_multiple_of(65536)
     }
 }
 
@@ -1020,10 +1046,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         let written = host.take_written();
         let Some((fence, value)) = signal else { return };
         let pools = host.memory();
+        let require_water_alignment = baremetal_core::switch_on!(baremetal_core::switches::TEXTURE_BACK_WATER_ALIGNED);
         let targets: Vec<_> = written.into_iter().filter_map(|key| {
             let t = textures.get(&key)?;
             let info = &t.info;
-            if !self.mode.includes(info) {
+            if !self.mode.includes(info) || !BackMode::accepts_layout(info, require_water_alignment) {
                 return None;
             }
             if info.size > BACK_LIMIT {
@@ -2062,30 +2089,41 @@ fn apply_probe<B: ResourceBackend>(
 
 /// The key of a texture a view names by address and description (no resource object): a number no
 /// object address has (the top bit is set).
+#[inline]
+fn mix128(a: u64, b: u64) -> u64 {
+    let r = u128::from(a) * u128::from(b);
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+#[inline]
 pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
-    let mut h = blake3::Hasher::new();
-    h.update(&address.to_le_bytes());
-    for (i, w) in description.iter().enumerate() {
-        // Words 1 and 13 are padding (stack bytes in the title's records).
-        h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
-    }
-    tagged_placed_key(h.finalize())
+    const K0: u64 = 0x9E37_79B1_85EB_CA87;
+    const K1: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const K2: u64 = 0x1656_67B1_9E37_79F9;
+    const K3: u64 = 0x85EB_CA77_C2B2_AE63;
+    // Words 1 and 13 are padding (stack bytes in the title's records).
+    let d0 = u64::from(description[0]);
+    let d1 = u64::from(description[2]) | (u64::from(description[3]) << 32);
+    let d2 = u64::from(description[4]) | (u64::from(description[5]) << 32);
+    let d3 = u64::from(description[6]) | (u64::from(description[7]) << 32);
+    let d4 = u64::from(description[8]) | (u64::from(description[9]) << 32);
+    let d5 = u64::from(description[10]) | (u64::from(description[11]) << 32);
+    let d6 = u64::from(description[12]);
+    let mut h = mix128(address ^ K0, d0 ^ K1)
+        .wrapping_add(mix128(d1 ^ K2, d2 ^ K3).rotate_left(17))
+        .wrapping_add(mix128(d3 ^ K1, d4 ^ K2).rotate_left(31))
+        .wrapping_add(mix128(d5 ^ K3, d6 ^ K0).rotate_left(47));
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    (h | (1 << 63)) as usize
 }
 
+#[inline]
 pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
-    let mut input = [0u8; 64];
-    input[..8].copy_from_slice(&address.to_le_bytes());
-    for (dest, word) in input[8..].chunks_exact_mut(4).zip(description) {
-        dest.copy_from_slice(&word.to_le_bytes());
-    }
-    // Description words 1 and 13 are padding from the title's view records.
-    input[12..16].fill(0);
-    input[60..64].fill(0);
-    tagged_placed_key(blake3::hash(&input))
-}
-
-fn tagged_placed_key(hash: blake3::Hash) -> usize {
-    (u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+    placed_key(address, description)
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
@@ -2147,8 +2185,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.stats.copy_back_checks += 1;
         let mut tiled = vec![0u8; info.size];
         // Preserve title writes and refuse a partial snapshot (which would fill holes with zero).
+        // A GPU-only target has no title upload to compare against before its first copy-back (#22).
         if read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial)
-            || t.last != Some(crate::native::content_hash::hash(&tiled))
+            || t.last.is_some_and(|last| last != crate::native::content_hash::hash(&tiled))
         {
             return;
         }
@@ -2208,6 +2247,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(placed) = placed {
             self.alias_placed_late(placed, key);
         }
+    }
+
+    /// Whether `key` is an unrealized texture waiting in [`Self::pending`].
+    pub(super) fn needs_realize(&self, key: usize) -> bool {
+        !self.pending.is_empty() && self.pending.contains_key(&key)
+    }
+
+    /// Whether any resource-object texture is currently waiting to be realized.
+    pub(in crate::native) fn needs_realize_any(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Whether a deferred `Placed` realization needs [`Self::placed_view`] or covered bookkeeping.
+    #[cfg(target_os = "macos")]
+    pub(in crate::native) fn needs_placed_realize(
+        &self,
+        address: u64,
+        res: &[u32; 14],
+        placement: bool,
+    ) -> bool {
+        if placement {
+            return true;
+        }
+        let key = placed_key(address, res);
+        !self.host.knows(key)
+            || (self.covered_clear && !self.covered.is_empty() && self.covered.contains_key(&key))
+            || self.host.is_covered(key)
     }
 
     /// Makes the host texture of title texture `key` if it has none yet and registers it for
@@ -3182,6 +3248,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// lock), so one is given up up to a sweep late (about a second); upgrade to a mark on the
     /// copies whose entries or lists changed if memory is short.
     pub(super) fn give_up_covered(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.budget.frame_names.in_flight {
+            return;
+        }
         if self.covered_queue.is_empty() {
             self.covered_queue = self.covered.keys().copied().collect();
         }
@@ -4650,6 +4720,8 @@ pub struct Budget {
     named: super::FxMap<usize, u32>,
     /// Distinguishes budget re-uploads from replacements made by the overlap path.
     evicted: super::FxSet<usize>,
+    #[cfg(target_os = "macos")]
+    frame_names: names::FrameNames,
 }
 
 impl Budget {
@@ -4657,6 +4729,33 @@ impl Budget {
     fn trace_due(&self) -> bool {
         env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") && self.logged.is_none_or(|t| t.elapsed().as_secs() >= 1)
     }
+}
+
+/// Returns `(evict_cold_heap, refresh_shown_used, idle_submissions)`:
+/// - Explicit `BAREMETAL_COLD_HEAP_EVICT=1` (`!auto`): always evict after `COLD_HEAP_IDLE` (128).
+/// - `auto` (`<= 24 GiB` Macs without `--low-memory`): stay quiet with zero cold-heap evictions while
+///   Metal stays below 91% of `run_guard`, stop artificially refreshing idle un-named heap entries past
+///   86% so they age naturally, evict `512`-idle past 91%, and ramp to `128`-idle past 94%.
+fn cold_heap_policy_for(allocated: u64, limit: u64, enabled: bool, auto: bool) -> (bool, bool, u64) {
+    const COLD_HEAP_IDLE: u64 = 128;
+    const COLD_HEAP_IDLE_AUTO: u64 = 512;
+    if !enabled {
+        return (false, true, COLD_HEAP_IDLE);
+    }
+    if !auto {
+        return (true, false, COLD_HEAP_IDLE);
+    }
+    if limit == 0 {
+        return (false, true, COLD_HEAP_IDLE_AUTO);
+    }
+    if allocated >= limit * 94 / 100 {
+        return (true, false, COLD_HEAP_IDLE);
+    }
+    if allocated >= limit * 91 / 100 {
+        return (true, false, COLD_HEAP_IDLE_AUTO);
+    }
+    let refresh_shown = allocated < limit * 86 / 100;
+    (false, refresh_shown, COLD_HEAP_IDLE_AUTO)
 }
 
 /// Submissions between working-set checks.
@@ -4733,14 +4832,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Sets the texture budget in bytes (0: none).
     pub fn set_texture_budget(&mut self, bytes: u64) {
         self.budget.limit = bytes;
-    }
-
-    /// Whether `t` (title texture `key`) may be given up: a sampled texture filled only from title
-    /// memory (not a render target, depth or GPU-written texture, nor one ever viewed for unordered
-    /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
-    /// references are all there are: `Title::textures` and the host's resources).
-    fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        !t.is_over_memory() && self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -4977,20 +5068,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if lock_traced() {
             SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        for &key in &named {
+        self.realize_names(&named);
+        self.pin_names(&named);
+        named
+    }
+
+    fn realize_names(&mut self, named: &super::FxSet<usize>) {
+        for &key in named {
             if self.host.is_evicted(key) {
                 self.realize(key);
             }
         }
+    }
+
+    fn pin_names(&mut self, named: &super::FxSet<usize>) {
         let serial = self.budget.serial;
-        for &key in &named {
+        for &key in named {
             *self.budget.named.entry(key).or_default() += 1;
             let owner = self.owner_of(key);
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
             }
         }
-        named
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
@@ -5010,11 +5109,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// ([`Self::evictable`]) until under it. One a view names again is made and uploaded again.
     /// Textures an entry shows, or the submission's tables name ([`Self::keep_named`]), are
     /// stamped used now.
+    pub(super) fn cold_heap_policy(&self) -> (bool, bool, u64) {
+        if !self.cold_heap_evict || !self.cold_heap_auto {
+            return cold_heap_policy_for(0, 0, self.cold_heap_evict, false);
+        }
+        #[cfg(target_os = "macos")]
+        let (allocated, limit) = baremetal_metal::metal::device_memory_pressure();
+        #[cfg(not(target_os = "macos"))]
+        let (allocated, limit) = (0, 0);
+        cold_heap_policy_for(allocated, limit, self.cold_heap_evict, true)
+    }
+
     pub(super) fn keep_to_budget(&mut self) {
         self.trace_memory();
         self.budget.serial += 1;
         if !self.pending_epochs.is_empty() {
             self.retire_gpu_epochs();
+        }
+        #[cfg(target_os = "macos")]
+        if self.budget.frame_names.in_flight {
+            return;
         }
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
@@ -5034,31 +5148,56 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // after 128 idle submissions once their last executing GPU epoch has retired. Off by
         // default because compute dispatches or missed bindless reads can sample an unchanged
         // heap entry after it is cleared.
-        const COLD_HEAP_IDLE: u64 = 128;
+        let (cold_heap_evict, refresh_shown_used, cold_heap_idle) = self.cold_heap_policy();
         let (mut candidates, mut cold_heap, mut shown) = (Vec::new(), Vec::new(), 0);
-        let keys: Vec<usize> = self.textures.keys().copied().collect();
-        for key in keys {
-            let t = &self.textures[&key];
-            let named = self.budget.named.contains_key(&key);
-            if named {
+        let host = &self.host;
+        let named = &self.budget.named;
+        let heap_read = &self.heap_read;
+        let retired_epoch = self.retired_epoch;
+        for (&key, t) in &mut self.textures {
+            if named.contains_key(&key) {
                 shown += t.host_bytes;
-                self.textures.get_mut(&key).expect("listed").used = serial;
-            } else if self.evictable(key, t) {
+                t.used = serial;
+                continue;
+            }
+            let cheap_memory_only = !t.is_over_memory()
+                && !t.gpu_written
+                && !t.info.render_target()
+                && !t.info.desc().is_some_and(|d| d.format.is_depth())
+                && Rc::strong_count(&t.texture) <= 2;
+            // Skip scanning every descriptor heap for non-evictable entries when neither trace nor
+            // `used` stamping needs `in_use`.
+            if !cheap_memory_only && !trace && !refresh_shown_used {
+                continue;
+            }
+            if cheap_memory_only && heap_read.get(&key).is_some_and(|&until| serial < until) {
+                if trace || refresh_shown_used {
+                    let in_use = host.texture_in_use(key);
+                    if in_use {
+                        shown += t.host_bytes;
+                        if refresh_shown_used {
+                            t.used = serial;
+                        }
+                    }
+                }
+                continue;
+            }
+            let in_use = host.texture_in_use(key);
+            if cheap_memory_only && !in_use {
                 candidates.push((key, t.host_bytes, t.used));
-            } else if self.host.texture_in_use(key) {
+            } else if in_use {
                 shown += t.host_bytes;
-                if self.cold_heap_evict {
-                    if !t.is_over_memory() && self.holds_only_memory(key, t)
-                        && Rc::strong_count(&t.texture) <= 2
-                        && !self.heap_read_lately(key)
-                        && self.retired_epoch > 0
-                        && t.last_named_epoch < self.retired_epoch
-                        && serial.saturating_sub(t.used) >= COLD_HEAP_IDLE
+                if cold_heap_evict {
+                    if cheap_memory_only
+                        && retired_epoch > 0
+                        && t.last_named_epoch < retired_epoch
+                        && serial.saturating_sub(t.used) >= cold_heap_idle
+                        && !host.ever_unordered(key)
                     {
                         cold_heap.push((key, t.host_bytes, t.used));
                     }
-                } else {
-                    self.textures.get_mut(&key).expect("listed").used = serial;
+                } else if refresh_shown_used {
+                    t.used = serial;
                 }
             }
         }
@@ -5540,7 +5679,11 @@ mod tests {
             assert!(BackMode::Water.includes(&info));
             assert!(!BackMode::Off.includes(&info));
         }
-        info.flags |= RENDER_TARGET;
+        (info.width, info.height, info.format) = (256, 256, 41);
+        info.flags = RENDER_TARGET | UNORDERED_ACCESS;
+        assert!(BackMode::Water.includes(&info));
+        assert!(!BackMode::All.includes(&info));
+        info.flags = RENDER_TARGET;
         assert!(!BackMode::Water.includes(&info));
         info.flags = UNORDERED_ACCESS;
         info.depth_or_layers = 2;
@@ -5549,6 +5692,85 @@ mod tests {
         info.format = 28;
         assert!(!BackMode::Water.includes(&info));
         assert!(BackMode::All.includes(&info));
+    }
+
+    #[test]
+    fn copy_back_initializes_the_hash_and_preserves_later_title_writes() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 1, height: 1, depth: 1, mips: 1,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        let mut memory = vec![0u8; layout.size as usize];
+        let base = memory.as_mut_ptr() as usize;
+        let size = memory.len();
+        let pool = PoolInfo { id: 1, base, len: size, memory_entry: None };
+        let pools = Arc::new(PoolTable::default());
+        pools.mapped(base, size, &pool, 0);
+        let mapped_at = pools.with_linear_mapping(base as u64, size as u64, |_, _, version| version).unwrap();
+        let mut t = Title::new(Recording::default(), pools);
+        let key = 1;
+        t.texture_created(key, TextureInfo {
+            dimension: Dimension::Tex2d, format: 41, width: 1, height: 1, depth_or_layers: 1,
+            flags: RENDER_TARGET | UNORDERED_ACCESS, layout, memory: base as *const u8, size,
+        });
+        assert!(t.realize(key));
+        assert_eq!(t.textures[&key].last, None);
+        let target = BackTarget { key, serial: t.textures[&key].serial, mapped_at };
+
+        t.host.backend.texture_readback = Some(vec![0x31; 4]);
+        t.write_back(target);
+        let first_copy = memory.clone();
+        let first_hash = t.textures[&key].last;
+
+        memory.fill(0x5a);
+        t.host.backend.texture_readback = Some(vec![0x62; 4]);
+        t.write_back(target);
+        let last = t.textures[&key].last;
+        t.texture_released(key);
+
+        assert_eq!(first_copy[..4], [0x31; 4]);
+        assert_eq!(first_hash, Some(crate::native::content_hash::hash(&first_copy)));
+        assert!(memory.iter().all(|&b| b == 0x5a));
+        assert_eq!(last, first_hash);
+    }
+
+    #[test]
+    fn water_height_readback_alignment_applies_only_to_render_xor() {
+        use baremetal_formats::texture::{Desc, Swizzle};
+
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
+        let mut info = TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 41,
+            width: 256,
+            height: 256,
+            depth_or_layers: 1,
+            flags: UNORDERED_ACCESS,
+            layout: Layout::new(&desc).unwrap(),
+            memory: std::ptr::without_provenance(0x10000),
+            size: 256 * 256 * 4,
+        };
+        assert!(BackMode::Water.includes(&info));
+        assert!(BackMode::accepts_layout(&info, true));
+        info.memory = std::ptr::without_provenance(0x10100);
+        assert!(!BackMode::accepts_layout(&info, true));
+        assert!(BackMode::accepts_layout(&info, false));
+        info.layout = Layout::new(&Desc { swizzle: Swizzle::LINEAR, ..desc }).unwrap();
+        assert!(BackMode::accepts_layout(&info, true));
     }
 
     /// Every mip, array slice and depth slice goes up and comes back where it was: 1D, 2D and 3D,
@@ -7442,5 +7664,16 @@ mod barrier_ownership_tests {
             let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
             assert_eq!(placed_key_once(address, &words), placed_key(address, &words));
         }
+    }
+
+    #[test]
+    fn cold_heap_auto_policy_is_pressure_gated() {
+        let limit = 10_000;
+        assert_eq!(cold_heap_policy_for(12_000, limit, false, true), (false, true, 128));
+        assert_eq!(cold_heap_policy_for(0, limit, true, false), (true, false, 128));
+        assert_eq!(cold_heap_policy_for(8_000, limit, true, true), (false, true, 512));
+        assert_eq!(cold_heap_policy_for(8_700, limit, true, true), (false, false, 512));
+        assert_eq!(cold_heap_policy_for(9_100, limit, true, true), (true, false, 512));
+        assert_eq!(cold_heap_policy_for(9_400, limit, true, true), (true, false, 128));
     }
 }

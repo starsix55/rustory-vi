@@ -36,10 +36,46 @@ struct Clean {
     written: Option<FxMap<(usize, usize), Written>>,
 }
 
+/// Compact resource version dependency list for across-submission clean marks: avoids heap
+/// allocation when a table references `<= 4` distinct registered resources.
+#[derive(Clone, Debug)]
+pub(super) enum ResDeps {
+    Inline { len: u8, items: [(usize, u64); 4] },
+    Many(Box<[(usize, u64)]>),
+}
+
+impl ResDeps {
+    pub fn from_slice(slice: &[(usize, u64)]) -> Self {
+        if slice.len() <= 4 {
+            let mut items = [(0usize, 0u64); 4];
+            items[..slice.len()].copy_from_slice(slice);
+            Self::Inline { len: slice.len() as u8, items }
+        } else {
+            Self::Many(slice.into())
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[(usize, u64)] {
+        match self {
+            Self::Inline { len, items } => &items[..usize::from(*len)],
+            Self::Many(items) => items,
+        }
+    }
+}
+
 /// A clean mark that survives submissions: what it was scanned under (#536).
 #[derive(Clone, Debug)]
 struct Across {
     dependencies: Dependencies,
+    /// Resource versions referenced by slots inside the span when `pending_mirror` had no
+    /// entries in range and every stamped entry either needed no host resource (`fixed_null` /
+    /// `no_resources`) or carried a single `(key, version)`. `None` falls back to requiring the
+    /// global `dependencies.resources` epoch.
+    res_deps: Option<ResDeps>,
+    /// Minimum pool generation of `mem_followed` stamps in this table (`u64::MAX` when all slots
+    /// have `fixed_null` or `no_memory`). `None` falls back to exact `dependencies.memory`.
+    mem_floor: Option<u64>,
     marked: u64,
     writes: super::desc_sites::SpanGens,
 }
@@ -121,20 +157,24 @@ impl AcrossHeap {
 
     fn invalidate(&mut self, first: usize, end: usize) {
         let mut mask = self.active_levels;
-        let mut to_remove: Vec<HeapKey> = Vec::new();
+        let mut to_remove: Option<Vec<HeapKey>> = None;
         while mask != 0 {
             let lvl = mask.trailing_zeros() as u8;
             mask &= mask - 1;
             let (b0, b1) = bucket_range(lvl, first, end);
             if b1 - b0 + 1 > self.tables.len() {
-                to_remove.clear();
+                if let Some(ref mut v) = to_remove {
+                    v.clear();
+                }
                 for &k @ (_, a, b) in self.tables.keys() {
                     if !(end <= a || b <= first) {
-                        to_remove.push(k);
+                        to_remove.get_or_insert_with(Vec::new).push(k);
                     }
                 }
-                for key in to_remove {
-                    self.remove(key);
+                if let Some(keys) = to_remove {
+                    for key in keys {
+                        self.remove(key);
+                    }
                 }
                 return;
             }
@@ -142,14 +182,16 @@ impl AcrossHeap {
                 if let Some(keys) = self.buckets.get(&(lvl, b)) {
                     for &k @ (_, a, b_end) in keys {
                         if !(end <= a || b_end <= first) {
-                            to_remove.push(k);
+                            to_remove.get_or_insert_with(Vec::new).push(k);
                         }
                     }
                 }
             }
         }
-        for key in to_remove {
-            self.remove(key);
+        if let Some(keys) = to_remove {
+            for key in keys {
+                self.remove(key);
+            }
         }
     }
 }
@@ -162,6 +204,10 @@ struct AcrossStore {
 impl AcrossStore {
     fn get(&self, (heap, id, first, end): Table) -> Option<&Across> {
         self.heaps.get(&heap)?.tables.get(&(id, first, end))
+    }
+
+    fn get_mut(&mut self, (heap, id, first, end): Table) -> Option<&mut Across> {
+        self.heaps.get_mut(&heap)?.tables.get_mut(&(id, first, end))
     }
 
     fn insert(&mut self, (heap, id, first, end): Table, value: Across) {
@@ -221,6 +267,16 @@ impl Drop for Preparation<'_> {
 }
 
 impl CleanTables {
+    #[inline]
+    pub fn has_across_heap(&self, heap: u64) -> bool {
+        self.across.borrow().heaps.contains_key(&heap)
+    }
+
+    #[inline]
+    pub fn needs_invalidate(&self, heap: u64) -> bool {
+        self.active.get() || self.has_across_heap(heap)
+    }
+
     pub fn begin(&self, enabled: bool, skips_scans: bool) -> Preparation<'_> {
         self.entries.borrow_mut().clear();
         self.active.set(enabled);
@@ -240,7 +296,37 @@ impl CleanTables {
 
     /// The parts of `table` not known clean under `dependencies`, in order. Give the vector back
     /// to [`Self::recycle`] when done.
-    pub fn gaps(&self, table @ (heap, id, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
+    pub fn gaps(&self, table: Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
+        self.gaps_with(table, dependencies, None, |_| 0)
+    }
+
+    pub fn has_across(&self, table: Table) -> bool {
+        self.skips.get() && self.across.borrow().get(table).is_some()
+    }
+
+    /// Like [`Self::gaps`], allowing across-submission marks to validate their exact resource
+    /// versions even when unrelated resources bump `dependencies.resources`, and survive unrelated
+    /// pool-table changes once `follow_title_pages` and `refresh_spans` have caught up (`followed_min`).
+    pub fn gaps_with(
+        &self,
+        table: Table,
+        dependencies: Dependencies,
+        followed_min: Option<u64>,
+        res_version: impl FnMut(usize) -> u64,
+    ) -> Vec<(usize, usize)> {
+        self.gaps_with_step(table, dependencies, followed_min, 0, res_version)
+    }
+
+    /// Like [`Self::gaps_with`], also returning only the dirty chunk sub-ranges when an
+    /// across-submission mark (`Across`) still satisfies all non-write dependencies and `step > 0`.
+    pub fn gaps_with_step(
+        &self,
+        table @ (heap, id, first, end): Table,
+        dependencies: Dependencies,
+        followed_min: Option<u64>,
+        step: usize,
+        mut res_version: impl FnMut(usize) -> u64,
+    ) -> Vec<(usize, usize)> {
         let mut gaps = std::mem::take(&mut *self.scratch.borrow_mut());
         gaps.clear();
         if first >= end {
@@ -250,17 +336,46 @@ impl CleanTables {
             gaps.push((first, end));
             return gaps;
         }
-        if self.skips.get()
-            && self.across.borrow().get(table).is_some_and(|a| {
-                a.dependencies == dependencies
-                    && self.submissions.get().saturating_sub(a.marked) < super::desc_sites::RESCAN_EVERY
-                    && a.writes.current()
+        let across_hit = if self.skips.get() {
+            self.across.borrow().get(table).and_then(|a| {
+                let valid = self.submissions.get().saturating_sub(a.marked)
+                    < super::desc_sites::RESCAN_EVERY
+                    && a.dependencies.spans == dependencies.spans
+                    && (a.dependencies.memory == dependencies.memory
+                        || (a.mem_floor.is_some()
+                            && followed_min.is_some_and(|min| a.mem_floor.unwrap_or(0) >= min)))
+                    && (a.dependencies.resources == dependencies.resources
+                        || a.res_deps.as_ref().is_some_and(|deps| {
+                            deps.as_slice()
+                                .iter()
+                                .all(|&(k, v)| v != 0 && res_version(k) == v)
+                        }));
+                if !valid {
+                    return None;
+                }
+                if a.writes.current() {
+                    Some(true)
+                } else if step > 0 {
+                    a.writes.dirty_slot_ranges(first, end, step, &mut gaps);
+                    Some(gaps.is_empty())
+                } else {
+                    None
+                }
             })
-        {
+        } else {
+            None
+        };
+        if across_hit == Some(true) {
             return gaps;
         }
         let entries = self.entries.borrow();
         let clean = entries.get(&(heap, id)).filter(|c| c.dependencies == Some(dependencies));
+        if across_hit == Some(false) {
+            if let Some(clean) = clean {
+                subtract_clean_ranges(&mut gaps, &clean.ranges);
+            }
+            return gaps;
+        }
         let Some(clean) = clean else {
             gaps.push((first, end));
             return gaps;
@@ -291,9 +406,20 @@ impl CleanTables {
 
     pub fn mark(
         &self,
+        table: Table,
+        dependencies: Dependencies,
+        writes: Option<super::desc_sites::SpanGens>,
+    ) {
+        self.mark_with_resources(table, dependencies, writes, None, None);
+    }
+
+    pub fn mark_with_resources(
+        &self,
         table @ (heap, id, first, end): Table,
         dependencies: Dependencies,
         writes: Option<super::desc_sites::SpanGens>,
+        res_deps: Option<ResDeps>,
+        mem_floor: Option<u64>,
     ) {
         if !self.active.get() || first >= end {
             return;
@@ -323,11 +449,58 @@ impl CleanTables {
                 table,
                 Across {
                     dependencies,
+                    res_deps,
+                    mem_floor,
                     marked: self.submissions.get(),
                     writes,
                 },
             );
         }
+    }
+
+    /// Incrementally repairs an existing [`Across`] entry whose chunk writes changed since last
+    /// scan, preserving `marked` so `RESCAN_EVERY` continues to force periodic full audits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_across(
+        &self,
+        table: Table,
+        dependencies: Dependencies,
+        followed_min: Option<u64>,
+        writes: super::desc_sites::SpanGens,
+        extra_res_deps: Option<ResDeps>,
+        extra_mem_floor: Option<u64>,
+        mut res_version: impl FnMut(usize) -> u64,
+    ) {
+        if !self.skips.get() {
+            return;
+        }
+        let mut store = self.across.borrow_mut();
+        let Some(a) = store.get_mut(table) else {
+            return;
+        };
+        let valid = self.submissions.get().saturating_sub(a.marked) < super::desc_sites::RESCAN_EVERY
+            && a.dependencies.spans == dependencies.spans
+            && (a.dependencies.memory == dependencies.memory
+                || (a.mem_floor.is_some()
+                    && followed_min.is_some_and(|min| a.mem_floor.unwrap_or(0) >= min)))
+            && (a.dependencies.resources == dependencies.resources
+                || a.res_deps.as_ref().is_some_and(|deps| {
+                    deps.as_slice()
+                        .iter()
+                        .all(|&(k, v)| v != 0 && res_version(k) == v)
+                }));
+        if !valid {
+            return;
+        }
+        a.writes = writes;
+        a.mem_floor = match (a.mem_floor, extra_mem_floor) {
+            (Some(old), Some(new)) => Some(old.min(new)),
+            _ => None,
+        };
+        a.res_deps = match (&a.res_deps, extra_res_deps) {
+            (Some(old), Some(extra)) => Some(merge_res_deps(old.as_slice(), extra.as_slice())),
+            _ => None,
+        };
     }
 
     /// The table's surviving clean mark's write generations (`BAREMETAL_DESC_SITES=check`, #536).
@@ -400,6 +573,50 @@ impl CleanTables {
             }
         }
     }
+}
+
+fn subtract_clean_ranges(gaps: &mut Vec<(usize, usize)>, clean: &[(usize, usize)]) {
+    if gaps.is_empty() || clean.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(gaps.len());
+    let mut ci = 0usize;
+    for &(mut a, b) in gaps.iter() {
+        while ci < clean.len() && clean[ci].1 <= a {
+            ci += 1;
+        }
+        while ci < clean.len() && clean[ci].0 < b {
+            let (ca, cb) = clean[ci];
+            if ca > a {
+                out.push((a, ca));
+            }
+            if cb >= b {
+                a = b;
+                break;
+            }
+            a = cb;
+            ci += 1;
+        }
+        if a < b {
+            out.push((a, b));
+        }
+    }
+    *gaps = out;
+}
+
+fn merge_res_deps(old: &[(usize, u64)], extra: &[(usize, u64)]) -> ResDeps {
+    if extra.is_empty() {
+        return ResDeps::from_slice(old);
+    }
+    if old.is_empty() {
+        return ResDeps::from_slice(extra);
+    }
+    let mut merged = Vec::with_capacity(old.len() + extra.len());
+    merged.extend_from_slice(old);
+    merged.extend_from_slice(extra);
+    merged.sort_unstable_by_key(|&(k, _)| k);
+    merged.dedup_by_key(|&mut (k, _)| k);
+    ResDeps::from_slice(&merged)
 }
 
 #[cfg(test)]
@@ -620,5 +837,123 @@ mod tests {
         }
         assert!(clean.across.borrow().heaps.is_empty());
         baremetal_core::desc_writes::unregister(range, 0x700_0000);
+    }
+
+    #[test]
+    fn across_mark_survives_unrelated_resource_changes_and_drops_when_referenced_resource_moves() {
+        let clean = CleanTables::default();
+        let deps = Dependencies { memory: 1, resources: 10, spans: 3 };
+        let heap = std::ptr::dangling::<()>();
+        let range = baremetal_core::desc_writes::register(0x800_0000, 0x800_0000 + 8 * 4096)
+            .expect("a free slot");
+        let writes = || super::super::desc_sites::SpanGens::new(Some(range), 0, 16, 32).expect("inside");
+        let buf_table = (0x800_0000, heap, 0, 16);
+        let tex_table = (0x800_0000, heap, 16, 32);
+        let fallback_table = (0x800_0000, heap, 32, 48);
+
+        {
+            let _begin = clean.begin(true, true);
+            clean.mark_with_resources(buf_table, deps, Some(writes()), Some(ResDeps::from_slice(&[])), Some(1));
+            clean.mark_with_resources(tex_table, deps, Some(writes()), Some(ResDeps::from_slice(&[(42, 7)])), Some(u64::MAX));
+            clean.mark_with_resources(fallback_table, deps, Some(writes()), None, None);
+        }
+
+        // Unrelated texture registration bumps global `resources` epoch, while resource 42 stays at version 7.
+        let bumped_res = Dependencies { resources: 99, ..deps };
+        {
+            let _begin = clean.begin(true, true);
+            assert!(clean.gaps_with(buf_table, bumped_res, None, |_| 0).is_empty());
+            assert!(clean.gaps_with(tex_table, bumped_res, None, |k| if k == 42 { 7 } else { 0 }).is_empty());
+            assert_eq!(clean.gaps_with(fallback_table, bumped_res, None, |_| 0), [(32, 48)]);
+        }
+
+        // Unrelated pool-table generation bump preserves followed marks unless `followed_min` exceeds `mem_floor` or is absent.
+        let bumped_mem = Dependencies { memory: 5, ..bumped_res };
+        {
+            let _begin = clean.begin(true, true);
+            assert!(clean.gaps_with(buf_table, bumped_mem, Some(1), |_| 0).is_empty());
+            assert_eq!(clean.gaps_with(buf_table, bumped_mem, Some(2), |_| 0), [(0, 16)]);
+            assert_eq!(clean.gaps_with(buf_table, bumped_mem, None, |_| 0), [(0, 16)]);
+            assert!(clean.gaps_with(tex_table, bumped_mem, Some(2), |k| if k == 42 { 7 } else { 0 }).is_empty());
+            assert_eq!(clean.gaps_with(fallback_table, bumped_mem, Some(1), |_| 0), [(32, 48)]);
+        }
+
+        // Moving or releasing resource 42 drops only `tex_table`, while `buf_table` stays clean.
+        {
+            let _begin = clean.begin(true, true);
+            assert!(clean.gaps_with(buf_table, bumped_res, None, |k| if k == 42 { 8 } else { 0 }).is_empty());
+            assert_eq!(clean.gaps_with(tex_table, bumped_res, None, |k| if k == 42 { 8 } else { 0 }), [(16, 32)]);
+            assert_eq!(clean.gaps_with(tex_table, bumped_res, None, |_| 0), [(16, 32)]);
+        }
+
+        baremetal_core::desc_writes::unregister(range, 0x800_0000);
+    }
+
+    #[test]
+    fn dirty_chunk_returns_only_written_slots_and_refresh_across_preserves_age() {
+        let clean = CleanTables::default();
+        let deps = Dependencies { memory: 1, resources: 10, spans: 3 };
+        let heap = std::ptr::dangling::<()>();
+        let range = baremetal_core::desc_writes::register(0x900_0000, 0x900_0000 + 8 * 4096)
+            .expect("a free slot");
+        // 512 slots * 32 bytes = 4 chunks of 128 slots each.
+        let table = (0x900_0000, heap, 0, 512);
+        let snap = || super::super::desc_sites::SpanGens::new(Some(range), 0, 512, 32).expect("inside");
+
+        {
+            let _begin = clean.begin(true, true);
+            clean.mark_with_resources(
+                table,
+                deps,
+                Some(snap()),
+                Some(ResDeps::from_slice(&[(1, 10)])),
+                Some(5),
+            );
+        }
+
+        // Write into chunk 1 (slots 128..256): only that chunk is returned as a gap.
+        baremetal_core::desc_writes::note_range(0x900_0000 + 4096 + 64, 32);
+        {
+            let _begin = clean.begin(true, true);
+            let pre = snap();
+            let gaps = clean.gaps_with_step(table, deps, None, 32, |_| 10);
+            assert_eq!(gaps, vec![(128, 256)]);
+            // Repairing Across with new resource (2, 10) and lower mem_floor (3) avoids a full rescan
+            // while keeping the next draw in the same submission and subsequent submissions clean.
+            clean.refresh_across(
+                table,
+                deps,
+                None,
+                pre,
+                Some(ResDeps::from_slice(&[(2, 10)])),
+                Some(3),
+                |_| 10,
+            );
+            clean.mark_with_resources(table, deps, None, None, None);
+            assert!(clean.gaps_with_step(table, deps, None, 32, |_| 10).is_empty());
+        }
+
+        // Across submission keeps repaired table clean and respects merged `mem_floor` (3) & `res_deps` (1, 2).
+        let deps_mem = Dependencies { memory: 6, resources: 11, spans: 3 };
+        {
+            let _begin = clean.begin(true, true);
+            assert!(clean.gaps_with_step(table, deps_mem, Some(3), 32, |_| 10).is_empty());
+            assert_eq!(clean.gaps_with_step(table, deps_mem, Some(4), 32, |_| 10), vec![(0, 512)]);
+            assert_eq!(
+                clean.gaps_with_step(table, deps_mem, Some(3), 32, |k| if k == 2 { 11 } else { 10 }),
+                vec![(0, 512)]
+            );
+        }
+
+        // Advancing submissions still honors RESCAN_EVERY expiry from original `marked`.
+        for _ in 0..super::super::desc_sites::RESCAN_EVERY {
+            let _begin = clean.begin(true, true);
+        }
+        {
+            let _begin = clean.begin(true, true);
+            assert_eq!(clean.gaps_with_step(table, deps_mem, Some(3), 32, |_| 10), vec![(0, 512)]);
+        }
+
+        baremetal_core::desc_writes::unregister(range, 0x900_0000);
     }
 }

@@ -73,21 +73,62 @@ impl RawProof {
 /// the table. Plain guest stores have no generation that authorizes an earlier read.
 pub(super) struct RawWrites<'a, B: DescriptorBackend> {
     enabled: bool,
+    batch_buf: bool,
+    batch_desc: bool,
     pending: Vec<BufferEntry<Rc<B::Buffer>>>,
+    pending_desc: Vec<(usize, B::Descriptor)>,
     proof: Option<&'a mut RawProof>,
 }
 
 impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
-    pub(super) fn new(host: &NativeHost<B>, traced: bool, proof: Option<&'a mut RawProof>) -> Self {
+    pub(super) fn with_scratch(
+        host: &NativeHost<B>,
+        traced: bool,
+        proof: Option<&'a mut RawProof>,
+        mut pending: Vec<BufferEntry<Rc<B::Buffer>>>,
+        mut pending_desc: Vec<(usize, B::Descriptor)>,
+    ) -> Self {
         let enabled = host.descriptor_batch == Mode::On;
         #[cfg(target_os = "macos")]
         let enabled = host.descriptor_batch != Mode::Check
             && super::super::ab::Switch::DescriptorBatch.enabled(enabled);
+        pending.clear();
+        pending_desc.clear();
+        let split = std::env::var("BAREMETAL_BATCH_SPLIT");
+        let (batch_buf, batch_desc) = match split.as_deref() {
+            Ok("buf") => (true, false),
+            Ok("desc") => (false, true),
+            _ => (true, true),
+        };
 
         Self {
             enabled: enabled && host.table_clean && !traced && !super::super::silent::on(),
-            pending: Vec::new(),
+            batch_buf,
+            batch_desc,
+            pending,
+            pending_desc,
             proof,
+        }
+    }
+
+    pub(super) fn take_scratch(
+        mut self,
+    ) -> (Vec<BufferEntry<Rc<B::Buffer>>>, Vec<(usize, B::Descriptor)>) {
+        self.pending.clear();
+        self.pending_desc.clear();
+        (self.pending, self.pending_desc)
+    }
+
+    #[inline]
+    fn last_index(&self) -> Option<usize> {
+        match (
+            self.pending.last().map(|e| e.index),
+            self.pending_desc.last().map(|(i, _)| *i),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 
@@ -99,16 +140,30 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
         kind: Quick,
         state: ([u8; 12], u64, u64),
     ) -> Option<Result<bool, String>> {
-        if self.enabled && matches!(kind, Quick::Buffer { .. }) {
-            if self.pending.last().is_some_and(|e| e.index >= index) {
+        self.mirror_pre(host, heap, index, kind, state, None)
+    }
+
+    pub(super) fn mirror_pre(
+        &mut self,
+        host: &NativeHost<B>,
+        heap: &NativeHeap<B>,
+        index: usize,
+        kind: Quick,
+        state: ([u8; 12], u64, u64),
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+    ) -> Option<Result<bool, String>> {
+        if self.enabled && self.batch_buf && matches!(kind, Quick::Buffer { .. }) {
+            if self.last_index().is_some_and(|last| last >= index) {
                 self.flush(host, heap);
             }
-            let result = host.mirror_quick_with(heap, index, kind, state, |entry| {
+            let result = host.mirror_quick_with_pre(heap, index, kind, state, pre_pool, |entry| {
                 self.pending.push(entry);
             });
             if result.is_none()
-                && self.pending.last().is_some_and(|e| e.index >= index)
-                && self.pending.binary_search_by_key(&index, |e| e.index).is_ok()
+                && ((self.pending.last().is_some_and(|e| e.index >= index)
+                    && self.pending.binary_search_by_key(&index, |e| e.index).is_ok())
+                    || (self.pending_desc.last().is_some_and(|(i, _)| *i >= index)
+                        && self.pending_desc.binary_search_by_key(&index, |(i, _)| *i).is_ok()))
             {
                 self.flush(host, heap);
             }
@@ -117,7 +172,7 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
         if let Some(proof) = self.proof.as_deref_mut()
             && matches!(kind, Quick::Buffer { .. })
         {
-            return host.mirror_quick_with(heap, index, kind, state, |entry| {
+            return host.mirror_quick_with_pre(heap, index, kind, state, pre_pool, |entry| {
                 let backend = &host.backend;
                 let expected =
                     Entry::from_buffer(backend, &entry.buffer, entry.address, entry.size);
@@ -127,19 +182,31 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
                 }
             });
         }
-        if self.pending.last().is_some_and(|e| e.index >= index)
-            && self.pending.binary_search_by_key(&index, |e| e.index).is_ok()
-        {
+        let hits_pending = self.pending.last().is_some_and(|e| e.index >= index)
+            && self.pending.binary_search_by_key(&index, |e| e.index).is_ok();
+        let hits_desc = self.pending_desc.last().is_some_and(|(i, _)| *i >= index)
+            && self.pending_desc.binary_search_by_key(&index, |(i, _)| *i).is_ok();
+        if hits_pending || hits_desc {
             self.flush(host, heap);
         }
         let (record, memory, resources) = state;
-        host.mirror_quick(heap, index, record, kind, memory, resources)
+        host.mirror_quick_pre(heap, index, record, kind, memory, resources, pre_pool)
+    }
+
+    pub(super) fn flush_before(&mut self, host: &NativeHost<B>, heap: &NativeHeap<B>, index: usize) {
+        if self.proof.is_some() || self.last_index().is_some_and(|last| last >= index) {
+            self.flush(host, heap);
+        }
     }
 
     pub(super) fn flush(&mut self, host: &NativeHost<B>, heap: &NativeHeap<B>) {
         if !self.pending.is_empty() {
             host.backend.write_buffer_batch(&heap.heap, &self.pending);
             self.pending.clear();
+        }
+        if !self.pending_desc.is_empty() {
+            host.backend.write_descriptor_batch(&heap.heap, &self.pending_desc);
+            self.pending_desc.clear();
         }
     }
 
@@ -149,12 +216,15 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
         heap: &NativeHeap<B>,
         entry: BufferEntry<Rc<B::Buffer>>,
     ) {
-        if self.enabled {
-            if self.pending.last().is_some_and(|e| e.index >= entry.index) {
+        if self.enabled && self.batch_buf {
+            if self.last_index().is_some_and(|last| last >= entry.index) {
                 self.flush(host, heap);
             }
             self.pending.push(entry);
             return;
+        }
+        if self.enabled && self.last_index().is_some_and(|last| last >= entry.index) {
+            self.flush(host, heap);
         }
         if let Some(proof) = self.proof.as_deref_mut() {
             let backend = &host.backend;
@@ -167,6 +237,26 @@ impl<'a, B: DescriptorBackend> RawWrites<'a, B> {
             return;
         }
         host.backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
+    }
+
+    pub(super) fn write_descriptor(
+        &mut self,
+        host: &NativeHost<B>,
+        heap: &NativeHeap<B>,
+        index: usize,
+        entry: &B::Descriptor,
+    ) {
+        if self.enabled && self.batch_desc {
+            if self.last_index().is_some_and(|last| last >= index) {
+                self.flush(host, heap);
+            }
+            self.pending_desc.push((index, entry.clone()));
+            return;
+        }
+        if self.enabled && self.last_index().is_some_and(|last| last >= index) {
+            self.flush(host, heap);
+        }
+        host.backend.write_descriptor(&heap.heap, index, entry);
     }
 }
 
@@ -298,7 +388,7 @@ impl Check {
 }
 
 /// Sort by start so each slot in a heap is visited once, including adjacent spans.
-fn union(spans: &mut Vec<Range<usize>>) -> Vec<Range<usize>> {
+pub(in crate::native) fn union(spans: &mut Vec<Range<usize>>) -> Vec<Range<usize>> {
     spans.sort_unstable_by_key(|s| (s.start, s.end));
     spans.dedup();
     let mut merged: Vec<Range<usize>> = Vec::new();

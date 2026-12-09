@@ -963,3 +963,85 @@ fn a_depth_target_is_read_through_a_blit() {
         assert!(out.chunks_exact(4).all(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 0.25), "{format:?}");
     }
 }
+
+/// Clearing UINT and SINT render targets with out-of-range floats, infinities,
+/// or NaN picks the closest integer value on Metal (D3D11.3 5.2.3.1), both for
+/// full-target clears and rectangular clears.
+#[test]
+fn integer_render_targets_clear_to_closest_value_on_gpu() {
+    let Some(m) = backend() else { return };
+    let q = m.create_queue().unwrap();
+    let f = m.create_fence(0).unwrap();
+    let mut seq = 0u64;
+
+    let mut run_clear = |format: Format, full: [f64; 4], rect: Option<[f64; 4]>| -> (Vec<u8>, Vec<u8>) {
+        let mut d = TextureDesc::d2(format, W, W);
+        d.render_target = true;
+        let tex = m.create_texture(&d).unwrap();
+        let rect_slice = [ClearRect { left: 1, top: 2, right: 4, bottom: 6 }];
+        let mut passes = vec![Pass::Render(RenderPass {
+            color: vec![ColorTarget { texture: &tex, clear: Some(full) }],
+            depth: None,
+            draws: vec![],
+            barrier_before: true,
+        })];
+        if let Some(rc) = rect {
+            passes.push(Pass::ClearColorRects {
+                target: &tex,
+                color: rc,
+                rects: &rect_slice,
+            });
+        }
+        seq += 1;
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&f, seq)] }).unwrap();
+        assert!(m.wait(&f, seq, 10_000), "GPU did not finish");
+        let bpp = match format {
+            Format::Rgba32Uint | Format::Rgba32Sint => 16,
+            Format::Rgba16Sint => 8,
+            _ => 4,
+        };
+        let mut out = vec![0u8; W * W * bpp];
+        m.read_texture(&tex, 0, 0, &mut out, W * bpp, 0);
+        let at = |x: usize, y: usize| out[(y * W + x) * bpp..(y * W + x + 1) * bpp].to_vec();
+        (at(0, 0), at(1, 2))
+    };
+
+    let (bg, inside) = run_clear(
+        Format::Rgba32Uint,
+        [f64::INFINITY, -1.0, 2.5, f64::NAN],
+        Some([-5.0, 1.5, f64::NAN, 4_294_967_296.0]),
+    );
+    let u4 = |v: [u32; 4]| v.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+    assert_eq!(bg, u4([u32::MAX, 0, 2, 0]));
+    assert_eq!(inside, u4([0, 2, 0, u32::MAX]));
+
+    let (bg, inside) = run_clear(
+        Format::Rgba32Sint,
+        [f64::INFINITY, f64::NEG_INFINITY, -2.5, f64::NAN],
+        None,
+    );
+    let i4 = |v: [i32; 4]| v.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<u8>>();
+    assert_eq!(bg, i4([i32::MAX, i32::MIN, -2, 0]));
+    assert_eq!(inside, bg);
+
+    let (bg, inside) = run_clear(
+        Format::Rgba8Uint,
+        [300.0, -1.0, 254.5, f64::NAN],
+        Some([1.5, 255.4, f64::INFINITY, -0.6]),
+    );
+    assert_eq!(bg, vec![255, 0, 254, 0]);
+    assert_eq!(inside, vec![2, 255, 255, 0]);
+
+    let (bg, _) = run_clear(Format::Rgba8Sint, [200.0, -200.0, -1.5, f64::NAN], None);
+    assert_eq!(bg, vec![127u8, (-128i8) as u8, (-2i8) as u8, 0]);
+
+    let (bg, _) = run_clear(Format::Rgba16Sint, [40_000.0, -40_000.0, 2.5, f64::NAN], None);
+    assert_eq!(
+        bg,
+        [i16::MAX, i16::MIN, 2, 0].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<u8>>()
+    );
+
+    let (bg, _) = run_clear(Format::Rgb10a2Uint, [5000.0, 1.5, -3.0, 7.0], None);
+    let packed = 1023u32 | (2u32 << 10) | (3u32 << 30);
+    assert_eq!(bg, packed.to_le_bytes());
+}
