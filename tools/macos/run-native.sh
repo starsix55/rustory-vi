@@ -187,9 +187,10 @@ if (( max_fps )); then
   export BAREMETAL_TEXTURE_SWEEP_PER_FRAME="${BAREMETAL_TEXTURE_SWEEP_PER_FRAME:-1}"
   export BAREMETAL_METAL_COMPLETION_THREAD="${BAREMETAL_METAL_COMPLETION_THREAD:-1}"
   export BAREMETAL_METAL_ENCODE_WORKER="${BAREMETAL_METAL_ENCODE_WORKER:-1}"
-  # Native FP16 multiply-adds, as in the MacBox GDK fork's defaults.
-  # (FRAME_GENERATION_OVERLAP stays opt-in: measured zero net gain 2026-12-03.)
-  export BAREMETAL_NATIVE_F16="${BAREMETAL_NATIVE_F16:-1}"
+  # Native FP16 stays opt-in: as a --max-fps default it changed every shader's
+  # cache key (2026-12-09: cold archives, minutes of pipeline compiles before
+  # frame 1) with no measured gain yet. FRAME_GENERATION_OVERLAP likewise
+  # stays opt-in (measured zero net gain 2026-12-03).
 fi
 if (( mute )); then
   export BAREMETAL_MUTE="${BAREMETAL_MUTE:-1}"
