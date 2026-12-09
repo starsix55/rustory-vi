@@ -25,7 +25,7 @@ if (( force == 0 )); then
     echo "Quit it first, or pass --force." >&2
     exit 2
   fi
-  swap_used=$(sysctl -n vm.swapusage | awk '{print $4}' | tr -d M)
+  swap_used=$(sysctl -n vm.swapusage | awk '{print $6}' | tr -d M)
   if [[ "${swap_used%.*}" -gt 6144 ]]; then
     echo "bench-local: system swap is ${swap_used} MiB (>6 GiB); reboot or free memory first, or pass --force." >&2
     exit 2
@@ -47,7 +47,7 @@ export BAREMETAL_TRACE_FRAME_TIME=1
 export BAREMETAL_SWAP_GROWTH_MB=8192
 before=$(ls -dt runs/*/ 2>/dev/null | head -n 1)
 /usr/bin/lockf -k /tmp/baremetal-game.lock nice -n 5 caffeinate -dims /bin/bash tools/macos/run-native.sh \
-  --lifted "$lifted" --max-fps --headless --mute --seconds "$seconds" "$game" | tail -n 5
+  --lifted "$lifted" --max-fps --low-memory --headless --mute --seconds "$seconds" "$game" | tail -n 5
 log=$(ls -dt runs/*/ | head -n 1)
 [[ "$log" != "$before" || -n "$before" ]] || true
 log="${log}baremetal.log"
