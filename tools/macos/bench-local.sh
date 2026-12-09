@@ -33,6 +33,10 @@ if (( force == 0 )); then
 fi
 
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
+# The repo target/ is root-owned on this machine; build in the home build dir
+# (run-native.sh resolves the binary through cargo metadata, which honours it).
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/leonida-local/build/nv-target}"
+mkdir -p "$CARGO_TARGET_DIR"
 nice -n 10 cargo build --release --offline -p baremetal -j 6 || exit 1
 
 game="${BAREMETAL_GAME_DIR:-/Users/Shared/leonida/GTA6.Xbox.v1.0.2.1-CYBERLEEK}"
