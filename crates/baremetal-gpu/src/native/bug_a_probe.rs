@@ -135,6 +135,7 @@ struct Rig {
     tex_albedo: Rc<<Metal as ResourceBackend>::Texture>,
     tex_g2: Rc<<Metal as ResourceBackend>::Texture>,
     tex_g3_raw: Rc<<Metal as ResourceBackend>::Texture>,
+    tex_clust: Rc<<Metal as ResourceBackend>::Texture>,
     // Memory VA for CBVs
     va_base: u64,
 }
@@ -350,9 +351,9 @@ impl Rig {
 
         let mut d_3d = TextureDesc::d2(Format::R32Uint, 107, 60);
         d_3d.dim = TexDim::D3;
-        d_3d.depth_or_layers = 4;
+        d_3d.depth_or_layers = 13;
         let tex_clust = t.host.texture(&d_3d).unwrap();
-        for sl in 0..4 {
+        for sl in 0..13 {
             t.host.backend.upload_texture(&tex_clust, 0, sl, &vec![0u8; 107 * 60 * 4], 107 * 4, 0);
         }
         bind_tex(s1_off + 10, &tex_clust, 42, 8, 1, &mut tex_keys);
@@ -392,6 +393,7 @@ impl Rig {
             tex_albedo,
             tex_g2,
             tex_g3_raw,
+            tex_clust,
             va_base,
         };
         rig.init_defaults();
@@ -787,4 +789,81 @@ fn bug_a_sweep_all() {
             m1[worst_y * W + 101],
         );
     }
+}
+
+/// TEMP BUG_A PROBE: d68f with snap_flow G-buffers but the real light buffers +
+/// cluster texture dumped from a live run (bufcap6). Baseline (rig defaults)
+/// first, then real data overwrites the same rig pool slots.
+#[test]
+fn bug_a_real_buffers() {
+    let Some(mut rig) = Rig::new() else { return };
+    let vs = make_vs();
+    let sf = "/Users/molly/.gemini/antigravity/brain/ab64b87f-7ec0-41c1-930d-7ed291f9ccdf/scratch/snap_flow_114/snap_flow";
+    let (_, _, g0_rgb) = load_ppm(&format!("{sf}/late_8495870000_f28_853x480.ppm"));
+    let (_, _, g1_rgb) = load_ppm(&format!("{sf}/late_84956b0000_f28_853x480.ppm"));
+    let (_, _, g2_rgb) = load_ppm(&format!("{sf}/late_84954f0000_f28_853x480.ppm"));
+    let (_, _, g3_rgb) = load_ppm(&format!("{sf}/late_8495330000_f28_853x480.ppm"));
+    let (_, _, bent_rgb) = load_ppm(&format!("{sf}/late_8488510000_f24_853x480.ppm"));
+    rig.t.host.backend.upload_texture(&rig.tex_albedo, 0, 0, &rgb_to_rgba(&g3_rgb, 255), W * 4, 0);
+    rig.t.host.backend.upload_texture(&rig.tex_g2, 0, 0, &rgb_to_rgba(&g2_rgb, 255), W * 4, 0);
+    let mut g0_real = rgb_to_rgba(&g0_rgb, 128);
+    let p538 = (366 * W + 538) * 3;
+    let p539 = (366 * W + 539) * 3;
+    for y in 0..256 {
+        for x in 0..W {
+            let src = if x & 1 == 0 { &g0_rgb[p538..p538 + 3] } else { &g0_rgb[p539..p539 + 3] };
+            let o = (y * W + x) * 4;
+            g0_real[o..o + 4].copy_from_slice(&[src[0], src[1], src[2], y as u8]);
+        }
+    }
+    rig.t.host.backend.upload_texture(&rig.tex_g0, 0, 0, &g0_real, W * 4, 0);
+    let mut bent_real = vec![0u8; W * H * 4];
+    for i in 0..W * H {
+        let r = ((bent_rgb[i * 3] as u32 * 1023) / 255) & 0x3ff;
+        let g = ((bent_rgb[i * 3 + 1] as u32 * 1023) / 255) & 0x3ff;
+        let b = ((bent_rgb[i * 3 + 2] as u32 * 1023) / 255) & 0x3ff;
+        let w = r | (g << 10) | (b << 20) | (3 << 30);
+        bent_real[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    rig.t.host.backend.upload_texture(&rig.tex_bent, 0, 0, &bent_real, W * 4, 0);
+    rig.t.host.backend.upload_texture(&rig.tex_g1, 0, 0, &rgb_to_rgba(&g1_rgb, 0x15), W * 4, 0);
+    rig.set_sun(0x003e);
+    let ps = translate_cached("d68f20375c91c971");
+    let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "real_base");
+    scan_cliffs("real_base_d68f", &c0, &m1);
+    eprintln!("real_base px(100,100)={:?} m1={:#x}", c0[100 * W + 100], m1[100 * W + 100]);
+
+    // Real buffers from the bufcap6 live capture (resolved via descriptor_map + d68f_tables).
+    let bc = "/private/var/folders/q8/vh18z1h10cgd1j5lr_y2m43w0000gn/T/opencode/bufcap6/buffers";
+    let put = |rig: &Rig, off: usize, file: &str, max: usize| {
+        let data = std::fs::read(format!("{bc}/{file}")).expect("real buffer file");
+        let n = data.len().min(max);
+        // SAFETY: rig pool offsets are its own registered buffer regions.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (rig.va_base + off as u64) as *mut u8, n);
+        }
+        eprintln!("fed {file} -> pool {off:#x} ({n} bytes)");
+    };
+    put(&rig, 0x0c_0000, "buf_2009aced980_7139873e00_26624.bin", 26624);
+    put(&rig, 0x20_0000, "view_s0_50197_78810ea740_4194304.bin", 0x80000);
+    put(&rig, 0x04_0000, "view_s0_501a8_710fbdc200_4194304.bin", 0x800);
+    put(&rig, 0x10_0000, "view_s0_501ba_787af90000_4194304.bin", 0x100000);
+    put(&rig, 0x05_0000, "view_s0_501bc_710fbdd500_4194304.bin", 0x400);
+    put(&rig, 0x09_0000, "view_s1_10b5ff_78786fbce0_4194304.bin", 0x400);
+    // Real cluster texture (107x60x13 R32) + sun texture (427x240 R16).
+    let clust = std::fs::read(format!("{bc}/tex_s1_10_20082395140_107x60_13.bin")).expect("cluster tex");
+    let stride = 107 * 60 * 4;
+    eprintln!("cluster file {} bytes, slice stride guess {}", clust.len(), stride);
+    for sl in 0..13 {
+        let s = sl * stride;
+        if s + stride <= clust.len() {
+            rig.t.host.backend.upload_texture(&rig.tex_clust, 0, sl, &clust[s..s + stride], 107 * 4, 0);
+        }
+    }
+    if let Ok(sun) = std::fs::read(format!("{bc}/tex_s1_9_2009ace9ba0_427x240_1.bin")) {
+        rig.t.host.backend.upload_texture(&rig.tex_sun, 0, 0, &sun, 427 * 2, 0);
+    }
+    let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "real_fed");
+    scan_cliffs("real_fed_d68f", &c0, &m1);
+    eprintln!("real_fed px(100,100)={:?} m1={:#x}", c0[100 * W + 100], m1[100 * W + 100]);
 }

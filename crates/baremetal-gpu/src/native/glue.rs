@@ -1960,16 +1960,93 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             }
             tracing::info!(dir = %bdir, "buffers dumped (temp bug_a probe)");
             let mut map = String::from("heap_start entry key memory record12\n");
+            let mut stamps: std::collections::HashMap<(u64, usize), (usize, [u8; 12])> =
+                std::collections::HashMap::new();
             for (start, entry, key, memory, record) in t.host.descriptor_map() {
                 let rec: String = record.iter().map(|b| format!("{b:02x}")).collect();
                 map.push_str(&format!("{start:x} {entry} {key:x} {memory:x} {rec}\n"));
+                stamps.insert((start, entry), (key, record));
             }
             write_dump(&bdir, "descriptor_map.txt", map.as_bytes());
+            // TEMP BUG_A PROBE: contents behind d68f's table entries whose views are
+            // inline (CONSTANT/PLACED records carry the address; no registered buffer).
+            for (slot, heap, at) in t.host.last_d68f_tables() {
+                let count: usize = if slot == 0 { 181 } else if slot == 1 { 13 } else { 0 };
+                for e in at..at + count as u64 {
+                    let Some((_, rec)) = stamps.get(&(heap, e as usize)) else { continue };
+                    let w1 = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as u64;
+                    let w2 = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as u64;
+                    let payload = w1 | ((w2 & 0x3fff_ffff) << 32);
+                    let (addr, len) = match w2 >> 30 {
+                        1 => {
+                            let code = payload >> 47;
+                            let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+                            (payload & ((1u64 << 47) - 1), size as usize)
+                        }
+                        2 => {
+                            let a = payload & ((1u64 << 40) - 1);
+                            (a, mem.mapped_len(a as usize, 4 * 1024 * 1024))
+                        }
+                        _ => continue,
+                    };
+                    if len == 0 || len > 64 * 1024 * 1024 {
+                        continue;
+                    }
+                    let mut bytes = vec![0u8; len];
+                    if mem
+                        .read_mapped_direct(addr as usize, &mut bytes, |at, out| mem.read_plain(at, out))
+                        .unwrap_or(false)
+                    {
+                        write_dump(&bdir, &format!("view_s{slot}_{e:x}_{addr:x}_{len}.bin"), &bytes);
+                    }
+                }
+            }
             let mut tables = String::from("slot heap_start index_or_addr\n");
             for (slot, heap, at) in t.host.last_d68f_tables() {
                 tables.push_str(&format!("{slot} {heap:x} {at:x}\n"));
             }
             write_dump(&bdir, "d68f_tables.txt", tables.as_bytes());
+            // TEMP BUG_A PROBE: d68f's s1 textures (cluster mask among them), slice by slice.
+            for (slot, heap, at) in t.host.last_d68f_tables() {
+                if slot != 1 {
+                    continue;
+                }
+                for s in 0..13u64 {
+                    let Some((key, _)) = stamps.get(&(heap, (at + s) as usize)) else { continue };
+                    if *key == 0 {
+                        continue;
+                    }
+                    let Some(info) = crate::resource::texture_info(*key as crate::object::This)
+                    else {
+                        continue;
+                    };
+                    let Some(tex) = t.texture_of(*key) else { continue };
+                    let layers = (info.depth_or_layers.max(1)) as usize;
+                    let pixels = (info.width as usize) * (info.height as usize);
+                    if pixels == 0 || info.size == 0 {
+                        continue;
+                    }
+                    let bpp = info.size / layers / pixels;
+                    if bpp == 0 || bpp > 16 {
+                        continue;
+                    }
+                    let mut all = Vec::new();
+                    for slice in 0..layers {
+                        let mut bytes = vec![0u8; pixels * bpp];
+                        baremetal_backend::resources::ResourceBackend::read_texture(
+                            &t.host.backend,
+                            &tex,
+                            0,
+                            slice,
+                            &mut bytes,
+                            info.width as usize * bpp,
+                            0,
+                        );
+                        all.extend_from_slice(&bytes);
+                    }
+                    write_dump(&bdir, &format!("tex_s1_{s}_{key:x}_{}x{}_{layers}.bin", info.width, info.height), &all);
+                }
+            }
             for (start, end) in t.host.heap_ranges() {
                 let len = end.saturating_sub(start);
                 if len == 0 || len > 64 * 1024 * 1024 {
