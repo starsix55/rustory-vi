@@ -808,7 +808,7 @@ fn bug_a_real_buffers() {
     let (_, _, g2_a) = load_ppm(&format!("{bc6}/t26_140_843b660000_alpha.ppm"));
     let (_, _, g3_rgb) = load_ppm(&format!("{bc6}/t13_140_843b4a0000.ppm"));
     let (_, _, g3_a) = load_ppm(&format!("{bc6}/t13_140_843b4a0000_alpha.ppm"));
-    let (_, _, bent_rgb) = load_ppm(&format!("{sf}/late_8488510000_f24_853x480.ppm"));
+    let (_, _, bent_rgb) = load_ppm(&format!("{bc6}/t36_140_8465c60000_f24.ppm"));
     let with_alpha = |rgb: &[u8], a: &[u8]| -> Vec<u8> {
         let mut out = vec![0u8; W * H * 4];
         for i in 0..W * H {
@@ -832,6 +832,10 @@ fn bug_a_real_buffers() {
     rig.set_sun(0x003e);
     let ps = translate_cached("d68f20375c91c971");
     let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "real_base");
+    eprintln!(
+        "real_base NaN px: {}",
+        c0.iter().filter(|p| p.iter().any(|v| v.is_nan())).count()
+    );
     scan_cliffs("real_base_d68f", &c0, &m1);
     eprintln!("real_base px(100,100)={:?} m1={:#x}", c0[100 * W + 100], m1[100 * W + 100]);
 
