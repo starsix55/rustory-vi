@@ -612,12 +612,17 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   exec_b64 and passed; test exec_lo-only variant next if vforce implicates
   the chain); (c) partial-wave exec at silhouette pixels interacting with
   joins; (d) bug in a different shader entirely (GBuffer writer 4359f972).
-- Localization RUNNING: bufcap30 with TEMP vforce hook in lower.rs
-  (BAREMETAL_DEBUG_PS=vforce:1850:v41=3f000000 forces blur result v41=0.5
-  right after the 1850 mul; hook overwrites self.vals for the written
-  Value). If jaw halo persists -> downstream/other shader. If halo changes
-  -> v41 value chain (inputs/bindings) is the bug site. Remove vforce with
-  other peek temp code in cleanup.
-- Next after verdict: exec_lo-only-restore synthetic variant; same-frame
-  peek+dumps with slot124 (v0 source) dumped; python model of blur from
-  dumped t95/t110/t124 vs peeked v41 in ONE run.
+- Localization bufcap30 DONE (vforce v41=0.5 after 1850 mul; hook fired
+  2x in log): sepia GI buffer frames (1280x720, e.g. t72_80) STILL show the
+  bright jaw/neck/shoulder rim. AMBIGUOUS verdict: rim pixels may be
+  class-skip lanes (v41=centre2, untouched by the 1850 force) or downstream
+  of v41. Note all halo verdicts so far (bufcap29 t99_92, bufcap30) are on
+  this same sepia GI buffer family, not the final present frame - visual
+  cross-run comparison is unreliable (nondeterministic trajectories).
+- RUNNING: bufcap31 paired-off capture (BAREMETAL_PAIRED_WAVES=0, no
+  force, plain) - decisive test for the paired-twin PS lowering suspect
+  (synthetics were compute shaders; d68f PS takes twin path in-game).
+  Halo gone unpaired -> twin frankenpair mask bug. Halo stays -> paired
+  exonerated, next exec_lo-only-restore synthetic + same-frame
+  peek/texture-dump python model (slots 95/110/124 in ONE run).
+- Remove vforce with other peek temp code in cleanup.
