@@ -56,6 +56,13 @@ type TitleAliases<Buf> = RefCell<super::FxMap<(u64, u64), (u64, u64, u64, Rc<Buf
 /// skip locking `TITLE` when no host-memory buffer has been wrapped for the GPU.
 static OWN_WRAPS_LIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// TEMP BUG_A PROBE: last root tables of d68f draws (`trace_draw`), for glue's buffer dump.
+fn last_d68f_tables_store() -> &'static std::sync::Mutex<Vec<(u8, u64, u64)>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<Vec<(u8, u64, u64)>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn has_live_own_wraps() -> bool {
     OWN_WRAPS_LIVE.load(Ordering::Acquire) != 0
@@ -2619,6 +2626,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         1
     }
 
+    /// TEMP BUG_A PROBE: last root tables recorded for d68f draws (see `trace_draw`).
+    pub(crate) fn last_d68f_tables(&self) -> Vec<(u8, u64, u64)> {
+        last_d68f_tables_store().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// TEMP BUG_A PROBE: `(key, addr, len)` of every registered buffer, for raw buffer dumps.
     pub(crate) fn buffer_ranges(&self) -> Vec<(usize, u64, u64)> {
         self.resources
@@ -2633,15 +2645,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// TEMP BUG_A PROBE: `(heap_start, entry_index, resource_key)` for every mirrored
     /// descriptor entry that names a resource, for offline slot-to-buffer mapping.
-    pub(crate) fn descriptor_map(&self) -> Vec<(u64, usize, usize)> {
+    pub(crate) fn descriptor_map(&self) -> Vec<(u64, usize, usize, u64, [u8; 12])> {
         let mut out = Vec::new();
         for h in self.heaps.borrow().iter() {
             let stamps = h.mirrored.borrow();
             for i in 0..h.count {
-                if let Some(s) = stamps.get(&i)
-                    && let Some((key, _)) = s.resources
-                {
-                    out.push((h.start, i, key));
+                if let Some(s) = stamps.get(&i) {
+                    out.push((h.start, i, s.resources.map_or(0, |(k, _)| k), s.memory, s.record));
                 }
             }
         }
@@ -6636,6 +6646,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// and the title memory they name (descriptor words, then the first 64 bytes at the address a
     /// constant buffer descriptor holds).
     fn trace_draw(&self, root: &[Option<Root<B>>], binding: Option<&Binding>, dispatch: bool) {
+        // TEMP BUG_A PROBE: remember the last root tables of d68f draws for the
+        // buffer dump in glue.rs (slot, heap_start, index; views as addr with 0 heap).
+        if std::env::var_os("BAREMETAL_DUMP_BUFFERS").is_some()
+            && binding.is_some_and(|b| b.name.contains("d68f20375c91c971"))
+        {
+            let mut last = last_d68f_tables_store().lock().unwrap_or_else(|e| e.into_inner());
+            last.clear();
+            for (i, r) in root.iter().enumerate() {
+                match r {
+                    Some(Root::Table(h, at)) => last.push((i as u8, h.start, *at as u64)),
+                    Some(Root::View(a)) => last.push((i as u8, 0, *a)),
+                    _ => {}
+                }
+            }
+        }
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
         if !env_set!("BAREMETAL_TRACE_TARGETS") || N[usize::from(dispatch)].fetch_add(1, Ordering::Relaxed) >= 6 {
@@ -7507,6 +7532,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 #[cfg(target_os = "macos")]
                 drop(r_timer);
+                // TEMP BUG_A PROBE: deferred draws have no vertex buffer, so record
+                // d68f root tables here as well as in trace_draw.
+                if std::env::var_os("BAREMETAL_DUMP_BUFFERS").is_some()
+                    && binding.as_deref().is_some_and(|b| b.name.contains("d68f20375c91c971"))
+                {
+                    let mut last = last_d68f_tables_store().lock().unwrap_or_else(|e| e.into_inner());
+                    last.clear();
+                    for (i, r) in root.iter().enumerate() {
+                        match r {
+                            Some(Root::Table(h, at)) => last.push((i as u8, h.start, *at as u64)),
+                            Some(Root::View(a)) => last.push((i as u8, 0, *a)),
+                            _ => {}
+                        }
+                    }
+                }
                 if !vertex.is_empty() {
                     self.trace_draw(root, binding.as_deref(), false);
                 }

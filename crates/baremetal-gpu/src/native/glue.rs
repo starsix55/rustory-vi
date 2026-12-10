@@ -1959,11 +1959,17 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 }
             }
             tracing::info!(dir = %bdir, "buffers dumped (temp bug_a probe)");
-            let mut map = String::from("heap_start entry key\n");
-            for (start, entry, key) in t.host.descriptor_map() {
-                map.push_str(&format!("{start:x} {entry} {key:x}\n"));
+            let mut map = String::from("heap_start entry key memory record12\n");
+            for (start, entry, key, memory, record) in t.host.descriptor_map() {
+                let rec: String = record.iter().map(|b| format!("{b:02x}")).collect();
+                map.push_str(&format!("{start:x} {entry} {key:x} {memory:x} {rec}\n"));
             }
             write_dump(&bdir, "descriptor_map.txt", map.as_bytes());
+            let mut tables = String::from("slot heap_start index_or_addr\n");
+            for (slot, heap, at) in t.host.last_d68f_tables() {
+                tables.push_str(&format!("{slot} {heap:x} {at:x}\n"));
+            }
+            write_dump(&bdir, "d68f_tables.txt", tables.as_bytes());
             for (start, end) in t.host.heap_ranges() {
                 let len = end.saturating_sub(start);
                 if len == 0 || len > 64 * 1024 * 1024 {
