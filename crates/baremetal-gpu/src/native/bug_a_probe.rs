@@ -868,4 +868,99 @@ fn bug_a_real_buffers() {
     let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "real_fed");
     scan_cliffs("real_fed_d68f", &c0, &m1);
     eprintln!("real_fed px(100,100)={:?} m1={:#x}", c0[100 * W + 100], m1[100 * W + 100]);
+    for x in 480..495usize {
+        eprintln!("real_fed row136 x={x} c0={:?} m1={:#x}", c0[136 * W + x], m1[136 * W + x]);
+    }
+    // Bisect: re-feed all real buffers, then zero one region at a time and redraw.
+    let regions: [(&str, usize, usize, &str, usize); 6] = [
+        ("s0.4", 0x0c_0000, 26624, "buf_2009aced980_7139873e00_26624.bin", 26624),
+        ("s0.7", 0x20_0000, 0x80000, "view_s0_50197_78810ea740_4194304.bin", 0x80000),
+        ("s0.24", 0x04_0000, 0x800, "view_s0_501a8_710fbdc200_4194304.bin", 0x800),
+        ("s0.42", 0x10_0000, 0x100000, "view_s0_501ba_787af90000_4194304.bin", 0x100000),
+        ("s0.44", 0x05_0000, 0x400, "view_s0_501bc_710fbdd500_4194304.bin", 0x400),
+        ("s1.4", 0x09_0000, 0x400, "view_s1_10b5ff_78786fbce0_4194304.bin", 0x400),
+    ];
+    let nan_count = |c0: &[[f32; 4]]| c0.iter().filter(|p| p.iter().any(|v| v.is_nan())).count();
+    eprintln!("bisect baseline NaN px: {}", nan_count(&c0));
+    for (label, off, size, file, max) in regions {
+        for (_, o2, _, f2, m2) in regions {
+            put(&rig, o2, f2, m2);
+        }
+        // SAFETY: rig pool regions are its own registered buffers.
+        unsafe {
+            std::ptr::write_bytes((rig.va_base + off as u64) as *mut u8, 0, size);
+        }
+        let _ = file;
+        let (c0z, _m1z) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], &format!("zero_{label}"));
+        eprintln!(
+            "zero {label}: NaN px={} px136,486={:?}",
+            nan_count(&c0z),
+            c0z[136 * W + 486]
+        );
+    }
+    // Cluster texture zeroed (all real buffers restored first).
+    for (_, o2, _, f2, m2) in regions {
+        put(&rig, o2, f2, m2);
+    }
+    for sl in 0..13 {
+        rig.t.host.backend.upload_texture(&rig.tex_clust, 0, sl, &vec![0u8; 107 * 60 * 4], 107 * 4, 0);
+    }
+    let (c0z, _m1z) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "zero_cluster");
+    eprintln!(
+        "zero cluster: NaN px={} px136,486={:?}",
+        nan_count(&c0z),
+        c0z[136 * W + 486]
+    );
+
+    // Compare against the real MRT0 from the same dump (tonemap inverted):
+    // largest |log(rig/real)| pixels in the face region.
+    let bc6root = "/private/var/folders/q8/vh18z1h10cgd1j5lr_y2m43w0000gn/T/opencode/bufcap6";
+    {
+        let (_, _, real_rgb) = load_ppm(&format!("{bc6root}/t82_140_71125d0000_f10.ppm"));
+        let inv = |o: u8| -> f32 {
+            let t = o as f32 / 255.0;
+            let v = t * t;
+            if v >= 0.999 { 1e6 } else { v / (1.0 - v) }
+        };
+        let mut worst: Vec<(f32, usize, usize)> = Vec::new();
+        for y in 120..340 {
+            for x in 380..680usize {
+                let i = (y * W + x) * 3;
+                let real = (inv(real_rgb[i]) + inv(real_rgb[i + 1]) + inv(real_rgb[i + 2])) / 3.0;
+                let got = c0[y * W + x];
+                let gl = (got[0] + got[1] + got[2]) / 3.0;
+                if real > 0.01 && gl > 1e-9 {
+                    worst.push(((gl / real).ln().abs(), x, y));
+                }
+            }
+        }
+        worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        eprintln!("real_fed worst log-ratio pixels (face region):");
+        for (d, x, y) in worst.iter().take(12) {
+            let i = (y * W + x) * 3;
+            let real = (inv(real_rgb[i]) + inv(real_rgb[i + 1]) + inv(real_rgb[i + 2])) / 3.0;
+            eprintln!(
+                "  ({x},{y}) logdiff={d:.2} rig={:?} real_lum={real:.4} m1={:#x}",
+                c0[y * W + x],
+                m1[y * W + x]
+            );
+        }
+        // Cliff scan with a floor suited to rig magnitudes.
+        let mut best = (0f32, 0usize, 0usize);
+        for y in 120..340 {
+            for x in 380..680usize {
+                let a = c0[y * W + x];
+                let b = c0[y * W + x + 1];
+                let la = a[0] + a[1] + a[2];
+                let lb = b[0] + b[1] + b[2];
+                if la.min(lb) > 1e-7 {
+                    let r = la.max(lb) / la.min(lb);
+                    if r > best.0 {
+                        best = (r, x, y);
+                    }
+                }
+            }
+        }
+        eprintln!("real_fed cliff scan: ratio={:.2}x at ({},{})", best.0, best.1, best.2);
+    }
 }
