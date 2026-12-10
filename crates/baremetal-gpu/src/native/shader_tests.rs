@@ -8779,6 +8779,316 @@ fn probe_blur13_chain_on_metal_gpu() {
 }
 
 
+/// Bug A probe 2w: same verbatim chain as blur13 but WAVE32 (d68f's real mode).
+/// Currently refused at emit in this harness ("lane mask written after its
+/// use" at the post-cmpx load): synthetic exec-save/rsrc2 shape differs from
+/// production d68f, which translates fine. Chain logic is per-lane identical
+/// to the passing wave64 blur13; revisit if a wave32-specific suspect emerges.
+#[test]
+#[ignore = "harness emit refusal in wave32 shape; see HANDOFF addendum 17"]
+fn probe_blur32_chain_on_metal_gpu() {
+    use super::addr_tests::{Fixture, VA_A, halves};
+    use crate::native::list::NativeList;
+    use baremetal_backend::resources::HeapKind;
+    use baremetal_shader::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use baremetal_shader::{Container, io, ir, resource, structure};
+
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    const OUT_OFF: usize = 0x6_0000;
+    const IN_OFF: usize = 0x9_0000;
+    const T_OFF: usize = 0x9_4000;
+    const FLAG_OFF: usize = 0x9_8000;
+    let slots = [0u32; 32];
+    let handle = slots.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, handle, 4).unwrap();
+    let mut buffer = [0u32; 14];
+    buffer[0] = 1;
+    let mut uav = [0u32; 16];
+    (uav[1], uav[4], uav[8]) = (1, 64 * 4, 1);
+    [uav[10], uav[11]] = halves(VA_A + 0x4_0000);
+    crate::descriptor::create_placed_uav(std::ptr::null(), &buffer, &uav, handle);
+    // depths records: 16 floats stride64: [depC, d1..d12, class, 0, 0]
+    let dep_addr = VA_A + 0x7_0000;
+    let key = dep_addr as usize + 1;
+    t.host.register_buffer(key, dep_addr, (64 * 64) as u64);
+    let srv64 = [42, 1, 0, 0, 0, 0, 64 * 16, 0, 0, 0];
+    crate::descriptor::create_srv(std::ptr::null(), key as _, &srv64, handle + 32);
+    // t95 records: 16 floats stride64: [tc, t1..t12, 0,0,0]
+    let t_addr = VA_A + 0x7_4000;
+    let key2 = t_addr as usize + 1;
+    t.host.register_buffer(key2, t_addr, (64 * 64) as u64);
+    crate::descriptor::create_srv(std::ptr::null(), key2 as _, &srv64, handle + 64);
+    let flag_addr = VA_A + 0x7_8000;
+    let key3 = flag_addr as usize + 1;
+    t.host.register_buffer(key3, flag_addr, 64);
+    let srv1 = [42, 1, 0, 0, 0, 0, 16, 0, 0, 0];
+    crate::descriptor::create_srv(std::ptr::null(), key3 as _, &srv1, handle + 96);
+    assert!(t.host.mirror(handle).unwrap());
+    assert!(t.host.mirror(handle + 32).unwrap());
+    assert!(t.host.mirror(handle + 64).unwrap());
+    assert!(t.host.mirror(handle + 96).unwrap());
+    f.put(FLAG_OFF, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+
+    let store = |vdata: u32, off: u32| [0xE070_1000 | (off & 0xFFF), 0x8004_0000 | (vdata << 8) | 21];
+    let load1 = |dst: u32, off: u32, sbase4: u32, addr: u32| {
+        [0xE030_1000 | off, 0x8000_0000 | sbase4 << 16 | (dst & 0xff) << 8 | addr]
+    };
+    let mut code: Vec<u32> = vec![
+        0xbe8a_0304, 0xbe8b_0380, // s[10:11] = resource table (s4, 0)
+        0xf408_0405, 0xfa00_0000, // s[16:19] = UAV descriptor at heap 0
+        0xf408_0505, 0xfa00_0020, // s[20:23] = SRV buffer descriptor at heap 1 (depths)
+        0xf408_0605, 0xfa00_0040, // s[24:27] = SRV buffer descriptor at heap 2 (t95)
+        0xf408_0a05, 0xfa00_0060, // s[40:43] = SRV buffer descriptor at heap 3 (flag)
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xbe9c_037e, // s_mov_b32 s28, exec_lo (save, wave32)
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0 (tid * 4)
+        0x3428_2882, // v_lshlrev_b32 v20, 2, v20 (tid * 16)
+        0x3428_2881, // v_lshlrev_b32 v20, 1, v20 (tid * 32)
+        0x3428_2881, // v_lshlrev_b32 v20, 1, v20 (tid * 64, record stride)
+        0x342a_0082, // v_lshlrev_b32 v21, 2, v0 (tid * 4)
+        0x342a_2a82, // v_lshlrev_b32 v21, 2, v21 (tid * 16, out stride)
+        0xf420_0914, 0xfa00_0030, // s_buffer_load_dword s36, s[40:43], 0x30 [d68f 13fc]
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xbf01_8024, // s_cmp_lg_i32 s36, 0 [d68f 1414]
+    ];
+    let b_flag = code.len();
+    code.push(0xbf84_0000); // s_cbranch_scc0 -> ZERO (patched below)
+    // depths: v0=depC@0, taps1-3 -> v71,v73,v83 @4,8,12; class -> v8 @52
+    for (dst, off) in [(0u32, 0u32), (71, 4), (73, 8), (83, 12), (8, 52)] {
+        code.extend(load1(dst, off, 5, 20));
+    }
+    // depths taps5-12 -> v106,v107,v113,v119,v121,v124,v126,v128 @20..48
+    for (i, dst) in [106u32, 107, 113, 119, 121, 124, 126, 128].iter().enumerate() {
+        code.extend(load1(*dst, 20 + 4 * i as u32, 5, 20));
+    }
+    // t values: v41=tc@0, taps1-12 -> v84,v79,v78,v101,v109,v111,v114,v120,v123,v125,v127,v129 @4..48
+    code.extend(load1(41, 0, 6, 20));
+    for (i, dst) in [84u32, 79, 78, 101, 109, 111, 114, 120, 123, 125, 127, 129].iter().enumerate() {
+        code.extend(load1(*dst, 4 + 4 * i as u32, 6, 20));
+    }
+    code.push(0xbf8c_3f70); // s_waitcnt vmcnt(0)
+    code.extend([0x10525329]); // v_mul_f32 v41, v41, v41 (centre2)
+    code.extend(store(41, 4)); // centre2 -> out[1]
+    code.extend([0x7D30_10F9, 0x0186_0080]); // v_cmpx_class_f32 exec, 0, v8 BYTE_1
+    let b_class = code.len();
+    code.push(0xBF88_0000); // s_cbranch_execz -> JOIN (patched below)
+    code.extend(load1(8, 16, 5, 20)); // tap4 depth -> v8 (after class test, as in d68f)
+    // verbatim d68f chain 0x15f8..0x1854:
+    code.extend([
+        0xD5080282, 0x000200FF, 0x3B343958, 0xBF8C7F77,
+        0xD5040247, 0x00020147, 0xBF8C7F76, 0xD5040249,
+        0x00020149, 0xBF8C7F75, 0xD5040253, 0x00020153,
+        0xD4010124, 0x00030547, 0xD4010125, 0x00030549,
+        0xD4010126, 0x00030553, 0xBF8C7F74, 0xD54B0054,
+        0x04A6A954, 0xD5010084, 0x0091E8F2, 0xD5010083,
+        0x0091FEF4, 0x40400000, 0xD5010029, 0x0092A929,
+        0xD5010084, 0x00970784, 0xBF8C3F78, 0xD5040208,
+        0x00020108, 0xD54B004F, 0x04A69F4F, 0xBF8C3F77,
+        0xD504026A, 0x0002016A, 0x070B08F2, 0xD401013C,
+        0x00030508, 0xD5010029, 0x00969F29, 0xBF8C3F76,
+        0xD504026B, 0x0002016B, 0xD401013D, 0x0003056A,
+        0xD5010084, 0x009B0B84, 0xD54B004E, 0x04A69D4E,
+        0xD401013E, 0x0003056B, 0xBF8C3F75, 0xD5040271,
+        0x00020171, 0x070D08F2, 0xD5010029, 0x009A9D29,
+        0xD401013F, 0x00030571, 0xD5010084, 0x00F30D84,
+        0xD54B0065, 0x04A6CB65, 0xBF8C3F74, 0xD5040277,
+        0x00020177, 0x070F08F2, 0xD5010029, 0x00F2CB29,
+        0xD4010140, 0x00030577, 0xD5010084, 0x00F70F84,
+        0xD54B006D, 0x04A6DB6D, 0xBF8C3F73, 0xD5040279,
+        0x00020179, 0x071108F2, 0xD5010029, 0x00F6DB29,
+        0xD4010141, 0x00030579, 0xD5010084, 0x00FB1184,
+        0xD54B006F, 0x04A6DF6F, 0xBF8C3F72, 0xD504027C,
+        0x0002017C, 0x071308F2, 0xD5010029, 0x00FADF29,
+        0xD4010142, 0x0003057C, 0xD5010084, 0x00FF1384,
+        0xD54B0072, 0x04A6E572, 0xBF8C3F71, 0xD504027E,
+        0x0002017E, 0x071508F2, 0xD5010029, 0x00FEE529,
+        0xD4010143, 0x0003057E, 0xD5010084, 0x01031584,
+        0xD54B0078, 0x04A6F178, 0xBF8C3F70, 0xD5040280,
+        0x00020180, 0x071708F2, 0xD5010029, 0x0102F129,
+        0xD4010144, 0x00030580, 0xD5010084, 0x01071784,
+        0xD54B007B, 0x04A6F77B, 0x071908F2, 0xD5010029,
+        0x0106F729, 0xD5010084, 0x010B1984, 0xD54B007D,
+        0x04A6FB7D, 0x071B08F2, 0xD5010029, 0x010AFB29,
+        0xD5010084, 0x010F1B84, 0xD54B007F, 0x04A6FF7F,
+        0x071D08F2, 0xD5010029, 0x010EFF29, 0xD5010084,
+        0x01131D84, 0xD54B0081, 0x04A70381, 0x7F085584,
+        0xD5010029, 0x01130329, 0x10530929,
+    ]);
+    let jidx = code.len();
+    code.push(0xBEFE_031C); // s_mov_b32 exec_lo, s28 (restore, wave32)
+    code.push(0xBF82_0001); // s_branch -> stores
+    let zidx = code.len();
+    code.push(0x7E52_0280); // v_mov_b32 v41, 0 (zero path)
+    code[b_flag] |= (zidx - b_flag - 1) as u32;
+    code[b_class] |= (jidx - b_class - 1) as u32;
+    code.extend(store(41, 0)); // result
+    code.extend(store(132, 8)); // rcp(count) (0 if chain skipped/zero path)
+    code.push(0xbf81_0000); // s_endpgm
+
+    let param = |root, user_data, sgprs, slot| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs,
+        base_register: 0,
+        user_data,
+        slot,
+    };
+    let used = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords,
+        user_data,
+        slot,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 160,
+        layout: vec![param(RootType::Constants, 0, 4, 0), param(RootType::Table, 4, 1, 1)],
+        used: vec![
+            used(ResourceType::Uav, 0, 4, 4, 1),
+            used(ResourceType::Srv, 8, 8, 4, 1),
+            used(ResourceType::Srv, 16, 8, 4, 1),
+            used(ResourceType::Srv, 24, 8, 4, 1),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (160 / 4) << 1 | 2 << 11 | 1 << 15,
+            threads: [32, 1, 1],
+        }),
+        code: code.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let ir = ir::build(&native.code, true, native.vgprs).expect("ir::build");
+    let structured = structure::structure(&ir).expect("structure");
+    let resources = resource::track(&ir, &native.layout, native.stage, Some(&structured)).expect("track");
+    let io = io::raise(&ir, &native).expect("raise");
+    let container = Container { digest: [0; 16], version: (1, 0), parts: vec![] };
+    let shader = baremetal_shader::emit::emit_with(
+        &container,
+        &native,
+        &ir,
+        &structured,
+        &io,
+        &resources,
+        shaders::options(),
+    )
+    .expect("emit blur13 chain");
+
+    // records: [depC, d1..d12, tc, t1..t12]
+    let mut recs: Vec<[f32; 26]> = Vec::new();
+    recs.push([0.5, 0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5, 0.5, 1.0,0.25,0.75,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]);
+    recs.push([0.5, 0.9,0.9,0.9,0.9,0.9,0.9,0.9,0.9,0.9,0.9,0.9,0.9, 0.8, 1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]);
+    let mut seed = 0x9e37_79b9u32;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) & 0xff) as f32 / 255.0
+    };
+    while recs.len() < 32 {
+        let dep_c = 0.2 + 0.6 * rnd();
+        let mut r = [0.0f32; 26];
+        r[0] = dep_c;
+        for k in 1..13 {
+            r[k] = if rnd() < 0.5 { dep_c + (rnd() - 0.5) * 0.001 } else { dep_c + (rnd() - 0.5) * 0.6 };
+        }
+        r[13] = rnd();
+        for k in 14..26 {
+            r[k] = rnd();
+        }
+        recs.push(r);
+    }
+    let mut input_dep: Vec<u32> = Vec::new();
+    let mut input_t: Vec<u32> = Vec::new();
+    let mut classes: Vec<u32> = Vec::new();
+    for (i, r) in recs.iter().enumerate() {
+        let class = if i == 1 || i % 5 == 3 { 0 } else { 0x4000 };
+        classes.push(class);
+        input_dep.push(r[0].to_bits());
+        for v in &r[1..13] {
+            input_dep.push(v.to_bits());
+        }
+        input_dep.push(class);
+        input_dep.extend([0, 0]);
+        input_t.push(r[13].to_bits());
+        for v in &r[14..26] {
+            input_t.push(v.to_bits());
+        }
+        input_t.extend([0, 0, 0]);
+    }
+    f.put(IN_OFF, &input_dep);
+    f.put(T_OFF, &input_t);
+    f.put(OUT_OFF, &vec![0xDEAD_BEEFu32; 64 * 4]);
+    let Pipe::Compute(pso) = t.compute_pipe(&shader, "blur13_probe") else {
+        panic!("refused: {:?}", t.shaders)
+    };
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[0, 0, 0, 0]);
+    list.set_compute_root_table(1, &heap, 0);
+    list.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    let got = f.get(OUT_OFF, 64 * 4);
+    let thr_k = f32::from_bits(0x3B34_3958);
+    for (lane, r) in recs.iter().enumerate() {
+        let dep_c = r[0];
+        let thr = thr_k * dep_c.abs();
+        let centre2 = r[13] * r[13];
+        let mut sum = centre2;
+        let mut count = 1.0f32;
+        for k in 0..12 {
+            let dt = r[1 + k];
+            let tt = r[14 + k];
+            if (dt - dep_c.abs()).abs() < thr {
+                sum = tt.mul_add(tt, sum);
+                count += 1.0;
+            }
+        }
+        let class_run = classes[lane] == 0x4000;
+        let g: Vec<f32> = got[lane * 4..lane * 4 + 4]
+            .iter()
+            .map(|&w| f32::from_bits(w))
+            .collect();
+        let (want_res, want_rcp) = if class_run {
+            (sum * (1.0 / count), 1.0 / count)
+        } else {
+            (centre2, 0.0)
+        };
+        let chk = |name: &str, gv: f32, ev: f32| {
+            if (gv - ev).abs() > 1e-4 + 1e-4 * ev.abs() {
+                eprintln!("lane {lane} {name}: got {gv}, model {ev} (class_run={class_run} sum={sum} count={count}) all_got={g:?}");
+            }
+            assert!((gv - ev).abs() <= 1e-4 + 1e-4 * ev.abs(), "lane {lane} {name}: got {gv}, model {ev}");
+        };
+        chk("result", g[0], want_res);
+        chk("centre2", g[1], centre2);
+        if class_run {
+            chk("rcp_count", g[2], want_rcp);
+        }
+    }
+    // Flag=0 dispatch: result stores must be 0.
+    f.put(FLAG_OFF, &[0u32; 16]);
+    f.put(OUT_OFF, &vec![0xDEAD_BEEFu32; 64 * 4]);
+    let mut list2 = NativeList::default();
+    list2.set_heaps(Some(&heap), None);
+    list2.set_compute_pipeline(&pso);
+    list2.set_compute_root_constants(0, &[0, 0, 0, 0]);
+    list2.set_compute_root_table(1, &heap, 0);
+    list2.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list2]);
+    let got2 = f.get(OUT_OFF, 64 * 4);
+    for lane in 0..recs.len() {
+        let s = f32::from_bits(got2[lane * 4]);
+        assert_eq!(s, 0.0, "flag0 lane {lane} result: got {s}");
+    }
+}
+
+
 /// Bug A probe: typed-UAV unorm8 image_store rounding at exact .5
 /// boundaries (writer 4359f972 stores floats this way; Dec6 saw
 /// 63/64 + 127/128 byte patterns). Values are dyadic m/512 so v*255

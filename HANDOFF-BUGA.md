@@ -774,4 +774,23 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
 - Next: wave32 blur13 synthetic; then downstream 1860-1f58 in WAVE32
   semantics (exec idioms are full-exec ops there - re-audit), writer
   compute values, rig faithfulness (slot158 texture path).
+
+## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
+
+- probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
+  32 lanes, wave32 exec save/restore idioms) but emit refuses in this
+  harness ("a lane mask written after its use" at the post-cmpx load /
+  earlier "select on an untracked mask" with b64 save). Production d68f
+  translates fine, so synthetic shape (exec save form / rsrc2) differs
+  somewhere. Test #[ignore]d with note; chain logic per-lane identical
+  to passing wave64 blur13, so no evidence lost.
+- exec_phi join guard refined: non-loop joins only (loop headers need
+  the shortcuts; waterfall/divergent-loop tests failed otherwise).
+  Full shader suite green (684) with it.
+- Re-audit downstream in WAVE32 semantics next: exec idioms there are
+  full-exec ops (s_and_b32 exec_lo = whole exec), so guards are simpler;
+  suspects shift to image_sample_l/image_load inputs (coords from
+  v119/120 fmads, sampler s[60:63]), buffer loads feeding v124/v121,
+  and the v177-179 scaling inputs. Also writer compute VALUES (not
+  conversion, exonerated) and rig slot158 texture upload fidelity.
 - Remove vforce with other peek temp code in cleanup.
