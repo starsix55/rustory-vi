@@ -807,6 +807,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   parsing (--lifted check) in bufcap36 - avoid that var in launcher
   env; slot dumps need another route (glue hook default slots only).
 
+## Addendum 2026-12-10 (later 20): bufcap38 inconclusive; python model exonerates blur inputs
+
+- bufcap38 (v177/178/179=0 force): trajectory missed face close-up
+  (max orange 0.18, yard frames only) - no verdict. Retry only if
+  trajectory cooperates; force machinery verified active in bufcap37.
+- Python blur model on bufcap24 raw dumps (tex_s0_95 R8 coverage +
+  tex_s0_110 depth, v0:=centre depth): result never <=0 in face
+  (min 0.083, centre2>0 everywhere in face). Since result>=centre2>0
+  whenever class passes (and =centre2 when skipped), v41>0 in face
+  under ANY v0 - blur inputs exonerated independent of t124 unknown.
+- Bug location now: d68f downstream of v41 (1f5c->22e0 chain detail +
+  exports mrt0/mrt1) OR the full-res consuming pass writing the sepia
+  GI buffer (1280x720; reads d68f 853x480 MRTs - upsample edge weights
+  are a classic halo source). Identify writer via glue trace_draw log
+  for that target key, then audit its depth-edge weights.
+- Rig route alternative: fix rig slot95/124 feeding (bufcap24 has raw
+  95+110; 124 still missing - capture via glue default slots? hook
+  dumps placed-resolvable slots; 95 resolved in bufcap24 via same hook).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
