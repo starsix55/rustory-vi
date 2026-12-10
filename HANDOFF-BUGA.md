@@ -409,10 +409,12 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   92s close-up (t99_92_7c20c60000_f10) - fallback does NOT fix the game path
   (game hits by_low for tap1, unlike synthetic straight-line context).
   Rig same_frame unchanged (68523 NaN - rig inputs still unfaithful elsewhere;
-  ignore rig NaN as Bug A evidence). Next suspect: paired-waves execution of
-  the selects (lower/paired.rs mask handling for frankenpairs at runtime,
-  PAIRED_WAVES default on) and the 1854/1860 v41 phi joins. Synthetic test
-  passes with fallback in straight-line context (un-ignored, green).
+  ignore rig NaN as Bug A evidence). Synthetic passes with fallback in
+  straight-line context paired ON and OFF (un-ignored, green), so divergence
+  needs d68f's guard context: next suspect is the 1418/1494 branch guards +
+  1854/1860 v41 phi joins interacting with paired execution. Next synthetic
+  iteration: wrap chain in s_cmp_lg+s_cbranch_execz skip (flag from record)
+  and s_cmpx_class skip like d68f, compare per-lane vs model incl. skip lanes.
 - If game halo persists with fix: next suspects are paired-waves execution of
   the selects (lower/paired.rs mask handling for frankenpairs at runtime)
   and the 1854/1860 phi joins (v41 phi from skip/zero-flag paths).
