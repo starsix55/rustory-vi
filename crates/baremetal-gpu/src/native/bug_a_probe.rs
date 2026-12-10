@@ -799,24 +799,26 @@ fn bug_a_real_buffers() {
     let Some(mut rig) = Rig::new() else { return };
     let vs = make_vs();
     let sf = "/Users/molly/.gemini/antigravity/brain/ab64b87f-7ec0-41c1-930d-7ed291f9ccdf/scratch/snap_flow_114/snap_flow";
-    let (_, _, g0_rgb) = load_ppm(&format!("{sf}/late_8495870000_f28_853x480.ppm"));
-    let (_, _, g1_rgb) = load_ppm(&format!("{sf}/late_84956b0000_f28_853x480.ppm"));
-    let (_, _, g2_rgb) = load_ppm(&format!("{sf}/late_84954f0000_f28_853x480.ppm"));
-    let (_, _, g3_rgb) = load_ppm(&format!("{sf}/late_8495330000_f28_853x480.ppm"));
+    let bc6 = "/private/var/folders/q8/vh18z1h10cgd1j5lr_y2m43w0000gn/T/opencode/bufcap6";
+    let (_, _, g0_rgb) = load_ppm(&format!("{bc6}/t63_140_843b9e0000.ppm"));
+    let (_, _, g0_a) = load_ppm(&format!("{bc6}/t63_140_843b9e0000_alpha.ppm"));
+    let (_, _, g1_rgb) = load_ppm(&format!("{bc6}/t14_140_843b820000.ppm"));
+    let (_, _, g1_a) = load_ppm(&format!("{bc6}/t14_140_843b820000_alpha.ppm"));
+    let (_, _, g2_rgb) = load_ppm(&format!("{bc6}/t26_140_843b660000.ppm"));
+    let (_, _, g2_a) = load_ppm(&format!("{bc6}/t26_140_843b660000_alpha.ppm"));
+    let (_, _, g3_rgb) = load_ppm(&format!("{bc6}/t13_140_843b4a0000.ppm"));
+    let (_, _, g3_a) = load_ppm(&format!("{bc6}/t13_140_843b4a0000_alpha.ppm"));
     let (_, _, bent_rgb) = load_ppm(&format!("{sf}/late_8488510000_f24_853x480.ppm"));
-    rig.t.host.backend.upload_texture(&rig.tex_albedo, 0, 0, &rgb_to_rgba(&g3_rgb, 255), W * 4, 0);
-    rig.t.host.backend.upload_texture(&rig.tex_g2, 0, 0, &rgb_to_rgba(&g2_rgb, 255), W * 4, 0);
-    let mut g0_real = rgb_to_rgba(&g0_rgb, 128);
-    let p538 = (366 * W + 538) * 3;
-    let p539 = (366 * W + 539) * 3;
-    for y in 0..256 {
-        for x in 0..W {
-            let src = if x & 1 == 0 { &g0_rgb[p538..p538 + 3] } else { &g0_rgb[p539..p539 + 3] };
-            let o = (y * W + x) * 4;
-            g0_real[o..o + 4].copy_from_slice(&[src[0], src[1], src[2], y as u8]);
+    let with_alpha = |rgb: &[u8], a: &[u8]| -> Vec<u8> {
+        let mut out = vec![0u8; W * H * 4];
+        for i in 0..W * H {
+            out[i * 4..i * 4 + 4].copy_from_slice(&[rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], a[i * 3]]);
         }
-    }
-    rig.t.host.backend.upload_texture(&rig.tex_g0, 0, 0, &g0_real, W * 4, 0);
+        out
+    };
+    rig.t.host.backend.upload_texture(&rig.tex_albedo, 0, 0, &with_alpha(&g3_rgb, &g3_a), W * 4, 0);
+    rig.t.host.backend.upload_texture(&rig.tex_g2, 0, 0, &with_alpha(&g2_rgb, &g2_a), W * 4, 0);
+    rig.t.host.backend.upload_texture(&rig.tex_g0, 0, 0, &with_alpha(&g0_rgb, &g0_a), W * 4, 0);
     let mut bent_real = vec![0u8; W * H * 4];
     for i in 0..W * H {
         let r = ((bent_rgb[i * 3] as u32 * 1023) / 255) & 0x3ff;
@@ -826,7 +828,7 @@ fn bug_a_real_buffers() {
         bent_real[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
     rig.t.host.backend.upload_texture(&rig.tex_bent, 0, 0, &bent_real, W * 4, 0);
-    rig.t.host.backend.upload_texture(&rig.tex_g1, 0, 0, &rgb_to_rgba(&g1_rgb, 0x15), W * 4, 0);
+    rig.t.host.backend.upload_texture(&rig.tex_g1, 0, 0, &with_alpha(&g1_rgb, &g1_a), W * 4, 0);
     rig.set_sun(0x003e);
     let ps = translate_cached("d68f20375c91c971");
     let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "real_base");
