@@ -384,6 +384,30 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   analogue in MacBox/upstream first; (c) synthetic regression test replicating
   the blur select chain in a small shader through our translator.
 
+## Addendum 2026-12-10 (later 8): current AIR == Dec7 AIR in blur chain
+
+- Generated current metallib via temp example `crates/baremetal-metal/examples/airdump.rs`
+  (DELETE after use; converts DXIL->metallib via Msc::convert_with, writes file):
+  `d68f_current.dxil` (from rig dump) -> `d68f_current.metallib` (100412 B).
+  Disassembled both metallibs with `xcrun metal-objdump -d` and diffed with
+  SSA-renumbering normalization over the blur region: only resource-heap indices
+  (res_heap.46 vs .36 etc from different layout args) and naming artefacts differ;
+  the 13-tap fcmp/select/fadd/fmul sequence is semantically identical.
+  => translator output for this chain did NOT regress Dec7->Dec10. Bug is either
+  in the shared translator lowering (present since Dec6 snap_flow) or MSC backend.
+- DXIL bitcode extraction for llvm-dis failed (DXIL stream at part+32
+  "BC\\xc0\\xde", llvm-dis: malformed block / alignment) - don't retry that path.
+- MSC AIR dump env vars tried (AIR_DUMP_DIR, DXIL2AIR_DUMP_DIR, METAL_DUMP_DIR,
+  MSC_DUMP_DIR, AIR_DUMP_PATH, DXILAIR_DUMP_DIR): none produce files via
+  convert_with. DXIL2AIR::getDumpDir exists but needs settings FFI (not exposed).
+- Peek7 (bufcap28, valid same-frame): tap1 cond-disagreement vs depth110-proxy
+  is confounded by v0 actually coming from t124 (slot124, not dumped yet);
+  tap2-stage peeked v41 DECREASES vs tap1 (impossible for correct selects) -
+  either lowering or peek SSA tracking itself diverges there. Rig peek runs
+  (bug_a_same_frame + DEBUG_PS) reproduce centre2 correctly (0.25195 at px100)
+  but result peeks mostly don't fire (guard paths differ) - rig not yet useful
+  for stage isolation. Synthetic GFX10 chain test remains the clean route.
+
 ## Addendum 2026-12-10 (later 7): peek7 stage data; Dec7 AIR looks correct
 
 - Peek7 (bufcap27 burst was a fade frame + overwritten t95/depth - discard;
