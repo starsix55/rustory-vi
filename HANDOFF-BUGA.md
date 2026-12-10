@@ -658,4 +658,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   faithfulness (slot158 texture upload path) to enable offline e2e test.
 - Next: SP3 1860->end of d68f, find where v41 lands (which MRT/channel),
   then same-frame raw dump of that target + python model.
+
+## Addendum 2026-12-10 (later 13): downstream trace + writer scan
+
+- d68f downstream of blur join (SP3 1860-1f58): v41 first uses are
+  1f54 cmpx_lt branch (Dec6 1f58) and v177/178/179 *= v41 at 22e0-22e8.
+  Between join and 1f54 there are >=8 exec_lo-only idioms (s_and_b32
+  exec_lo @18d4/1a34/1db0, s_andn2_b32 exec_lo,s12 @1918, s_mov_b32
+  exec_lo,s12 @1934/1f24, s_mov_b32 exec_lo,s30 @1b58) - prime suspect
+  area for split-exec Bool algebra bugs in complex sequences (simple
+  case verified correct by structure test). Next test: structure-level
+  sequences mirroring 18d4+1918+1934 patterns, guard vs hand model.
+- Writer 4359f972 scan: stores are image_store unorm (floats in VGPRs);
+  NO v_cvt_pk_u8_f32 (count 0). So float->unorm8 rounding happens in the
+  typed-store conversion (MSC), not our code - unless translator lowers
+  typed store as raw bits. Dec6 63/64+127/128 patterns fit trunc-vs-RNE
+  at exact .5 boundaries (0.5*255=127.5). Next test: typed-UAV unorm8
+  store synthetic (buffer_store_format_xyzw / image_store) with values
+  (k+0.5)/255, read back bytes vs RNE expectation. v_cvt_pk_u8_f32
+  lowering itself verified by reading (unary round + clamp + FpToUi).
+- d68f uses v_cvt_pk_u8_f32 x5 - covered by above reading but untested
+  on GPU; add to rounding synthetic if typed store exonerated.
 - Remove vforce with other peek temp code in cleanup.
