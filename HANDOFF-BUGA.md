@@ -140,3 +140,45 @@ Permanent fix (user must run): `sudo chown -R molly <repo>/.git`, then fetch + `
   `git -c safe.directory=<repo> -C <repo> log --oneline -5` with alternate index if needed).
 - Working tree has the temp probe code committed in several "temp bug_a probe:" commits.
 - docs/status.md has FPS bench rows; docs/ROADMAP.md has ranked issues.
+
+## Addendum 2026-12-10 (later): MSC sample-NaN-to-zero landed, test inconclusive
+
+- Pushed `222f0c53` + `6391a614`: `CompatMode` now always sets `SAMPLE_NAN_TO_ZERO`
+  (bit 32, `1<<5`) in Legacy/GraphicsSafe/Extended (was: never in Legacy, only
+  pre-Apple10 in gfx/extended). Cache keys bumped: library `msc-*-nan0-v2`,
+  archive `legacy-nan0-v2`/`gfx-nan0-v2`/`1-nan0-v2`. Also fixed
+  `archive_switch_value` to contribute the MSC_COMPAT key even when unset
+  (absent == explicit "off", both != pre-fix archives). Tests:
+  `extended_compat_flags_exclude_force_texture_array_and_change_cache_keys`,
+  `archive_prefix_isolates_shader_variants_and_archive_files_separates_them` pass.
+  This ports MacBox GDK PR #110's core change. PR #110's bias-as-gradients half
+  is already off on native here (`bias_as_gradients()` = under_wine only).
+- MacBox PR #106 (bounds checks for irradiance compute shaders): already covered —
+  `Binding::layout()` sets `bounds_checked: true` whenever a shader has views/memory,
+  which irradiance shaders do. Only no-argument shaders get `layout=None`/no BOUNDS_CHECK.
+- MacBox PR #41 (RTAS descriptors): not applicable — our translator has no
+  ray-tracing intrinsics; none of the 22 dumped `*.sp3` shaders use
+  TraceRay/RayQuery/AccelerationStructure. MacBox's HW-RT path does not exist here.
+- Real-capture A/B of bit 32 was INCONCLUSIVE due to scene non-determinism:
+  scripted Enter keys are wall-clock from input start (`gameinput.rs` SCRIPT
+  Instant) and the cutscene advances per present, so warm/cold runs traverse
+  different scenes. `tools/macos` capture script used:
+  `.../T/opencode/bug_a_capture.sh <out> <dump_spec e.g. 140 or 60,10> <total_secs>`
+  (success = `*125d0000_f10.ppm` exists; lifted base changes per run).
+  - `bufcap10` (bit32 on): MRT0 cliff4x=163 vs baseline 128, but scene differs
+    (72% pixels differ; 2074 presents by dump vs ~1400 baseline).
+  - `bufcap11` burst (bit32 on): best scene match to bufcap6 t82 still diff=39/255.
+    Final-frame (1280x720 `t32_90_168690000.ppm`) Lucia orange-jumpsuit closeup
+    shows a bright hard halo along jaw/cheek/neck with face dark vs lit suit —
+    possibly still Bug A, possibly legit rim. No pre-fix frame of the same shot
+    exists in bufcap6 (its 90-140s dumps are the diner). PNGs viewed via read tool.
+  - `bufcap9` deleted (all-zero dump: fired after a 152s compile stall on an
+    incomplete frame). Cold-cache runs exit code 3 (run guard) during long
+    mid-frame shader translations; cache persists across retries.
+- Cliff metric script (reusable): `.../T/opencode/analyze_cliffs.py file.ppm...`
+  (cliff4x/cliff1.8x neighbour-ratio counts on tonemapped MRT0; baseline
+  bufcap6 t82_140 = 128 / 13925).
+- Next: either (a) present-count-based dumps + KEYS_FILE live keys for a true
+  same-scene A/B, or (b) safe GI texture capture (step 1 above) + same-frame rig.
+  The uncommitted glue.rs s0 loop (58 lines, in working tree only) still segfaults
+  captures when BAREMETAL_DUMP_BUFFERS is set; without that env var it never runs.
