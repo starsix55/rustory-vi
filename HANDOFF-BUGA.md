@@ -348,3 +348,38 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
 5. Fix + regression test (must fail before/pass after), in-game verify close-up.
 6. Cleanup ALL temp probes (inventory above), rebuild, verify.sh full,
    commit/push. Then FPS descriptor work (prep_sync_tables+remirror ~46ms).
+
+## Addendum 2026-12-10 (later 4): force test done; v41 blur decoded; peek3 running
+
+- Force capture bufcap19 (`force:1f58=0`, GOT_FORCE attempt2): Lucia close-up at
+  110s still has the bright jaw/neck halo, if anything stronger. Forcing the
+  fall-through path everywhere adds a strong term at ALL silhouette edges, which
+  is consistent with: fall-through term is legit but must be suppressed at edge
+  pixels by the branch (v41<=0) - and our v41 is wrongly positive there.
+- v41 computation decoded from SP3 (d68f20375c91c971.sp3 lines ~920-1090):
+  guarded by buffer flag at root+0x1640 (s36==0 -> v41=0 at 185c). v41 =
+  image_load t95 (resource at root 0xbe0, descriptor ~95; real key in bufcap15
+  0x200981f8980, format NOT yet dumped - add slot 95 next capture), squared.
+  Cluster lookup: buffer at root+0x80 (descriptor 4) indexed by tile math from
+  root constants s24/s25; v_cmpx_class BYTE_1 test at 148c skips blur if zero.
+  Blur: 13 taps (±1,±2,±4) from t110 (depth, root 0xdc0) and t95; neighbour
+  included iff |neighbourDepth - abs(v0)| < 0x3b343958*abs(v0) (v0 = centre
+  depth load). v41 accumulates sum of squared t95 samples of included taps;
+  v132 counts inclusions (+1 chain via v133..142); v41 *= rcp(v132) at 1844/1850.
+  => correct v41 is an AVERAGE of squared t95 samples. If t95 is R8Unorm (<=1),
+  v41 CANNOT exceed 1.0. Peeked v41 reaches 4.8-6.3 at halo pixels (bufcap18,
+  tonemap-inverted) - proof of translator bug in this select/count/fma chain
+  (or t95 format is not <=1: verify by dumping slot 95).
+- Peek2 bufcap20 (`0@w:1850:v41,1@r:1f54:v41,2@w:1f50:v70,3@r:1850:v132`):
+  attempt1 died ~80s (170 files, secs 60-90) but close-up present at 90/100s.
+  v41@1850 spikes R=231-236 (inv ~5.9) at isolated halo pixels (100s frame:
+  x430/440/460/520 y180-210) vs neighbours ~130-150 (inv ~0.4). v132 peek went
+  to alpha (slot3) -> lost in ppm RGB dumps. Peek3 running (bufcap21):
+  `0@r:1850:v132,1@w:1850:v41,2@w:1484:v41` (divisor, result, centre-squared).
+  If v132 is too small at halo pixels -> count/select chain bug; if v132 right
+  but sum (result*count) huge -> fma accumulation bug; compare centre² slot.
+- Next after peek3: (a) dump slot 95 format/content (add to capture slots);
+  (b) inspect lower.rs cndmask/select + v_cmp_lt mask-as-data handling for the
+  v132 chain (s[36:69] compare pairs) and the v41 fma chain, cross-check
+  analogue in MacBox/upstream first; (c) synthetic regression test replicating
+  the blur select chain in a small shader through our translator.
