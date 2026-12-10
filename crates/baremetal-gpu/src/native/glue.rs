@@ -1945,6 +1945,36 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             write_dump(&dir, &format!("t{n}_{now}_{:x}_alpha.ppm", info.memory as usize), &alpha);
             tracing::info!(n, key = format!("{key:#x}"), w, h, "target dumped");
         }
+        // TEMP BUG_A PROBE: raw contents of every registered SRV buffer (<=64 MiB,
+        // fully mapped pool memory only), for offline replay of deferred lighting.
+        if let Ok(bdir) = std::env::var("BAREMETAL_DUMP_BUFFERS") {
+            let mem = t.host.memory();
+            for (key, addr, len) in t.host.buffer_ranges() {
+                if len == 0 || len > 64 * 1024 * 1024 {
+                    continue;
+                }
+                let mut bytes = vec![0u8; len as usize];
+                if mem.read_plain(addr as usize, &mut bytes) {
+                    write_dump(&bdir, &format!("buf_{key:x}_{addr:x}_{len}.bin"), &bytes);
+                }
+            }
+            tracing::info!(dir = %bdir, "buffers dumped (temp bug_a probe)");
+            let mut map = String::from("heap_start entry key\n");
+            for (start, entry, key) in t.host.descriptor_map() {
+                map.push_str(&format!("{start:x} {entry} {key:x}\n"));
+            }
+            write_dump(&bdir, "descriptor_map.txt", map.as_bytes());
+            for (start, end) in t.host.heap_ranges() {
+                let len = end.saturating_sub(start);
+                if len == 0 || len > 64 * 1024 * 1024 {
+                    continue;
+                }
+                let mut bytes = vec![0u8; len];
+                if mem.read_plain(start, &mut bytes) {
+                    write_dump(&bdir, &format!("heap_{start:x}_{len}.bin"), &bytes);
+                }
+            }
+        }
     });
 }
 

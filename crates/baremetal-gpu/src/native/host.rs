@@ -2619,6 +2619,35 @@ impl<B: DescriptorBackend> NativeHost<B> {
         1
     }
 
+    /// TEMP BUG_A PROBE: `(key, addr, len)` of every registered buffer, for raw buffer dumps.
+    pub(crate) fn buffer_ranges(&self) -> Vec<(usize, u64, u64)> {
+        self.resources
+            .borrow()
+            .iter()
+            .filter_map(|(k, r)| match r {
+                Res::Buffer(addr, len) => Some((*k, *addr, *len)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// TEMP BUG_A PROBE: `(heap_start, entry_index, resource_key)` for every mirrored
+    /// descriptor entry that names a resource, for offline slot-to-buffer mapping.
+    pub(crate) fn descriptor_map(&self) -> Vec<(u64, usize, usize)> {
+        let mut out = Vec::new();
+        for h in self.heaps.borrow().iter() {
+            let stamps = h.mirrored.borrow();
+            for i in 0..h.count {
+                if let Some(s) = stamps.get(&i)
+                    && let Some((key, _)) = s.resources
+                {
+                    out.push((h.start, i, key));
+                }
+            }
+        }
+        out
+    }
+
     /// Names a buffer resource object `key` (what `CreateShaderResourceView` is passed) at title memory.
     pub fn register_buffer(&self, key: usize, addr: u64, len: u64) {
         self.resources
