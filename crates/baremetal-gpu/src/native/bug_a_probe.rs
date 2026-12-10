@@ -132,9 +132,12 @@ struct Rig {
     tex_gi0: Rc<<Metal as ResourceBackend>::Texture>,
     tex_gi1: Rc<<Metal as ResourceBackend>::Texture>,
     tex_gi2: Rc<<Metal as ResourceBackend>::Texture>,
+    tex_gi_arr: Rc<<Metal as ResourceBackend>::Texture>,
     tex_albedo: Rc<<Metal as ResourceBackend>::Texture>,
     tex_g2: Rc<<Metal as ResourceBackend>::Texture>,
     tex_g3_raw: Rc<<Metal as ResourceBackend>::Texture>,
+    tex_s109: Rc<<Metal as ResourceBackend>::Texture>,
+    tex_depth: Rc<<Metal as ResourceBackend>::Texture>,
     tex_clust: Rc<<Metal as ResourceBackend>::Texture>,
     // Memory VA for CBVs
     va_base: u64,
@@ -252,14 +255,14 @@ impl Rig {
         let tex_zero_853_r8 = make_tex_2d(Format::R8Unorm, 61, W, H, &[128u8; W * H], 1);
         let tex_zero_1x1_r32f = make_tex_2d(Format::R32Float, 41, 1, 1, &0.5f32.to_le_bytes(), 4);
 
-        // s0.72: 7-slice D2Array Rgba16Float (sky / SH GI)
-        let mut d_arr = TextureDesc::d2(Format::Rgba16Float, 64, 64);
+        // s0.72: 7-slice D2Array Rgba16Float (sky / SH GI), real size 128x128 (measured bufcap12/13).
+        let mut d_arr = TextureDesc::d2(Format::Rgba16Float, 128, 128);
         d_arr.dim = TexDim::D2Array;
         d_arr.depth_or_layers = 7;
         let tex_gi_arr = t.host.texture(&d_arr).unwrap();
-        let slice_bytes = [0u8; 64 * 64 * 8];
+        let slice_bytes = [0u8; 128 * 128 * 8];
         for sl in 0..7 {
-            t.host.backend.upload_texture(&tex_gi_arr, 0, sl, &slice_bytes, 64 * 8, 0);
+            t.host.backend.upload_texture(&tex_gi_arr, 0, sl, &slice_bytes, 128 * 8, 0);
         }
 
         // Depth R32Float (0.5 constant)
@@ -273,6 +276,7 @@ impl Rig {
         let tex_albedo = make_tex_2d(Format::Rgba8Unorm, 28, W, H, &vec![36u8; W * H * 4], 4);
         let tex_g2 = make_tex_2d(Format::Rgba8Unorm, 28, W, H, &vec![36u8; W * H * 4], 4);
         let tex_g3_raw = make_tex_2d(Format::Rgba8Unorm, 28, W, H, &vec![128u8; W * H * 4], 4);
+        let tex_s109 = make_tex_2d(Format::Rgba8Unorm, 28, W, H, &vec![128u8; W * H * 4], 4);
 
         // Rgb10a2Unorm (0.5, 0.5, 1.0, 1.0) => (512 | (512 << 10) | (1023 << 20) | (3 << 30))
         let bent_word: u32 = 512 | (512 << 10) | (1023 << 20) | (3 << 30);
@@ -281,25 +285,27 @@ impl Rig {
             .collect();
         let tex_bent = make_tex_2d(Format::Rgb10a2Unorm, 24, W, H, &bent_data, 4);
 
-        // GI buffers Rgb9e5Float (fmt 67)
+        // GI buffers: real ones are placed R32Uint views (console fmt 42, packed
+        // Rgb9e5 bits in u32) 853x480 (measured bufcap14), NOT Rgb9e5Float textures.
         let gi0_data = vec![0u8; W * H * 4];
-        let tex_gi0 = make_tex_2d(Format::Rgb9e5Float, 67, W, H, &gi0_data, 4);
-        let tex_gi1 = make_tex_2d(Format::Rgb9e5Float, 67, W, H, &gi0_data, 4);
-        let tex_gi2 = make_tex_2d(Format::Rgb9e5Float, 67, W, H, &gi0_data, 4);
+        let tex_gi0 = make_tex_2d(Format::R32Uint, 42, W, H, &gi0_data, 4);
+        let tex_gi1 = make_tex_2d(Format::R32Uint, 42, W, H, &gi0_data, 4);
+        let tex_gi2 = make_tex_2d(Format::R32Uint, 42, W, H, &gi0_data, 4);
 
         // Bind s0.46..s0.167
         for s in 46..168usize {
             match s {
                 49 | 56 | 82 | 141 | 143 => bind_tex(s, &tex_zero_1x1_r32f, 41, 4, 1, &mut tex_keys),
-                50 => bind_tex(s, &tex_gi1, 67, 4, 1, &mut tex_keys),
+                50 => bind_tex(s, &tex_gi1, 42, 4, 1, &mut tex_keys),
                 54 | 110 => bind_tex(s, &tex_depth, 41, 4, 1, &mut tex_keys),
-                57 => bind_tex(s, &tex_gi2, 67, 4, 1, &mut tex_keys),
+                57 => bind_tex(s, &tex_gi2, 42, 4, 1, &mut tex_keys),
                 72 => bind_tex(s, &tex_gi_arr, 10, 5, 7, &mut tex_keys),
                 73 => bind_tex(s, &tex_g3_raw, 28, 4, 1, &mut tex_keys),
                 94 => bind_tex(s, &tex_g2, 28, 4, 1, &mut tex_keys),
                 95 | 160 => bind_tex(s, &tex_zero_853_r8, 61, 4, 1, &mut tex_keys),
+                109 => bind_tex(s, &tex_s109, 28, 4, 1, &mut tex_keys),
                 125 => bind_tex(s, &tex_g1, 28, 4, 1, &mut tex_keys),
-                126 => bind_tex(s, &tex_gi0, 67, 4, 1, &mut tex_keys),
+                126 => bind_tex(s, &tex_gi0, 42, 4, 1, &mut tex_keys),
                 134 => bind_tex(s, &tex_bent, 24, 4, 1, &mut tex_keys),
                 146 => bind_tex(s, &tex_g0, 28, 4, 1, &mut tex_keys),
                 158 => bind_tex(s, &tex_albedo, 28, 4, 1, &mut tex_keys),
@@ -320,14 +326,10 @@ impl Rig {
             );
             buf_keys.push(key);
         }
-        // c0.171..180
+        // c0.171..180: one pool block per slot at 0x400000+(c-171)*0x1000 (was: all
+        // sharing one block, so real CBVs could not be fed per-slot). Sizes 0x1000.
         for c in 171..=180usize {
-            match c {
-                177 => reg_cbv(c, 0x06_0000, 0x1000),
-                178 => reg_cbv(c, 0x07_0000, 0x400),
-                180 => reg_cbv(c, 0x08_0000, 0x400),
-                _ => reg_cbv(c, 0x00_0000, 0x8000),
-            }
+            reg_cbv(c, 0x40_0000 + (c - 171) * 0x1000, 0x1000);
         }
 
         // s1 (at vbase + 181*32 ..)
@@ -390,9 +392,12 @@ impl Rig {
             tex_gi0,
             tex_gi1,
             tex_gi2,
+            tex_gi_arr,
             tex_albedo,
             tex_g2,
             tex_g3_raw,
+            tex_s109,
+            tex_depth,
             tex_clust,
             va_base,
         };
@@ -966,5 +971,296 @@ fn bug_a_real_buffers() {
             }
         }
         eprintln!("real_fed cliff scan: ratio={:.2}x at ({},{})", best.0, best.1, best.2);
+    }
+}
+
+/// TEMP BUG_A PROBE: same-frame replay from bufcap15 - raw tex_s0 dumps (G-buffers,
+/// bent, GI placed views, GI array) + light buffers resolved via that capture's own
+/// descriptor_map/d68f_tables. Latest-mtime file per slot wins (multi-attempt dirs).
+#[test]
+fn bug_a_same_frame() {
+    let Some(mut rig) = Rig::new() else { return };
+    let vs = make_vs();
+    let bc = "/private/var/folders/q8/vh18z1h10cgd1j5lr_y2m43w0000gn/T/opencode/bufcap17";
+    let bufdir = format!("{bc}/buffers");
+    let latest = |dir: &str, prefix: &str| -> std::path::PathBuf {
+        let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let name = p.file_name().unwrap().to_string_lossy();
+            if name.starts_with(prefix) {
+                let m = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(bm, _)| m >= *bm) {
+                    best = Some((m, p));
+                }
+            }
+        }
+        best.unwrap_or_else(|| panic!("no file with prefix {prefix} in {dir}")).1
+    };
+    let read_latest = |prefix: &str| -> Vec<u8> {
+        let p = latest(&bufdir, prefix);
+        eprintln!("same_frame using {}", p.display());
+        std::fs::read(&p).expect("read dump file")
+    };
+    let up = |rig: &Rig, tex: &Rc<<Metal as ResourceBackend>::Texture>, data: &[u8], bpp: usize| {
+        assert!(data.len() >= W * H * bpp, "short tex dump {} < {}", data.len(), W * H * bpp);
+        rig.t.host.backend.upload_texture(tex, 0, 0, &data[..W * H * bpp], W * bpp, 0);
+    };
+    up(&rig, &rig.tex_g0.clone(), &read_latest("tex_s0_146_"), 4);
+    up(&rig, &rig.tex_g1.clone(), &read_latest("tex_s0_125_"), 4);
+    up(&rig, &rig.tex_g2.clone(), &read_latest("tex_s0_94_"), 4);
+    up(&rig, &rig.tex_albedo.clone(), &read_latest("tex_s0_158_"), 4);
+    up(&rig, &rig.tex_g3_raw.clone(), &read_latest("tex_s0_73_"), 4);
+    up(&rig, &rig.tex_bent.clone(), &read_latest("tex_s0_134_"), 4);
+    up(&rig, &rig.tex_depth.clone(), &read_latest("tex_s0_54_"), 4);
+    up(&rig, &rig.tex_s109.clone(), &read_latest("tex_s0_109_"), 4);
+    up(&rig, &rig.tex_gi0.clone(), &read_latest("tex_s0_126_"), 4);
+    up(&rig, &rig.tex_gi1.clone(), &read_latest("tex_s0_50_"), 4);
+    up(&rig, &rig.tex_gi2.clone(), &read_latest("tex_s0_57_"), 4);
+    let gi72 = read_latest("tex_s0_72_");
+    let stride72 = 128 * 128 * 8;
+    assert!(gi72.len() >= stride72 * 7, "short gi72 dump");
+    for sl in 0..7 {
+        rig.t.host.backend.upload_texture(
+            &rig.tex_gi_arr,
+            0,
+            sl,
+            &gi72[sl * stride72..(sl + 1) * stride72],
+            128 * 8,
+            0,
+        );
+    }
+    rig.set_sun(0x003e);
+    let ps = translate_cached("d68f20375c91c971");
+    let nan_count = |c0: &[[f32; 4]]| c0.iter().filter(|p| p.iter().any(|v| v.is_nan())).count();
+    let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "same_tex_only");
+    eprintln!("same_tex_only NaN px: {}", nan_count(&c0));
+    scan_cliffs("same_tex_only", &c0, &m1);
+
+    // Light buffers + related views from the same capture, resolved by entry.
+    let tables_txt = std::fs::read_to_string(format!("{bufdir}/d68f_tables.txt")).expect("tables");
+    let (mut at0, mut at1) = (0u64, 0u64);
+    for line in tables_txt.lines().skip(1) {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() == 3 {
+            match p[0] {
+                "0" => at0 = u64::from_str_radix(p[2], 16).unwrap(),
+                "1" => at1 = u64::from_str_radix(p[2], 16).unwrap(),
+                _ => {}
+            }
+        }
+    }
+    eprintln!("same_frame tables at0={at0:#x} at1={at1:#x}");
+    let desc_txt = std::fs::read_to_string(format!("{bufdir}/descriptor_map.txt")).expect("desc map");
+    let mut entry_key: std::collections::HashMap<(u64, usize), usize> = std::collections::HashMap::new();
+    let mut heap0 = 0u64;
+    for line in desc_txt.lines().skip(1) {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() >= 3 {
+            if let (Ok(h), Ok(e), Ok(k)) = (
+                u64::from_str_radix(p[0], 16),
+                p[1].parse::<usize>(),
+                usize::from_str_radix(p[2], 16),
+            ) {
+                if heap0 == 0 {
+                    heap0 = h;
+                }
+                entry_key.insert((h, e), k);
+            }
+        }
+    }
+    let heap_of = |at: u64| -> u64 {
+        // d68f_tables heap column carries the heap start; re-read it.
+        for line in tables_txt.lines().skip(1) {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() == 3 {
+                if let Ok(a) = u64::from_str_radix(p[2], 16) {
+                    if a == at {
+                        return u64::from_str_radix(p[1], 16).unwrap_or(heap0);
+                    }
+                }
+            }
+        }
+        heap0
+    };
+    let put_pool = |rig: &Rig, off: usize, data: &[u8], max: usize, label: &str| {
+        let n = data.len().min(max);
+        // SAFETY: rig pool offsets are its own registered buffer regions.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (rig.va_base + off as u64) as *mut u8, n);
+        }
+        eprintln!("same_frame fed {label} -> pool {off:#x} ({n} bytes)");
+    };
+    let feed_entry = |rig: &Rig, heap: u64, entry: u64, off: usize, max: usize, slot: u64| {
+        if let Some(k) = entry_key.get(&(heap, entry as usize)).copied().filter(|k| *k != 0) {
+            let pref = format!("buf_{k:x}_");
+            if let Ok(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| latest(&bufdir, &pref))) {
+                let data = std::fs::read(&p).unwrap();
+                put_pool(rig, off, &data, max, &format!("entry {entry:#x} buf"));
+                return;
+            }
+        }
+        let pref = format!("view_s{slot}_{entry:x}_");
+        let p = latest(&bufdir, &pref);
+        let data = std::fs::read(&p).unwrap();
+        put_pool(rig, off, &data, max, &format!("entry {entry:#x} view"));
+    };
+    let h0 = heap_of(at0);
+    let h1 = heap_of(at1);
+    feed_entry(&rig, h0, at0 + 4, 0x0c_0000, 26624, 0);
+    feed_entry(&rig, h0, at0 + 7, 0x20_0000, 0x80000, 0);
+    feed_entry(&rig, h0, at0 + 24, 0x04_0000, 0x800, 0);
+    feed_entry(&rig, h0, at0 + 42, 0x10_0000, 0x100000, 0);
+    feed_entry(&rig, h0, at0 + 44, 0x05_0000, 0x400, 0);
+    feed_entry(&rig, h1, at1 + 4, 0x09_0000, 0x400, 1);
+    // Real CBVs c171..180 + s1.11/12 into per-slot pool blocks.
+    for c in 171..=180usize {
+        let entry = at0 + c as u64;
+        let pref = format!("view_s0_{entry:x}_");
+        if let Ok(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| latest(&bufdir, &pref))) {
+            match std::fs::read(&p) {
+                Ok(data) => put_pool(&rig, 0x40_0000 + (c - 171) * 0x1000, &data, 0x1000, &format!("cbv c{c} entry {entry:#x}")),
+                Err(e) => eprintln!("same_frame cbv c{c} read failed: {e}"),
+            }
+        } else {
+            eprintln!("same_frame cbv c{c} entry {entry:#x}: no view file");
+        }
+    }
+    for (entry_off, off) in [(11u64, 0x0a_0000usize), (12, 0x0b_0000)] {
+        let entry = at1 + entry_off;
+        let pref = format!("view_s1_{entry:x}_");
+        if let Ok(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| latest(&bufdir, &pref))) {
+            if let Ok(data) = std::fs::read(&p) {
+                put_pool(&rig, off, &data, 0x400, &format!("cbv s1.{entry_off} entry {entry:#x}"));
+            }
+        }
+    }
+    // Cluster + sun textures.
+    let clust = read_latest("tex_s1_10_");
+    let stride = 107 * 60 * 4;
+    eprintln!("same_frame cluster file {} bytes stride {}", clust.len(), stride);
+    for sl in 0..13 {
+        let s = sl * stride;
+        if s + stride <= clust.len() {
+            rig.t.host.backend.upload_texture(&rig.tex_clust, 0, sl, &clust[s..s + stride], 107 * 4, 0);
+        }
+    }
+    if let Ok(sun) = std::fs::read(latest(&bufdir, "tex_s1_9_")) {
+        rig.t.host.backend.upload_texture(&rig.tex_sun, 0, 0, &sun, 427 * 2, 0);
+    }
+    let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "same_fed_all");
+    eprintln!("same_fed_all NaN px: {}", nan_count(&c0));
+    scan_cliffs("same_fed_all", &c0, &m1);
+    eprintln!("same_fed_all px(100,100)={:?} m1={:#x}", c0[100 * W + 100], m1[100 * W + 100]);
+    // Worst cliff in fed output (whole frame, bright-floored).
+    let mut best = (0f32, 0usize, 0usize);
+    for y in 0..H {
+        for x in 0..W - 1 {
+            let la: f32 = c0[y * W + x].iter().sum();
+            let lb: f32 = c0[y * W + x + 1].iter().sum();
+            if la.min(lb) > 1e-7 && la.is_finite() && lb.is_finite() {
+                let r = la.max(lb) / la.min(lb);
+                if r > best.0 {
+                    best = (r, x, y);
+                }
+            }
+        }
+    }
+    eprintln!("same_fed_all cliff scan: ratio={:.2}x at ({},{})", best.0, best.1, best.2);
+    if best.0 > 1.0 {
+        for y in best.2.saturating_sub(1)..=(best.2 + 1).min(H - 1) {
+            for x in best.1.saturating_sub(2)..=(best.1 + 3).min(W - 1) {
+                eprintln!("  cliff nbhd ({x},{y}) c0={:?} m1={:#x}", c0[y * W + x], m1[y * W + x]);
+            }
+        }
+    }
+    // Bisect textures: zero one at a time (real files restored after each) and redraw.
+    let bad_count = |c0: &[[f32; 4]]| {
+        c0.iter()
+            .filter(|p| p.iter().any(|v| !v.is_finite()))
+            .count()
+    };
+    eprintln!("same_fed_all nonfinite px: {}", bad_count(&c0));
+    let tex_bisect: Vec<(&str, Rc<<Metal as ResourceBackend>::Texture>, &str)> = vec![
+        ("g0_s146", rig.tex_g0.clone(), "tex_s0_146_"),
+        ("g1_s125", rig.tex_g1.clone(), "tex_s0_125_"),
+        ("g2_s94", rig.tex_g2.clone(), "tex_s0_94_"),
+        ("albedo_s158", rig.tex_albedo.clone(), "tex_s0_158_"),
+        ("g3_s73", rig.tex_g3_raw.clone(), "tex_s0_73_"),
+        ("bent_s134", rig.tex_bent.clone(), "tex_s0_134_"),
+        ("depth_s54", rig.tex_depth.clone(), "tex_s0_54_"),
+        ("s109", rig.tex_s109.clone(), "tex_s0_109_"),
+        ("gi_s126", rig.tex_gi0.clone(), "tex_s0_126_"),
+        ("gi_s50", rig.tex_gi1.clone(), "tex_s0_50_"),
+        ("gi_s57", rig.tex_gi2.clone(), "tex_s0_57_"),
+    ];
+    for (label, tex, prefix) in &tex_bisect {
+        let real = read_latest(prefix);
+        let n = W * H * 4;
+        rig.t.host.backend.upload_texture(tex, 0, 0, &vec![0u8; n], W * 4, 0);
+        let (cz, _) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], &format!("zero_{label}"));
+        eprintln!(
+            "zero {label}: nonfinite={} nan={} px100={:?}",
+            bad_count(&cz),
+            nan_count(&cz),
+            cz[100 * W + 100]
+        );
+        rig.t.host.backend.upload_texture(tex, 0, 0, &real[..n.min(real.len())], W * 4, 0);
+    }
+    // GI array zeroed.
+    for sl in 0..7 {
+        rig.t.host.backend.upload_texture(&rig.tex_gi_arr, 0, sl, &vec![0u8; stride72], 128 * 8, 0);
+    }
+    let (cz, _) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "zero_gi72");
+    eprintln!(
+        "zero gi72: nonfinite={} nan={} px100={:?}",
+        bad_count(&cz),
+        nan_count(&cz),
+        cz[100 * W + 100]
+    );
+    for sl in 0..7 {
+        rig.t.host.backend.upload_texture(
+            &rig.tex_gi_arr,
+            0,
+            sl,
+            &gi72[sl * stride72..(sl + 1) * stride72],
+            128 * 8,
+            0,
+        );
+    }
+    // Compare vs real MRT0 (latest *125d0000_f10 dump in capture root), tonemap inverted.
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    for e in std::fs::read_dir(bc).unwrap().flatten() {
+        let n = e.path().file_name().unwrap().to_string_lossy().to_string();
+        if n.contains("125d0000_f10") {
+            cands.push(e.path());
+        }
+    }
+    cands.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH));
+    if let Some(p) = cands.last() {
+        eprintln!("same_frame MRT0 compare vs {}", p.display());
+        let (_, _, real_rgb) = load_ppm(p.to_str().unwrap());
+        let inv = |o: u8| -> f32 {
+            let t = o as f32 / 255.0;
+            let v = t * t;
+            if v >= 0.999 { 1e6 } else { v / (1.0 - v) }
+        };
+        let mut worst: Vec<(f32, usize, usize)> = Vec::new();
+        for y in 0..H {
+            for x in 0..W {
+                let i = (y * W + x) * 3;
+                let real = (inv(real_rgb[i]) + inv(real_rgb[i + 1]) + inv(real_rgb[i + 2])) / 3.0;
+                let gl: f32 = c0[y * W + x].iter().sum::<f32>() / 3.0;
+                if real > 0.01 && gl > 1e-9 && gl.is_finite() {
+                    worst.push(((gl / real).ln().abs(), x, y));
+                }
+            }
+        }
+        worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        for (d, x, y) in worst.iter().take(12) {
+            let i = (y * W + x) * 3;
+            let real = (inv(real_rgb[i]) + inv(real_rgb[i + 1]) + inv(real_rgb[i + 2])) / 3.0;
+            eprintln!("  worst ({x},{y}) logdiff={d:.2} rig={:?} real_lum={real:.4} m1={:#x}", c0[y * W + x], m1[y * W + x]);
+        }
     }
 }

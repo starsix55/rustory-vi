@@ -2001,6 +2001,202 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                     }
                 }
             }
+            // TEMP BUG_A PROBE: d68f's s0 textures the offline rig feeds (GI probes among them).
+            // Safe path only: info from the host texture registry (info_of), never by
+            // dereferencing the title resource object (texture_info/data() segfaulted
+            // on stale or placed keys). Slots selectable via BAREMETAL_DUMP_S0_SLOTS.
+            let s0_slots: Vec<u64> = std::env::var("BAREMETAL_DUMP_S0_SLOTS")
+                .ok()
+                .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+                .unwrap_or_else(|| vec![50, 54, 57, 72, 73, 94, 110, 125, 126, 134, 146, 158]);
+            for (slot, heap, at) in t.host.last_d68f_tables() {
+                if slot != 0 {
+                    continue;
+                }
+                for q in &s0_slots {
+                    let q = *q;
+                    tracing::info!(q, "temp bug_a tex dump slot begin");
+                    let Some(&(key, rec)) = stamps.get(&(heap, (at + q) as usize)) else { continue };
+                    if key == 0 {
+                        continue;
+                    }
+                    tracing::info!(q, key = format!("{key:#x}"), "temp bug_a tex dump have key");
+                    // Unified (w, h, layers, bpp, format tag) from the registry info when
+                    // realized under its own key, else from title_desc (placed copies,
+                    // whose stamp key is a view hash, not a resource object).
+                    let (w, h, layers, bpp, fmt_tag): (usize, usize, usize, Option<usize>, String) =
+                        if let Some(info) = t.info_of(key) {
+                            tracing::info!(q, format = info.format, w = info.width, h = info.height, layers = info.depth_or_layers, size = info.size, dim = ?info.dimension, "temp bug_a tex dump have info");
+                            if info.dimension == baremetal_formats::texture::Dimension::Tex3d
+                                || info.dimension == baremetal_formats::texture::Dimension::Tex1d
+                            {
+                                continue;
+                            }
+                            let bpp = match info.format {
+                                2 => Some(16usize),
+                                10 => Some(8),
+                                19 | 20 | 24 | 26 | 67 => Some(4),
+                                28 | 29 | 41 | 71 | 72 => Some(4),
+                                57 => Some(2),
+                                61 => Some(1),
+                                _ => None,
+                            };
+                            (
+                                info.width as usize,
+                                info.height as usize,
+                                info.depth_or_layers.max(1) as usize,
+                                bpp,
+                                format!("dxgi{}", info.format),
+                            )
+                        } else if let Some(desc) = t.title_desc(key) {
+                            use baremetal_backend::resources::{Format as F, TexDim};
+                            tracing::info!(q, format = ?desc.format, w = desc.width, h = desc.height, layers = desc.depth_or_layers, dim = ?desc.dim, "temp bug_a tex dump have title_desc");
+                            if desc.dim == TexDim::D3 {
+                                continue;
+                            }
+                            let bpp = match desc.format {
+                                F::Rgba32Float | F::Rgba32Uint => Some(16usize),
+                                F::Rgba16Float
+                                | F::Rgba16Unorm
+                                | F::Rgba16Snorm
+                                | F::Rgba16Uint
+                                | F::Rg32Float
+                                | F::Rg32Uint => Some(8),
+                                F::Rgba8Unorm
+                                | F::Rgba8UnormSrgb
+                                | F::Bgra8Unorm
+                                | F::Bgra8UnormSrgb
+                                | F::R32Float
+                                | F::D32Float
+                                | F::Rgb10a2Unorm
+                                | F::Rg11b10Float
+                                | F::Rgba8Uint
+                                | F::R32Uint
+                                | F::Rgb9e5Float
+                                | F::Rgb10a2Uint
+                                | F::Rg16Float
+                                | F::Rg16Unorm
+                                | F::Rg16Uint => Some(4),
+                                F::R16Unorm | F::R16Float | F::R16Uint | F::R16Snorm => Some(2),
+                                F::R8Unorm | F::A8Unorm | F::R8Uint | F::R8Snorm => Some(1),
+                                _ => None,
+                            };
+                            (
+                                desc.width,
+                                desc.height,
+                                desc.depth_or_layers.max(1),
+                                bpp,
+                                format!("{:?}", desc.format),
+                            )
+                        } else {
+                            tracing::info!(q, key = format!("{key:#x}"), "temp bug_a tex dump no registry info");
+                            continue;
+                        };
+                    let Some(bpp) = bpp else {
+                        tracing::info!(q, fmt_tag, "temp bug_a tex dump unsupported format");
+                        continue;
+                    };
+                    let pixels = w * h;
+                    if pixels == 0 || layers > 64 || pixels * bpp * layers > 64 * 1024 * 1024 {
+                        continue;
+                    }
+                    // Host texture(s) to read: the stamp key's own, else (placed views,
+                    // whose stamp key is a view hash) every registered texture at the
+                    // PLACED record's title-memory address.
+                    let mut tex_keys: Vec<usize> = Vec::new();
+                    if t.texture_of(key).is_some() {
+                        tex_keys.push(key);
+                    } else {
+                        let w1 = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as u64;
+                        let w2 = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as u64;
+                        if w2 >> 30 == 2 {
+                            let payload = w1 | ((w2 & 0x3fff_ffff) << 32);
+                            let addr = payload & ((1u64 << 40) - 1);
+                            tracing::info!(q, addr = format!("{addr:#x}"), "temp bug_a tex dump placed addr");
+                            if let Some(ks) = t.at_memory.get(&(addr as usize)) {
+                                tex_keys.extend(ks.iter().copied());
+                            }
+                            for &(owner, ref inf) in t.copies_of.values() {
+                                if inf.memory as u64 == addr && !tex_keys.contains(&owner) {
+                                    tex_keys.push(owner);
+                                }
+                            }
+                            for k2 in t.textures.keys() {
+                                if let Some(ci) = t.info_of(*k2) {
+                                    if ci.memory as u64 == addr && !tex_keys.contains(k2) {
+                                        tex_keys.push(*k2);
+                                    }
+                                }
+                            }
+                        }
+                        tracing::info!(q, candidates = ?tex_keys, "temp bug_a tex dump placed candidates");
+                    }
+                    if tex_keys.is_empty() {
+                        tracing::info!(q, "temp bug_a tex dump no host texture");
+                        continue;
+                    }
+                    for tk in tex_keys {
+                        let Some(tex) = t.texture_of(tk) else { continue };
+                        // Per-candidate geometry/format when the registry knows it.
+                        let (cw, ch, cl, cbpp, ctag) = match t.info_of(tk) {
+                            Some(ci) => {
+                                let cb = match ci.format {
+                                    2 => Some(16usize),
+                                    10 => Some(8),
+                                    19 | 20 | 24 | 26 | 67 => Some(4),
+                                    28 | 29 | 41 | 71 | 72 => Some(4),
+                                    57 => Some(2),
+                                    61 => Some(1),
+                                    _ => None,
+                                };
+                                (
+                                    ci.width as usize,
+                                    ci.height as usize,
+                                    ci.depth_or_layers.max(1) as usize,
+                                    cb.unwrap_or(bpp),
+                                    format!("dxgi{}", ci.format),
+                                )
+                            }
+                            None => (w, h, layers, bpp, fmt_tag.clone()),
+                        };
+                        if cw * ch * cbpp * cl > 64 * 1024 * 1024 || cl > 64 {
+                            continue;
+                        }
+                        tracing::info!(q, key = format!("{tk:#x}"), w = cw, h = ch, layers = cl, bpp = cbpp, fmt_tag = ctag, "temp bug_a tex dump slot");
+                        // Depth24/32 host textures (D32FloatS8) read back at 8 B/texel
+                        // (depth f32 + stencil padded); compact to packed depth f32.
+                        let rbpp = if ctag == "dxgi19" || ctag == "dxgi20" { 8 } else { cbpp };
+                        let mut all = Vec::new();
+                        for slice in 0..cl {
+                            let mut bytes = vec![0u8; cw * ch * rbpp];
+                            baremetal_backend::resources::ResourceBackend::read_texture(
+                                &t.host.backend,
+                                &tex,
+                                0,
+                                slice,
+                                &mut bytes,
+                                cw * rbpp,
+                                if rbpp != cbpp { cw * ch * rbpp } else { 0 },
+                            );
+                            if rbpp != cbpp {
+                                let mut packed = vec![0u8; cw * ch * cbpp];
+                                for i in 0..cw * ch {
+                                    packed[i * cbpp..(i + 1) * cbpp]
+                                        .copy_from_slice(&bytes[i * rbpp..i * rbpp + cbpp]);
+                                }
+                                all.extend_from_slice(&packed);
+                            } else {
+                                all.extend_from_slice(&bytes);
+                            }
+                        }
+                        write_dump(
+                            &bdir,
+                            &format!("tex_s0_{q}_{tk:x}_{cw}x{ch}_{cl}.bin"),
+                            &all,
+                        );
+                    }
+                }
+            }
             let mut tables = String::from("slot heap_start index_or_addr\n");
             for (slot, heap, at) in t.host.last_d68f_tables() {
                 tables.push_str(&format!("{slot} {heap:x} {at:x}\n"));
@@ -2016,6 +2212,9 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                     if *key == 0 {
                         continue;
                     }
+                    if !crate::resource::is_resource(*key as crate::object::This) {
+                        continue;
+                    }
                     let Some(info) = crate::resource::texture_info(*key as crate::object::This)
                     else {
                         continue;
@@ -2026,10 +2225,19 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                     if pixels == 0 || info.size == 0 {
                         continue;
                     }
-                    let bpp = info.size / layers / pixels;
-                    if bpp == 0 || bpp > 16 {
+                    // bpp from the format (size/layers/pixels was 5 for the cluster
+                    // texture: mip-chain bytes divided down, mis-striding readback).
+                    let Some(bpp) = (match info.format {
+                        2 => Some(16usize),
+                        10 => Some(8),
+                        19 | 20 | 24 | 26 | 42 | 67 => Some(4),
+                        28 | 29 | 41 | 71 | 72 => Some(4),
+                        57 => Some(2),
+                        61 => Some(1),
+                        _ => None,
+                    }) else {
                         continue;
-                    }
+                    };
                     let mut all = Vec::new();
                     for slice in 0..layers {
                         let mut bytes = vec![0u8; pixels * bpp];

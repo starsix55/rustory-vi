@@ -182,3 +182,39 @@ Permanent fix (user must run): `sudo chown -R molly <repo>/.git`, then fetch + `
   same-scene A/B, or (b) safe GI texture capture (step 1 above) + same-frame rig.
   The uncommitted glue.rs s0 loop (58 lines, in working tree only) still segfaults
   captures when BAREMETAL_DUMP_BUFFERS is set; without that env var it never runs.
+
+## Addendum 2026-12-10 (later 2): GI textures captured; rig still unfaithful; in-game peeks smooth
+
+- s0 dump loop rewritten safe (working tree only, uncommitted at write time):
+  info from host registry (`info_of`) or `title_desc`, never `texture_info` on the
+  stamp key. Slots 50/57/126 are PLACED views (hash keys, PLACED records):
+  resolved host textures by PLACED-record address via `at_memory`/`copies_of`.
+  All three are console fmt42 = R32Uint 853x480 (packed Rgb9e5-in-u32, MRT1-style),
+  NOT Rgb9e5Float textures. Contents finite, NO NaN texels, no 0x7fc00000 sentinels
+  (slot126 ~const 0.56 irradiance-like with face detail, slot57 sparse window light,
+  slot50 96% zero). Sampled-NaN bit32 is therefore NOT Bug A's cause for these.
+- Slot 72 (real key): dxgi10 128x128x7 (rig previously guessed 64x64). Readback as
+  Ring16Float gives huge structured values (~±1000, per-slice sign patterns) - likely
+  SH coefficients in HDR units or a different interpretation; rig now uses 128x128.
+- Depth slots 54/110 (dxgi19, shared key): host D32FloatS8 readback needs 8 B/texel
+  (transfer_fits rejects 4 B/texel, left zeros); dump now reads 8 B/texel and compacts
+  to packed f32 depth (bufcap17: range 0..1, mean 0.044, sky=0). Cluster s1.10 dump
+  bpp was size-derived (5 B/texel garbage); now format-derived (4 B/texel) but content
+  reads all-zero at dump time in bufcap17.
+- Rig (`bug_a_same_frame`, bufcap15/16/17 same-frame): NaN/inf gated by slot158
+  texture only (zeroing it -> 0 bad px; every other zeroing invariant). Real depth
+  made it worse (3413 -> 68523 NaN px; zero depth 4401; constant 0.5 depth 3413).
+  CBVs fed real (per-slot pool blocks; c173/c176 have no view dumps) - no change.
+  Rig formats fixed: GI array 128x128, GI tex R32Uint/fmt42. Still NOT faithful -
+  some other input (depth reconstruction path / CBV layout / root constants) wrong.
+- In-game DEBUG_PS peek run (bufcap18, burst 60..390s, warm cache):
+  `peek:0@r:1f54:v41,1@r:673c:v74,2@r:6740:v60,3@r:6744:v139` (d68f len=27456 default).
+  90s frame = Lucia prison-yard close-up (same as bufcap11) with bright jaw/neck
+  halo. Peeked v41/v74/v60 at jaw pixels are smooth (no discontinuity at 10px steps;
+  spikes only at silhouette edges). Halo spikes in ALL accumulators (rim-like).
+  Dec6 snap_flow craters (dark drops at face y190 x564-565, hoodie y340) with all
+  inputs smooth remain the best target - reproduce diner close-up in-game and peek
+  v41 + accumulators at crater coords; also previous agent's leads: branch at
+  0x1f58 (`v_cmpx_lt 0,v41; s_cbranch_execz`), GBuffer writer compute 4359f972
+  (84956b.r 63/64 + 127/128 bit patterns), force:1f58=0 brightened rig pixels 5.5x.
+  Full Dec6 analysis: Antigravity export conversation.md ~line 1314500 ("RESUMING MY OWN TASK").
