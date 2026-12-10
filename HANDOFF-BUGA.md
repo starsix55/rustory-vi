@@ -587,3 +587,37 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   count; model expected tap1/tap2 inclusion from dumped t95/depth in python and
   find the first divergent tap. Then synthetic regression shader replicating
   the cmp+cndmask overlapping-pair chain through the translator.
+
+## Addendum 2026-12-10 (later 11): guard-wrapped + full 13-tap synthetics PASS; AIR chain verified correct
+
+- Guard-wrapped 3-tap synthetic (probe_blur_chain_3tap_on_metal_gpu) now
+  passes all lanes incl. class-skip lanes and flag=0 dispatch. Key facts:
+  v_cmpx_class_f32 semantics = mask(src1) >> class(src0); d68f src0=+0.0 ->
+  class 6 -> src1 BYTE_1 must have 0x40 (v8=0x4000 for run lanes). Harness
+  bugs found+fixed along the way: v21 second shift vsrc1 field was still 20
+  (0x342A_2882 -> compute v20<<2; correct 0x342A_2A82), t-record stride pad,
+  v21 must be computed before the flag guard (zero path stores through it).
+- NEW probe_blur13_chain_on_metal_gpu: FULL verbatim chain (d68f
+  0x15f8..0x1854, 151 words, centre+12 taps) with buffer loads replacing
+  image_loads, same flag/class guards. PASSES paired ON and OFF.
+- Read d68f AIR blur chain (d68f_current_metal.txt ~lines 3211-3356):
+  per-tap sum and count selects use the SAME condition (%2521 class-exec &
+  cmp_k); init centre2 correct; tail rcp/mul correct; phi at join correct
+  (result / centre2 / 0 paths). Chain translation looks CORRECT.
+- So in-game v41>1 (peek5) must come from outside the chain select logic:
+  (a) tap/depth texture bindings or values at runtime (image_load
+  descriptors s[64:71]/s[72:79], coords from v2/v7) - a tap value >1 is
+  required for result>1 if chains stay consistent; (b) exec_lo-only restore
+  at 1854 (exec_hi stays class-filtered in d68f - synthetic restored full
+  exec_b64 and passed; test exec_lo-only variant next if vforce implicates
+  the chain); (c) partial-wave exec at silhouette pixels interacting with
+  joins; (d) bug in a different shader entirely (GBuffer writer 4359f972).
+- Localization RUNNING: bufcap30 with TEMP vforce hook in lower.rs
+  (BAREMETAL_DEBUG_PS=vforce:1850:v41=3f000000 forces blur result v41=0.5
+  right after the 1850 mul; hook overwrites self.vals for the written
+  Value). If jaw halo persists -> downstream/other shader. If halo changes
+  -> v41 value chain (inputs/bindings) is the bug site. Remove vforce with
+  other peek temp code in cleanup.
+- Next after verdict: exec_lo-only-restore synthetic variant; same-frame
+  peek+dumps with slot124 (v0 source) dumped; python model of blur from
+  dumped t95/t110/t124 vs peeked v41 in ONE run.
