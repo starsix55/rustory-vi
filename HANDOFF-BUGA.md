@@ -775,6 +775,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   semantics (exec idioms are full-exec ops there - re-audit), writer
   compute values, rig faithfulness (slot158 texture path).
 
+## Addendum 2026-12-10 (later 18): downstream audit clean in wave32 through 1f58
+
+- AIR audit 1860->1f58 in wave32 semantics: buffer loads/fmas (matrix),
+  cmp_nlt branch, image_sample_l body + phi (v124=1.0 skip / saturate
+  body), image_load a16, class test (bit8 select), exp chain, gather4 +
+  bitfield unpacks, bilateral weight selects, coord clamp cvt/umin,
+  rcp chain, exp/log + sample_lz x2, v101/v135 zero phis on zero edges,
+  join at 1f24, branch at 1f54 (fcmp ogt v41) - all match SP3.
+- v177-179 writers: uniforms s85/86/87*s20 (2118-2128), *=v123/124/125
+  (21dc-e4; v124 from the 18b4 matrix path), fma chain (22bc-dc),
+  *=v41 blur (22e0-e8). Exports: only exp mrt0/mrt1 at 6a5c/6a64.
+- Remaining: 1f5c->22e0 chain detail (v123/124/125 sources, v168/169),
+  then exports path; writer compute VALUES; rig slot158 fidelity;
+  consuming shader of GI buffer. Blur chain + downstream guards all
+  verified correct under wave32 semantics so far.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
