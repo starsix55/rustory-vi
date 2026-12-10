@@ -619,10 +619,17 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   of v41. Note all halo verdicts so far (bufcap29 t99_92, bufcap30) are on
   this same sepia GI buffer family, not the final present frame - visual
   cross-run comparison is unreliable (nondeterministic trajectories).
-- RUNNING: bufcap31 paired-off capture (BAREMETAL_PAIRED_WAVES=0, no
-  force, plain) - decisive test for the paired-twin PS lowering suspect
-  (synthetics were compute shaders; d68f PS takes twin path in-game).
-  Halo gone unpaired -> twin frankenpair mask bug. Halo stays -> paired
-  exonerated, next exec_lo-only-restore synthetic + same-frame
-  peek/texture-dump python model (slots 95/110/124 in ONE run).
+- bufcap31 paired-off DONE: trajectory never hit the face close-up
+  (max orange 0.15, back-of-head frames only) - visual verdict
+  inconclusive again. Paired-off shader cache now WARM.
+- RUNNING: bufcap32 = paired-off + peek5 spec (0@w:1834:v132 count,
+  1@w:1850:v41 result, 2@w:1484:v41 centre2) - quantitative, scene-
+  independent: if paired-off peeks show result<=1 everywhere (vs peek5
+  paired-on result 1.5-2.6 with count 3-5), paired twin lowering is the
+  bug site. Then: dump paired vs unpaired d68f AIR (rig DXIL dump +
+  airdump) and diff the blur select conditions per half.
+- Remaining suspects if paired exonerated: exec_lo-only restore at 1854
+  (exec_hi stays class-filtered; synthetic restored full exec), partial-
+  wave exec at silhouettes x frankenpairs, image_load descriptor/coords,
+  or bug in consuming shader (4359f972 GBuffer writer).
 - Remove vforce with other peek temp code in cleanup.
