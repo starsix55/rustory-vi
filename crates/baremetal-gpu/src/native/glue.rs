@@ -1949,6 +1949,8 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
         // fully mapped pool memory only), for offline replay of deferred lighting.
         if let Ok(bdir) = std::env::var("BAREMETAL_DUMP_BUFFERS") {
             let mem = t.host.memory();
+            let skip_buf = std::env::var_os("BAREMETAL_SKIP_BUF_DUMP").is_some();
+            if !skip_buf {
             for (key, addr, len) in t.host.buffer_ranges() {
                 if len == 0 || len > 64 * 1024 * 1024 {
                     continue;
@@ -1957,6 +1959,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 if mem.read_plain(addr as usize, &mut bytes) {
                     write_dump(&bdir, &format!("buf_{key:x}_{addr:x}_{len}.bin"), &bytes);
                 }
+            }
             }
             tracing::info!(dir = %bdir, "buffers dumped (temp bug_a probe)");
             let mut map = String::from("heap_start entry key memory record12\n");
@@ -1970,6 +1973,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             write_dump(&bdir, "descriptor_map.txt", map.as_bytes());
             // TEMP BUG_A PROBE: contents behind d68f's table entries whose views are
             // inline (CONSTANT/PLACED records carry the address; no registered buffer).
+            if !skip_buf {
             for (slot, heap, at) in t.host.last_d68f_tables() {
                 let count: usize = if slot == 0 { 181 } else if slot == 1 { 13 } else { 0 };
                 for e in at..at + count as u64 {
@@ -2000,6 +2004,7 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                         write_dump(&bdir, &format!("view_s{slot}_{e:x}_{addr:x}_{len}.bin"), &bytes);
                     }
                 }
+            }
             }
             // TEMP BUG_A PROBE: d68f's s0 textures the offline rig feeds (GI probes among them).
             // Safe path only: info from the host texture registry (info_of), never by

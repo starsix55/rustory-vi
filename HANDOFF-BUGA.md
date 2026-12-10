@@ -383,3 +383,46 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   v132 chain (s[36:69] compare pairs) and the v41 fma chain, cross-check
   analogue in MacBox/upstream first; (c) synthetic regression test replicating
   the blur select chain in a small shader through our translator.
+
+## Addendum 2026-12-10 (later 5): peek3/4, slot95 = R8 coverage, crash-cache warning
+
+- Peek3 bufcap21 (`0@r:1850:v132,1@w:1850:v41,2@w:1484:v41`): R channel is the
+  post-rcp reciprocal (interior face pixels R~110-145ppm => reciprocal 0.23-0.49
+  => count 2-4, plausible for the tight depth threshold 0.0007*depth). At spike
+  pixel (361,115) in 90s frame: R231ppm (reciprocal 5.2 => pre-rcp count ~0.19,
+  garbage fractional), G216ppm (result 2.54), B164ppm (centre2 0.705). Result >
+  centre2 and reciprocal >1 together imply the v132 count chain produces
+  fractional garbage at edge pixels (or selects diverged between sum and count
+  chains). My earlier "spike" list at 100s was contaminated by non-d68f pixels
+  (sky) - restrict spike searches to d68f pixels (peek-consistent channels).
+- Peek4 (bufcap22/23, peeks @r:1484 + @r:1844:v132) CRASHED MSC: d68f refused
+  with "Metal's compiler crashed on it on an earlier run" (cached in
+  ~/.cache/baremetal/cache/native-shaders/metal/crash-* marker files - DELETE
+  those to retry crashed variants; also note bufcap22 attempt1 died in the slow
+  inline-views dump loop before s0 loop: BAREMETAL_SKIP_BUF_DUMP=1 now skips
+  buffer_ranges + inline-view dumps in the temp hook, keeping descriptor_map).
+  Avoid peeks @r:1484 and @r:1844 (crash suspects); @w:1484 worked in peek3.
+- Slot95 dumped (bufcap24, no peek): format 61 = R8Unorm, 853x480, content is a
+  character coverage mask (255 on character incl face/clothes, 0 background,
+  textured hair/books partials). So t95 samples in [0,1] always; blur average
+  v41 CANNOT legitimately exceed 1.0. Peeked v41 2.5-6.3 at halo pixels is
+  therefore a translator bug in the v41/v132 select-count-fma chain (SP3
+  1628-1850), most likely in v_cmp_lt mask handling (overlapping mask pairs
+  s36:37/s37:38/s38:39 feeding v_cndmask) or mask_or_other/boolean lowering.
+- Peek5 bufcap25 (`0@w:1834:v132,1@w:1850:v41,2@w:1484:v41`): at 90s spike pixels
+  (result>1.5, centre2<=1.05, right-neighbour result<1.0; 274 candidates) count
+  reads 3.0-5.3 (ppm-quantised integers 3-5), result 1.5-2.6, centre2 0.39-0.60.
+  sum=result*count ~5-14, i.e. sum includes ~13 taps while count says 3-5:
+  v41 accumulation and v132 count chains DIVERGE (different tap inclusion).
+  (Caution: spike lists include non-d68f pixels; restrict to peek-consistent
+  pixels - centre2<=1.05 and count near-integer after inv - when reusing.)
+  MacBox PR43 commit 8fa38ee (lane-mask joins over reused registers) fetched
+  and read: it only changes previously-REFUSED programs, so it cannot fix
+  d68f (which translates); suspect area is still mask/select lowering
+  (boolean(), mask_or_other, left_loop_mask, structure.rs paired_masks) -
+  overlapping cmp mask pairs s36:37/s37:38/s38:39 are the prime suspect.
+- Peek6 running (bufcap26, burst + SKIP_BUF + slots 95,110 dumped same frames):
+  `0@w:1660:v41,1@w:169c:v41,2@w:1834:v132` - v41 after tap1, after tap2, final
+  count; model expected tap1/tap2 inclusion from dumped t95/depth in python and
+  find the first divergent tap. Then synthetic regression shader replicating
+  the cmp+cndmask overlapping-pair chain through the translator.
