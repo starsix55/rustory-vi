@@ -268,8 +268,8 @@ impl CompatMode {
     pub(crate) fn archive_key(value: Option<&str>) -> Option<&'static str> {
         match Self::from_env(value, None) {
             Self::Legacy => Some("legacy-nan0-v2"),
-            Self::GraphicsSafe { .. } => Some("gfx"),
-            Self::Extended { .. } => Some("1"),
+            Self::GraphicsSafe { .. } => Some("gfx-nan0-v2"),
+            Self::Extended { .. } => Some("1-nan0-v2"),
         }
     }
 
@@ -307,10 +307,10 @@ impl CompatMode {
     fn key_part(self) -> Option<&'static [u8]> {
         match self {
             Self::Legacy => Some(b"msc-legacy-nan0-v2"),
-            Self::GraphicsSafe { sample_nan_to_zero: true } => Some(b"msc-compat-gfx-v1"),
-            Self::GraphicsSafe { sample_nan_to_zero: false } => Some(b"msc-compat-gfx-v1-a10"),
-            Self::Extended { sample_nan_to_zero: true } => Some(b"msc-compat-v1"),
-            Self::Extended { sample_nan_to_zero: false } => Some(b"msc-compat-v1-a10"),
+            Self::GraphicsSafe { sample_nan_to_zero: true } => Some(b"msc-compat-gfx-nan0-v2"),
+            Self::GraphicsSafe { sample_nan_to_zero: false } => Some(b"msc-compat-gfx-nan0-v2-a10"),
+            Self::Extended { sample_nan_to_zero: true } => Some(b"msc-compat-nan0-v2"),
+            Self::Extended { sample_nan_to_zero: false } => Some(b"msc-compat-nan0-v2-a10"),
         }
     }
 }

@@ -1019,11 +1019,14 @@ fn with_deadline<T: Send + 'static>(
 
 /// Normalizes a switch value against its default so default-valued overrides share the same archive prefix.
 fn archive_switch_value(sw: &baremetal_core::switches::Switch, raw: Option<&std::ffi::OsStr>) -> Option<String> {
+    // MSC_COMPAT contributes even when unset: its default (legacy) key changed
+    // with the sample-NaN-to-zero fix, so absent and explicit default must
+    // share the new prefix (and differ from pre-fix archives).
+    if sw.name == baremetal_core::switches::MSC_COMPAT.name {
+        return crate::msc::CompatMode::archive_key(raw.and_then(|r| r.to_str())).map(str::to_owned);
+    }
     let raw = raw?;
     let trimmed = raw.to_string_lossy().trim().to_owned();
-    if sw.name == baremetal_core::switches::MSC_COMPAT.name {
-        return crate::msc::CompatMode::archive_key(raw.to_str()).map(str::to_owned);
-    }
     if sw.name == baremetal_core::switches::MSC_GPU_FAMILY.name {
         return (!trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("off")).then_some(trimmed);
     }
