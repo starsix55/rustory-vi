@@ -384,6 +384,45 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   analogue in MacBox/upstream first; (c) synthetic regression test replicating
   the blur select chain in a small shader through our translator.
 
+## Addendum 2026-12-10 (later 9): synthetic repro hits frankenpair mask wall
+
+- Synthetic 3-tap blur test written in shader_tests.rs
+  (`probe_blur_chain_3tap_on_metal_gpu`, #[ignore] until fixed): verbatim d68f
+  chain bytes (cmp pairs s[36:37]/s[37:38]/s[38:39], cndmask sum/count,
+  rcp/mul) fed by buffer_load_dword into the same VGPRs, stores sum/count/
+  result/centre2, Rust model compare. It currently REFUSES at emit:
+  "a select on an untracked mask" (tap1 mask) - see below. Synthetic tests in
+  baremetal-shader are #[cfg(windows)] only; the macOS harness is this one
+  (Title/Metal + NativeList dispatch, cf. probe_suspect_instructions).
+- Root cause of refusal (diagnosed with temp prints, since removed):
+  mask_or_other(low=cmp1.lo, high=cmp2.lo) - the frankenpair created by cmp2
+  overwriting s37. paired_masks has (cmp1.lo, cmp1.hi)=M1; paired_other has
+  (cmp1.lo, cmp2.lo)=Split-atom Bool (from mask() split_wave64 fallback).
+  by_low excludes cmp1.lo as ambiguous (different Bools for same low across
+  masks/other), so first branch misses; paired lookup hits paired_other but
+  the Split-atom guard rejects it (atom's value not in by_low maps) -> None.
+  In real d68f this does NOT happen (mask_or_other succeeds for tap1-3):
+  difference is exec/guard context (d68f blur runs inside branches at
+  1418/1494; synthetic is straight-line exec=TRUE) and/or preceding joins.
+  Hypothesis to test next: wrap synthetic chain in the same guard shape
+  (s_cmp_lg + s_cbranch_execz skip + class branch) and see if it translates;
+  if yes, focus on structure.rs mask() split_wave64 resolution for
+  frankenpairs (should resolve to cmp1's Bool for lanes<32 + cmp2's for
+  lanes>=32 via lane_bit-style combine, not Split atom) and mask_or_other's
+  by_low ambiguity handling for overlapping pair writes.
+- Peek7 (bufcap28, valid same-frame stage peeks): tap1 inclusion agrees with
+  depth-cond proxy except at depC=0 pixels (proxy uses depth110 centre; real
+  v0 is t124 centre - dump slot124 to model properly). Tap2-stage peeked v41
+  DECREASES vs tap1 (1.05->0.38 samples) - no correct select does that; either
+  lowering or peek SSA tracking diverges there. Peek offsets @w:1660/@w:169c/
+  @r:1484/@r:1844 crash MSC (avoid); @r:167c/@r:16c0/@r:1850/@w:1834/@w:1850/
+  @w:1484 are safe.
+- Temp edits FULLY REMOVED before this commit: TEMP_DEBUG prints in
+  lower.rs cndmask arm + structure.rs mask_or_other (both reverted).
+  Remaining temp probes: glue.rs dump hook (incl. BAREMETAL_SKIP_BUF_DUMP),
+  bug_a_probe.rs (incl. DXIL dump line + same_frame test), shader_tests.rs
+  probe_blur_chain_3tap (ignored), airdump.rs example (delete in cleanup).
+
 ## Addendum 2026-12-10 (later 8): current AIR == Dec7 AIR in blur chain
 
 - Generated current metallib via temp example `crates/baremetal-metal/examples/airdump.rs`
