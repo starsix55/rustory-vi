@@ -194,7 +194,7 @@ Permanent fix (user must run): `sudo chown -R molly <repo>/.git`, then fetch + `
   (slot126 ~const 0.56 irradiance-like with face detail, slot57 sparse window light,
   slot50 96% zero). Sampled-NaN bit32 is therefore NOT Bug A's cause for these.
 - Slot 72 (real key): dxgi10 128x128x7 (rig previously guessed 64x64). Readback as
-  Ring16Float gives huge structured values (~±1000, per-slice sign patterns) - likely
+  Rgba16Float gives huge structured values (~±1000, per-slice sign patterns) - likely
   SH coefficients in HDR units or a different interpretation; rig now uses 128x128.
 - Depth slots 54/110 (dxgi19, shared key): host D32FloatS8 readback needs 8 B/texel
   (transfer_fits rejects 4 B/texel, left zeros); dump now reads 8 B/texel and compacts
@@ -218,3 +218,133 @@ Permanent fix (user must run): `sudo chown -R molly <repo>/.git`, then fetch + `
   0x1f58 (`v_cmpx_lt 0,v41; s_cbranch_execz`), GBuffer writer compute 4359f972
   (84956b.r 63/64 + 127/128 bit patterns), force:1f58=0 brightened rig pixels 5.5x.
   Full Dec6 analysis: Antigravity export conversation.md ~line 1314500 ("RESUMING MY OWN TASK").
+
+## Addendum 2026-12-10 (later 3): full lab trail, measured slot map, current state
+
+Written at user request so the next agent inherits every experiment, not just
+conclusions. Supersedes the "Exact next steps" list above where they conflict.
+
+### Where things stand at write time
+- Remote `rustory-vi/main` tip before this addendum: `3fff19db` (temp probes +
+  addenda 1-2). This addendum is committed on top of it.
+- RUNNING when written: force-branch capture `bufcap19`
+  (`BAREMETAL_DEBUG_PS=force:1f58=0`, burst dumps 60,10, TOTAL 400s, launch shell
+  PID 1504 in its session). First check its outcome (GOT_FORCE / ppm count) before
+  starting any other game run (one game at a time under the lock).
+- Bug A fix itself: NOT landed. Bit-32 MSC fix landed but is not Bug A's cause.
+
+### Lab log 2026-12-10 (experiment -> verdict)
+- E1 MacBox PR #110 audit -> ours lacked bit32 in Legacy (never) and gfx/extended
+  on Apple10+. Fixed always-on + cache keys (`222f0c53`, `6391a614`); archive test
+  caught unset-vs-"off" prefix bug, fixed in `archive_switch_value`.
+  PR #110 bias-as-gradients: already off on native. PR #106 bounds: already on
+  (`Binding::layout()` bounds_checked=true when views/memory present).
+  PR #41 RTAS: inapplicable (no RT intrinsics anywhere; our translator has none).
+- E2 Real-capture A/B of bit32 -> INCONCLUSIVE (scene nondeterminism: Enter keys
+  are wall-clock from input start, cutscene advances per present; warm cache
+  presents faster -> different trajectory). bufcap9 all-zero (dump after 152s
+  compile stall, incomplete frame); bufcap10 (cliff4x 163 vs baseline 128, scenes
+  72% different); bufcap11 burst (best scene match diff 39/255; Lucia close-up
+  final frame `t32_90_168690000.ppm` shows bright jaw halo, ambiguous vs rim).
+  Capture script: `.../T/opencode/bug_a_capture.sh <out> <spec> <secs>`
+  (success glob `*125d0000_f10.ppm` - lifted base varies per run).
+- E3 s0 GI dump crash root cause: stamp keys for slots 50/57/126 are placed-view
+  HASHES (e.g. 0xa649fe18a3001920), not objects; old `texture_info` derefed them.
+  Fix: registry `info_of` / `title_desc` fallback; placed views resolved by
+  PLACED-record address (record12 decode: kind=w2>>30==2, addr=payload&2^40-1)
+  via `at_memory` + `copies_of` owners. No crash since (bufcap12-17).
+- E4 Measured real d68f s0 slots (853x480 unless noted; from dump logs bufcap13/15):
+  50 placed fmt42/R32Uint, 54 depth dxgi19 (shared key with 110), 57 placed fmt42,
+  72 dxgi10 128x128x7, 73 dxgi28 (log said 29 in bufcap13 attempt1 - recheck),
+  94 dxgi28, 109 dxgi28, 110 depth dxgi19, 125 dxgi28, 126 placed fmt42,
+  134 dxgi24 (bent), 146 dxgi28, 158 dxgi28. All except 72/54/110 are 8-bit
+  integer formats; 73/94/125/146/158 contents are SPARSE (80-98% zero texels,
+  character-pass buffers: most pixels are background/sky in wide shots).
+  Slot->target-key mapping method that worked: run-log `target dumped ... key=`
+  + descriptor_map key->entry-at0 (memory column is NOT a VA, do not match on it).
+  Slots 73/94/109/125/146/158 in 0..181 range; 109 target (t69) is grey/blue.
+- E5 GI contents (bufcap14 placed dumps, Rgb9e5 decode WITH /512 mantissa scale):
+  slot126 mean 0.56 max 0.60 (irradiance-like, face detail visible), slot57 mean
+  0.11 max 0.71 (window light), slot50 96% zero. NO NaN/Inf/sentinel texels.
+  => bit32 sampled-NaN cannot be Bug A via these textures (packed uint anyway).
+- E6 Depth readback: D32FloatS8 needs 8 B/texel row (transfer_fits log: needs row
+  6824 for w=853); dump now reads 8 B/texel and compacts depth f32 (bufcap17:
+  0..1, mean 0.044, 275k zeros = sky). Cluster s1.10: old bpp=size/layers/pixels
+  =5 (mip bytes) mis-strided every rig upload; now format-derived 4 B/texel, but
+  bufcap17 cluster content reads ALL ZERO (genuine or still wrong readback - open).
+- E7 Rig `bug_a_same_frame` (raw tex_s0 uploads + entry-resolved light buffers +
+  real CBVs): NaN/inf px count invariant to zeroing g0/g1/g2/g3/bent/depth/s109/
+  GI126/GI50/GI57/GI72/CBVs/light-buffers/cluster individually; ONLY zeroing
+  slot158 (rig.tex_albedo) -> 0 bad px. Input-config NaN counts: rig defaults
+  (mixed ppm, Dec10 earlier) 21909; same-frame tex+buffers+const depth 3413;
+  +zero depth 4401; +real depth 68523 (px100 becomes NaN). CBV feeding (per-slot
+  blocks 0x400000+(c-171)*0x1000; c173/c176 entries have NO view dumps) = no change.
+  Rig fixes applied: GI array 128x128, GI textures R32Uint fmt42 (was Rgb9e5/67),
+  tex_s109 bound at 109, tex_depth stored. Verdict: rig NOT faithful yet; likely
+  depth-reconstruction consumers (world-pos from depth+CBV) or root constants
+  (rig draw k2=[0x15,1,0,0] guessed) still wrong. Do not trust rig NaN locations.
+- E8 In-game peek bufcap18 (`peek:0@r:1f54:v41,1@r:673c:v74,2@r:6740:v60,
+  3@r:6744:v139`): attempt1 abort exit134 (peek translation), attempt2 OK burst
+  60..390s. 90s frame Lucia prison close-up (MRT0 addr 7f6f9d0000 this run) with
+  jaw halo pre-existing (also in unpeeked bufcap11 t32_90). Peek samples at jaw
+  (x460-540,y200-240,853-space): v41/v74/v60 smooth, spikes only at silhouette
+  edges (x460y220 R236, x480y240 R232, x540y220 R228 in tonemapped ppm).
+  v139 peek lands in MRT0 alpha -> lost in ppm dumps (only RGB written).
+  Halo present in all three accumulator channels (rim-like term).
+- E9 Dec6 recap (previous agent, export ~1314500, snap_flow_114 frame):
+  render graph: GBuffer computes write 84956b(fmt28)/849587/84954f/849533 etc;
+  deferred lighting (180 ExecuteIndirect draws incl d68f k2=0x15, 2ee4 0x13,
+  50ff 0x02) writes MRT0 75125d(fmt10) + MRT1 84b77a(fmt42). Craters are in BOTH
+  outputs. Face y190 x564->565: MRT0 123->16, MRT1 (121,92,139)->(6,3,6) with
+  ALL inputs smooth (84956b=(63,63,78) both px, oct normals +7, bent smooth,
+  depth 82->82, f67 GI smooth). Hoodie y340 x461->463 similar. 84956b.r packs
+  6-bit value + bit64 valid + bit128; d68f/cb84 decode via v_cmp_class_f32
+  bit64 test (lowering verified correct in air.ll). force:1f58=0 in rig made
+  crater pixels jump UP 0.52->2.83 (5.5x). Branch at 1f58:
+  `1f50 v_sqrt_f32 v70,v70; 1f54 v_cmpx_lt_f32 exec,0,v41; 1f58 s_cbranch_execz
+  label_2DD8` (taken when v41<=0). v41 last writers before: cndmask chain
+  1660..1848 + mul 1850 + guarded mov0 185c (phi joins along the way).
+  84956b writer = compute 4359f972157654ce (suspect: float->unorm packing bug
+  could explain 63/64 + 127/128 alternation AND/OR downstream craters).
+  probe_bug_a_cliff_iso (Dec6 rig in shader_tests.rs) was cleaned up Dec6-8;
+  current rig is bug_a_probe.rs (different, Dec10).
+
+### Temp probe inventory (remove all in cleanup step)
+- `crates/baremetal-gpu/src/native/glue.rs`: DUMP_BUFFERS block in dump_targets
+  (buffers/descriptor_map/inline views/s0 loop/s1 loop/heap_ranges), TEMP marks.
+- `crates/baremetal-gpu/src/native/host.rs` (from earlier commits): buffer_ranges(),
+  descriptor_map(), last_d68f_tables() store + trace_draw/draw recording for d68f.
+- `crates/baremetal-gpu/src/native/bug_a_probe.rs`: whole file + `mod.rs` decl
+  (tests: bug_a_sweep_all, bug_a_debug_nan, bug_a_real_buffers, bug_a_same_frame).
+- `crates/baremetal-shader/src/emit/lower.rs`: 5 DEBUG_PS edits (debug_peek field,
+  Lower::new init, peek/force/list check in emit loop, export override, CondBr force).
+- Not in repo: `.../T/opencode/bug_a_capture.sh`, `analyze_cliffs.py`,
+  `analyze_tex_s0.py`, `peek_read.py`; extractor project under `.../T/opencode/extract/`.
+
+### Data locations (opencode temp = /private/var/folders/q8/vh18z1h10cgd1j5lr_y2m43w0000gn/T/opencode)
+- bufcap6: Dec10 baseline same-frame set (140s dumps). bufcap11: burst, Lucia
+  final frame t32_90_168690000.ppm. bufcap13/15: full tex_s0 sets. bufcap14:
+  placed GI only (+fix_* pngs). bufcap17: full set incl real depth + cluster.
+  bufcap18: peek burst (MRT0 addr 7f6f9d0000). bufcap19: force capture (running).
+- Deleted today: bufcap9 (zero dump), bufcap10, bufcap12. Disk ~91 GiB free.
+- Scratch (previous agent): snap_flow_114 KEPT (Dec6 frame + f67 dumps),
+  scratch/bug_a/*.sp3 (22 shaders incl d68f, 2ee4), d68f .dxil/.air.ll present,
+  d68f .ll is EMPTY (0 bytes - clobbered).
+
+### Exact next steps (supersedes earlier list)
+1. Finish/read bufcap19 force result: compare same-secs final frames vs bufcap18
+   (unforced peek) and bufcap11 - jaw halo/craters gone, moved, or unchanged?
+   If unchanged, branch 1f58 is not the (only) culprit; if changed, confirmed.
+2. Diner close-up hunt: from bufcap18/19 bursts pick diner-scene secs (final-frame
+   pngs), peek `0@r:1f54:v41,1@r:673c:v74,2@r:6740:v60` (+ maybe peeks at v41
+   writers 0x1660/1710/1770/1810/1850 writes, one run each if needed) and read
+   values at crater pixels (find via final frame + MRT1 lum) vs neighbours.
+   Note straight-line peeks only; loop-internal peeks (0x5edc/0x5ec4) crash MSC.
+3. Disassemble 4359f972157654ce (84956b writer) + 2ee4/50ff with the disasm
+   example (crates/baremetal-shader/examples/disasm.rs, BAREMETAL_CODE env);
+   inspect float->packed store rounding (63/64, 127/128 patterns).
+4. Trace v41 phi joins in SP3 (blocks feeding 1f54) and suspect cndmask/select
+   lowering in lower.rs; cross-check with MacBox/upstream first (AGENTS.md).
+5. Fix + regression test (must fail before/pass after), in-game verify close-up.
+6. Cleanup ALL temp probes (inventory above), rebuild, verify.sh full,
+   commit/push. Then FPS descriptor work (prep_sync_tables+remirror ~46ms).
