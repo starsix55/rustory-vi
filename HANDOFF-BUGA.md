@@ -632,4 +632,30 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (exec_hi stays class-filtered; synthetic restored full exec), partial-
   wave exec at silhouettes x frankenpairs, image_load descriptor/coords,
   or bug in consuming shader (4359f972 GBuffer writer).
+
+## Addendum 2026-12-10 (later 12): paired + exec_lo exonerated; peek5 evidence suspect
+
+- bufcap31 (paired off): no face close-up in trajectory - inconclusive.
+- bufcap32/33/34 peek hunt (paired off, peek5 spec): D68F_PEEK fires at
+  translation, but peeked MRT0 frames could NOT be identified in dumps
+  (scanned all 853x480 _f10/_f2 with tonemap inversion
+  v=x^2/(1-x^2): no quantised-count frames found). Peek5's "result>1
+  proven" readings therefore stand on an unverified dump identification -
+  treat as UNPROVEN. (bufcap34 stopped early by agent after this hunt.)
+- Rig DXIL paired vs unpaired (BAREMETAL_PAIRED_WAVES=1/0, same other
+  env): BYTE-IDENTICAL. d68f never takes the paired twin -> paired
+  exonerated for d68f (synthetic13 also passes both ways).
+- exec_lo-only restore at join: CS synthetic refused at emit ("lane mask
+  ... written by a scalar instruction of the other width"); structure-
+  level test `exec_lo_only_restore_keeps_upper_lanes_masked` PASSES
+  (downstream guard is a proper select Bool, not constant true) -> not
+  the bug at structure level.
+- Net: every d68f-blur-chain hypothesis tested so far is exonerated.
+  Remaining: (1) d68f DOWNSTREAM of the join (1860+: v41 consumers,
+  buffer loads at 1870, exports) - read SP3/AIR there next; (2) consuming
+  shader of the GI buffer / GBuffer writer 4359f972 (Dec6 MRT patterns);
+  (3) image_load bindings/coords for taps (values <=1 anyway); (4) rig
+  faithfulness (slot158 texture upload path) to enable offline e2e test.
+- Next: SP3 1860->end of d68f, find where v41 lands (which MRT/channel),
+  then same-frame raw dump of that target + python model.
 - Remove vforce with other peek temp code in cleanup.

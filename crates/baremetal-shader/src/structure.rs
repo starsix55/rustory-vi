@@ -4081,6 +4081,36 @@ mod tests {
     }
 
     #[test]
+    fn exec_lo_only_restore_keeps_upper_lanes_masked() {
+        // d68f pattern: save the exec pair, mask exec via saveexec, branch
+        // over the body, restore ONLY exec_lo at the join (d68f 1854). Lanes
+        // >= 32 keep the saveexec mask downstream; only lanes < 32 get the
+        // entry exec back. The downstream guard must not be constant true.
+        let p = build(
+            &[
+                0xBE94_037E, // s_mov_b32 s20, exec_lo
+                0xBE95_037F, // s_mov_b32 s21, exec_hi
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E02_0281, // v_mov_b32_e32 v1, 1
+                0xBEFE_0314, // s_mov_b32 exec_lo, s20 (lo only!)
+                0x7E04_0282, // v_mov_b32_e32 v2, 2
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        eprintln!("blocks={} guards={:?}", s.guards.len(), s.guards);
+        let g = s.guards[2][1];
+        assert_ne!(
+            g,
+            Some(Bool::TRUE),
+            "upper lanes wrongly restored by an exec_lo-only write"
+        );
+    }
+
+    #[test]
     fn single_half_not_resolves_wave64_mask() {
         // Flipping only `vcc_hi` (or only `vcc_lo`) via `s_not_b32` inactivates the other half's
         // sense via `Atom::Constant` without producing `Atom::Split` / `Atom::Opaque`.
