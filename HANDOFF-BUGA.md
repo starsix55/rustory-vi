@@ -791,6 +791,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   consuming shader of GI buffer. Blur chain + downstream guards all
   verified correct under wave32 semantics so far.
 
+## Addendum 2026-12-10 (later 19): triple-force verdict - bug is downstream of v41
+
+- bufcap37 (DEBUG_PS triple vforce v41=0.5 at 1484 centre2, 1850 result,
+  185c zero-path): jaw/neck bright rim STILL PRESENT in sepia GI buffer
+  close-up (t97_142). Force active (hoodie GI visibly changed vs
+  bufcap29/30). Verdict: v41 value/inputs exonerated; bug is downstream
+  of the blur join in d68f, or in the consuming full-res pass.
+- bufcap35 (same spec) missed the close-up (yard shots only) - discard.
+- RUNNING bufcap38: vforce v177/v178/v179=0 after their v41 muls
+  (22e0/22e4/22e8). Rim gone -> v177 color chain is the rim source
+  (inputs: uniforms s85-87*s20, v123/124/125, v168/169 fma chain).
+  Rim stays -> consuming pass or non-v177 downstream term.
+- Launch note: BAREMETAL_DUMP_S0_SLOTS env broke run-native.sh arg
+  parsing (--lifted check) in bufcap36 - avoid that var in launcher
+  env; slot dumps need another route (glue hook default slots only).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
