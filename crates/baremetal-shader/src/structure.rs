@@ -1415,8 +1415,19 @@ impl<'a> Lanes<'a> {
             }
             // EXEC where known in this block (read or written so far).
             let mut now = None;
-            // Pending split 32-bit writes to exec_lo/exec_hi in wave64.
+            // Pending split 32-bit writes to exec_lo/exec_hi in wave64,
+            // seeded from the block-entry EXEC phis: a block that writes
+            // only exec_lo (d68f's idiom) keeps the entry hi half, so the
+            // exec after it is mask((new_lo, entry_hi)), not unknown.
             let mut split_exec: (Option<Value>, Option<Value>) = (None, None);
+            for phi in &p.blocks[b].phis {
+                if phi.reg == Reg::S(EXEC) {
+                    split_exec.0 = Some(phi.value);
+                } else if phi.reg == Reg::S(EXEC + 1) {
+                    split_exec.1 = Some(phi.value);
+                }
+            }
+            let mut split_written = (false, false);
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if let Some(k) = self.key(|r| inst.read(r), EXEC) {
                     let e = self.mask(k).0;
@@ -1452,7 +1463,8 @@ impl<'a> Lanes<'a> {
                     kill_lanes.insert((b, i), k);
                 }
                 if let Some(k) = self.key(|r| inst.write(r), EXEC) {
-                    split_exec = (None, None);
+                    split_exec = (inst.write(Reg::S(EXEC)), inst.write(Reg::S(EXEC + 1)));
+                    split_written = (split_exec.0.is_some(), split_exec.1.is_some());
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
                 } else if p.wave64
                     && (inst.write(Reg::S(EXEC)).is_some()
@@ -1460,15 +1472,18 @@ impl<'a> Lanes<'a> {
                 {
                     if let Some(lo) = inst.write(Reg::S(EXEC)) {
                         split_exec.0 = Some(lo);
+                        split_written.0 = true;
                     }
                     if let Some(hi) = inst.write(Reg::S(EXEC + 1)) {
                         split_exec.1 = Some(hi);
+                        split_written.1 = true;
                     }
                     if let (Some(lo), Some(hi)) = split_exec {
                         let m = self.mask((lo, hi)).0;
-                        self.active.insert(lo);
+                        if split_written.0 && split_written.1 {
+                            self.active.insert(lo);
+                        }
                         now = Some(m);
-                        split_exec = (None, None);
                     } else {
                         now = None;
                     }
@@ -2294,6 +2309,96 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// The SSA value a register holds just before instruction `i` of block
+    /// `b`: its last write in the block, its entry phi, or the value every
+    /// predecessor agrees on (bounded walk).
+    fn value_at(&self, b: usize, i: usize, reg: Reg) -> Option<Value> {
+        fn go(l: &Lanes<'_>, b: usize, i: usize, reg: Reg, depth: u8) -> Option<Value> {
+            if depth == 0 {
+                return None;
+            }
+            for inst in l.p.blocks[b].insts[..i.min(l.p.blocks[b].insts.len())]
+                .iter()
+                .rev()
+            {
+                if let Some(v) = inst.write(reg) {
+                    return Some(v);
+                }
+            }
+            if let Some(phi) = l.p.blocks[b].phis.iter().find(|q| q.reg == reg) {
+                return Some(phi.value);
+            }
+            let mut found = None;
+            for &pb in &l.p.blocks[b].preds {
+                if pb == b {
+                    return None;
+                }
+                let v = go(l, pb, l.p.blocks[pb].insts.len(), reg, depth - 1)?;
+                match found {
+                    None => found = Some(v),
+                    Some(f) if f == v => {}
+                    Some(_) => return None,
+                }
+            }
+            found
+        }
+        go(self, b, i, reg, 8)
+    }
+
+    /// A wave64 pair whose low dword is a 32-bit scalar binop's result and
+    /// whose high dword is the unchanged pair-high of the binop's second
+    /// operand (d68f's `s_and_b32 exec_lo, s36, exec_lo` at a join where
+    /// exec_hi arrives from the entry phi): lanes <32 take the binop of the
+    /// operand pair masks, lanes >=32 keep the second operand's mask.
+    fn lo_only_binop(&mut self, k: Key) -> Option<(Bool, bool)> {
+        let (b, i) = self.defs.get(&k.0).copied()?;
+        let inst = &self.p.blocks[b].insts[i];
+        let Fields::Sop { dst, src, .. } = &inst.fields else {
+            return None;
+        };
+        let op = inst.name().strip_prefix("s_")?.strip_suffix("_b32")?;
+        if !matches!(op, "and" | "or" | "andn2" | "orn2" | "xor" | "nand" | "nor" | "xnor") {
+            return None;
+        }
+        // The instruction writes k.0 as a low dword, and reads both
+        // operands as register pairs.
+        let dst_code = match dst {
+            Some(Operand::Scalar { code, .. }) => *code,
+            _ => return None,
+        };
+        if inst.write(Reg::S(dst_code)) != Some(k.0) {
+            return None;
+        }
+        let pair_mask = |l: &mut Self, opnd: &Operand| -> Option<(Bool, bool, Value)> {
+            let Operand::Scalar { code, .. } = opnd else {
+                return None;
+            };
+            let lo = inst
+                .read(Reg::S(*code))
+                .or_else(|| l.value_at(b, i, Reg::S(*code)))?;
+            let hi = l.value_at(b, i, Reg::S(code + 1))?;
+            let (m, d) = l.mask((lo, hi));
+            Some((m, d, hi))
+        };
+        let (m0, d0, _) = pair_mask(self, src.first()?)?;
+        let (m1, d1, hi1) = pair_mask(self, src.get(1)?)?;
+        // The pair's high dword must be the second operand's high dword on
+        // every lane reaching here: itself, or the entry phi of it.
+        let hi_ok = hi1 == k.1
+            || self.phis.get(&hi1).is_some_and(|&(pb, pi)| {
+                pb == b && self.p.blocks[pb].phis[pi].args.contains(&k.1)
+            });
+        if !hi_ok {
+            return None;
+        }
+        let combined = self.combine(op, m0, m1)?;
+        let lo_lanes = self.constant(0x0000_0000_FFFF_FFFF);
+        let in_lo = self.b.and(combined, lo_lanes);
+        let in_hi = self.b.and_not(m1, lo_lanes);
+        let r = self.b.or(in_lo, in_hi);
+        Some((r, d0 || d1))
+    }
+
     fn exec(&mut self, inst: &Inst) -> Bool {
         match self.key(|r| inst.read(r), EXEC) {
             Some(k) => self.mask(k).0,
@@ -2349,6 +2454,10 @@ impl<'a> Lanes<'a> {
                     (self.constant(u64::from(c)), exec_w)
                 } else if p.wave64
                     && let Some((m, d)) = self.split_wave64(k, 16)
+                {
+                    (m, d || exec_w)
+                } else if p.wave64
+                    && let Some((m, d)) = self.lo_only_binop(k)
                 {
                     (m, d || exec_w)
                 } else if let Some(src) = self.copy_key(k) {
@@ -4149,6 +4258,60 @@ mod tests {
             s.bools.node(g_down),
             s.bools.node(g_mask),
             "downstream exec after exec_lo and/andn2/restore sequence"
+        );
+    }
+
+    #[test]
+    fn exec_lo_and_with_entry_hi_keeps_both_halves() {
+        // d68f 0x18d4 shape: exec arrives at a join block from predecessors
+        // (hi half only in the entry phi), then `s_and_b32 exec_lo, s36,
+        // exec_lo` + `s_cbranch_execz`. The guarded body's exec must be
+        // (entry_lo & cmp_lo) for lanes <32 and entry_hi for lanes >=32 -
+        // not the compare alone.
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0        (mask A)
+                0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc     (exec = A)
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E02_0281, // v_mov_b32 v1, 1.0
+                0xD401_0124, 0x0003_0300, // v_cmp_lt_f32 s[36:37], abs(v0), v1 (mask C, as d68f)
+                0x877E_7E24, // s_and_b32 exec_lo, s36, exec_lo
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E04_0282, // v_mov_b32 v2, 2.0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        // Body entry is predicated by the second branch's `when`: it must
+        // mention both A (entry exec) and C (the and-ed compare) lane atoms.
+        let LaneExit::Branch { when, .. } = &s.exits[2] else {
+            panic!("exits[2] = {:?}", s.exits[2]);
+        };
+        let g = *when;
+        let support = s.bools.support(g);
+        for (name, s2) in [
+            ("console", structure_console(&p).unwrap()),
+            ("lockstep", lockstep(&p).unwrap()),
+            ("killing", killing(&p).unwrap()),
+        ] {
+            eprintln!(
+                "{name} exits={:?}",
+                s2.exits.iter().map(|e| match e {
+                    LaneExit::Branch { when, .. } => Some(*when),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            );
+        }
+        let a_val = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        let s36_val = p.blocks[2].insts[0].write(Reg::S(36)).unwrap();
+        assert!(
+            support.contains(&Atom::Lane(a_val)),
+            "body guard dropped entry-exec (hi) factor: {support:?}"
+        );
+        assert!(
+            support.contains(&Atom::Lane(s36_val)),
+            "body guard dropped compare factor: {support:?}"
         );
     }
 

@@ -703,4 +703,35 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (4) rig faithfulness (slot158 texture path) for offline e2e.
 - Next: AIR audit downstream - trace exec Bool through blocks
   2849->1f58 region in d68f_current_metal.txt vs SP3 exec writes.
+
+## Addendum 2026-12-10 (later 15): split-exec derivation fix (structure level)
+
+- AIR audit found a concrete defect: at SP3 0x18d4 (`s_and_b32 exec_lo,
+  s36, exec_lo` + `s_cbranch_execz`), the AIR branch condition is only
+  the compare (%2901 fcmp ule) - the entry-exec factor (lanes<32) and
+  class-exec factor (lanes>=32, exec_hi from the blur guard cmpx) are
+  both dropped. Lanes failing class incorrectly enter the body.
+- Root cause: `mask()` for pair (and_lo_result, entry_hi) fell through
+  sop (wave64 `_b32` ops not derived), split_wave64 (needs matching
+  halves) and copy paths to a Split atom; branch guards then degrade.
+- Fix in structure.rs:
+  (1) split-exec state seeded from block-entry EXEC phis (hi half kept
+      across lo-only writes) in the block loop;
+  (2) new `lo_only_binop` derivation in mask(): pair whose lo is a
+      32-bit binop result and hi is src1's pair-high (or its entry phi)
+      derives as `(op(B0,B1) & lo_lanes) | (B1 & ~lo_lanes)`;
+  (3) `value_at` helper for reaching SSA values of pair halves.
+- Regression tests (fail before, pass after):
+  `exec_lo_and_with_entry_hi_keeps_both_halves` (d68f-shaped: saveexec
+  mask A, join, e64 cmp pair C, and exec_lo, execz branch - guard must
+  contain both A and C factors; before fix: Split(s36) only / cmp only).
+  Full baremetal-shader suite green (684).
+- OPEN: rig DXIL (even with BAREMETAL_NO_SHADER_CACHE=1) is unchanged
+  by the fix and lo_only_binop never fires there - in real d68f the
+  pair's mask is inserted/cached by an earlier phase (step()/join()
+  during paths) before branch() asks. Next step: trace mask() inserts
+  for that key in rig (no-cache), find inserter, fix there too.
+  NOTE: rig uses translate_cached - always bypass with
+  BAREMETAL_NO_SHADER_CACHE=1 for translator-change tests, else DXIL
+  comparisons are meaningless (cache key excludes translator version).
 - Remove vforce with other peek temp code in cleanup.
