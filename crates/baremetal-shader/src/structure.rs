@@ -4111,6 +4111,48 @@ mod tests {
     }
 
     #[test]
+    fn exec_lo_and_andn2_restore_sequence() {
+        // d68f idiom (0x18d4/0x1918/0x1934): mask exec with saveexec, AND
+        // exec_lo with a compare's lo dword, branch over a body, then at the
+        // join ANDN2 exec_lo with the saved lo and restore exec_lo from it.
+        // Downstream, exec must be exactly the saveexec mask again: lanes
+        // <32 from the restored lo, lanes >=32 from the untouched hi.
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32_e32 vcc, 0, v0
+                0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+                0x7E06_0283, // v_mov_b32 v3, 3.0 (guard = saveexec mask)
+                0xBE94_037E, // s_mov_b32 s20, exec_lo
+                0xBE95_037F, // s_mov_b32 s21, exec_hi
+                0x7D84_0081, // v_cmp_eq_u32_e32 vcc, 1, v0
+                0xBEA4_036A, // s_mov_b32 s36, vcc_lo
+                0x877E_7E24, // s_and_b32 exec_lo, s36, exec_lo
+                0xBF88_0001, // s_cbranch_execz 1
+                0x7E02_0281, // v_mov_b32 v1, 1.0
+                0x8A7E_7E14, // s_andn2_b32 exec_lo, s20, exec_lo
+                0xBEFE_0314, // s_mov_b32 exec_lo, s20
+                0x7E04_0282, // v_mov_b32 v2, 2.0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        eprintln!("guards={:?}", s.guards);
+        let g_mask = s.guards[0][2].expect("v3 guard");
+        let g_down = s.guards[2][2].expect("v2 guard");
+        eprintln!(
+            "mask node={:?} down node={:?}",
+            s.bools.node(g_mask),
+            s.bools.node(g_down)
+        );
+        assert_eq!(
+            s.bools.node(g_down),
+            s.bools.node(g_mask),
+            "downstream exec after exec_lo and/andn2/restore sequence"
+        );
+    }
+
+    #[test]
     fn single_half_not_resolves_wave64_mask() {
         // Flipping only `vcc_hi` (or only `vcc_lo`) via `s_not_b32` inactivates the other half's
         // sense via `Atom::Constant` without producing `Atom::Split` / `Atom::Opaque`.

@@ -8777,3 +8777,116 @@ fn probe_blur13_chain_on_metal_gpu() {
         assert_eq!(s, 0.0, "flag0 lane {lane} result: got {s}");
     }
 }
+
+
+/// Bug A probe: typed-UAV unorm8 image_store rounding at exact .5
+/// boundaries (writer 4359f972 stores floats this way; Dec6 saw
+/// 63/64 + 127/128 byte patterns). Values are dyadic m/512 so v*255
+/// is exact in f32; expected byte = round-to-nearest-even(clamp(v)*255).
+/// Layout mirrors probeK2 (entry0 raw buffer, entry1 2D UAV).
+#[test]
+fn probe_unorm_store_rounding_on_metal_gpu() {
+    use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+    use crate::native::list::NativeList;
+    use crate::native::title::Pipe;
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let vals: [f32; 16] = [
+        0.0,
+        128.0 / 512.0,
+        130.0 / 512.0,
+        0.5,
+        257.0 / 512.0,
+        385.0 / 512.0,
+        511.0 / 512.0,
+        1.0,
+        64.0 / 512.0,
+        192.0 / 512.0,
+        320.0 / 512.0,
+        448.0 / 512.0,
+        -0.25,
+        1.5,
+        f32::NAN,
+        254.0 / 512.0,
+    ];
+    let records = vec![0u32; 8 * 8];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+    // Entry 0: raw input buffer at VA_A + 0x1000 (values at f.put 0x2_1000).
+    let mut res_buf = [0u32; 14];
+    res_buf[0] = 1;
+    let mut uav0 = [0u32; 16];
+    (uav0[1], uav0[4], uav0[8]) = (1, 64 * 4, 1);
+    [uav0[10], uav0[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 0x1000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &res_buf, &uav0, start);
+    assert!(t.host.mirror(start).unwrap());
+    // Entry 1: 2D Rgba8Unorm 64x1 UAV.
+    let mut desc2 = TextureDesc::d2(Format::Rgba8Unorm, 64, 1);
+    desc2.unordered_access = true;
+    let tex_uav2 = t.host.texture(&desc2).unwrap();
+    let mut res_2d = [0u32; 14];
+    res_2d[0] = 3;
+    res_2d[2] = 64;
+    res_2d[4] = 1;
+    res_2d[7] = 1;
+    res_2d[8] = 28;
+    res_2d[12] = 0x1B;
+    let va_ref = super::addr_tests::VA_A + 0x10000;
+    let mut uav2 = [0u32; 16];
+    (uav2[0], uav2[1]) = (28, 4);
+    [uav2[10], uav2[11]] = super::addr_tests::halves(va_ref);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &res_2d, &uav2, start + 32);
+    let ref_obj_key = crate::native::textures::placed_key(va_ref, &res_2d);
+    t.host.register_texture(ref_obj_key, &tex_uav2);
+    assert!(t.host.mirror(start + 32).unwrap());
+
+    let mov = |dst: u32, src: u32| 0x7E00_0000 | dst << 17 | 1 << 9 | (256 + src);
+    let mut words_in: Vec<u32> = vals.iter().map(|v| v.to_bits()).collect();
+    words_in.resize(64, 0);
+    f.put(0x2_1000, &words_in);
+    let cs_words: Vec<u32> = vec![
+        0xBE8A_0304,              // s_mov_b32 s10, s4
+        0xBE8B_0380,              // s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0 (entry 0: raw in)
+        0xF40C_0405, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[10:11], 0x20 (entry 1: tex UAV)
+        0xBF8C_C07F,
+        0x3428_0082,              // v_lshlrev_b32 v20, 2, v0 (tid*4)
+        0xE030_1000, 0x8003_0414, // buffer_load_dword v4, v20, s[12:15] offen
+        0xBF8C_3F70,
+        mov(5, 4), mov(6, 4), mov(7, 4), // v[5:7] = v4
+        mov(1, 0),                // v1 = tid (x)
+        0x7E04_0280,              // v2 = 0 (y)
+        0xF020_1F08, 0x0004_0401, // image_store v[4:7], v[1:2], s[16:23] dmask:0xf unorm
+        0xBF81_0000,
+    ];
+    let mut r0 = [0u8; 32];
+    r0[0] = 0x41;
+    r0[4..6].copy_from_slice(&[3, 3]);
+    r0[16] = 1;
+    r0[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut r_uav2 = [0u8; 32];
+    r_uav2[0] = 0x41;
+    r_uav2[4..6].copy_from_slice(&[3, 3]);
+    r_uav2[8] = 8;
+    r_uav2[16] = 1;
+    r_uav2[20..23].copy_from_slice(&[8, 4, 0]);
+    let c = crate::pipeline::test_compute_container_of(&cs_words, &[r0, r_uav2], 7, 64, true);
+    let cs = crate::native::shaders::translate(&c).unwrap();
+    let Pipe::Compute(cs_pipe) = t.compute_pipe(&cs, "probe_unorm") else {
+        panic!("{:?}", t.shaders);
+    };
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&cs_pipe);
+    list.set_compute_root_table(0, &heap, 0);
+    list.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&list]);
+    let mut raw = vec![0u8; 64 * 4];
+    t.host.backend.read_texture(&tex_uav2, 0, 0, &mut raw, 64 * 4, 0);
+    for (i, v) in vals.iter().enumerate() {
+        let want = (v.clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
+        let got = raw[i * 4] as u32;
+        assert_eq!(got, want, "unorm store rounding lane {i} v={v}");
+    }
+    crate::descriptor::forget(ref_obj_key);
+}

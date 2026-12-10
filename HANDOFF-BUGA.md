@@ -679,4 +679,28 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   lowering itself verified by reading (unary round + clamp + FpToUi).
 - d68f uses v_cvt_pk_u8_f32 x5 - covered by above reading but untested
   on GPU; add to rounding synthetic if typed store exonerated.
+
+## Addendum 2026-12-10 (later 14): exec-idiom + unorm rounding both exonerated
+
+- Structure test `exec_lo_and_andn2_restore_sequence` PASSES: mirroring
+  d68f's 18d4 (and exec_lo,s36) + 1918 (andn2 exec_lo,s20) + 1934
+  (restore exec_lo,s20), downstream guard == saveexec mask exactly
+  (lanes<32 restored lo, lanes>=32 untouched hi). Split-exec algebra
+  correct for the idiom family.
+- GPU test `probe_unorm_store_rounding_on_metal_gpu` PASSES: typed-UAV
+  R8G8B8A8 image_store converts float->unorm8 round-to-nearest-even
+  (127.5->128, 254.5->255 via 511/512, clamp, NaN->0). Writer rounding
+  hypothesis dead. (Harness lesson: container-path tests bind heap at
+  root table 0; hand-built used() textures trip resource tracker.)
+- probeK2 failure seen en route was pre-existing (/tmp/probe_dxbc
+  missing); passes once created - not related.
+- Remaining suspects, ranked: (1) d68f downstream AIR audit 1860-1f58
+  (exec sequences interleaved with loads/compares - compare AIR guards
+  per block vs SP3 semantics); (2) image_load tap/depth bindings/coords
+  (s[64:71]/s[72:79] descriptors + v2/v7 coords; values <=1 so cannot
+  explain >1 peeks, but those peeks are now suspect anyway);
+  (3) writer compute VALUES (not conversion) feeding 84956b;
+  (4) rig faithfulness (slot158 texture path) for offline e2e.
+- Next: AIR audit downstream - trace exec Bool through blocks
+  2849->1f58 region in d68f_current_metal.txt vs SP3 exec writes.
 - Remove vforce with other peek temp code in cleanup.
