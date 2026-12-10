@@ -1032,6 +1032,11 @@ fn bug_a_same_frame() {
     }
     rig.set_sun(0x003e);
     let ps = translate_cached("d68f20375c91c971");
+    // TEMP: dump current DXIL for offline blur-chain inspection (llvm-dis).
+    let _ = std::fs::write(
+        "/private/var/folders/q8/vh18z1h10cgd1j5lr_y2m43w0000gn/T/opencode/d68f_current.dxil",
+        &ps.dxil,
+    );
     let nan_count = |c0: &[[f32; 4]]| c0.iter().filter(|p| p.iter().any(|v| v.is_nan())).count();
     let (c0, m1) = rig.draw(&vs, &ps, [0x15, 1, 0, 0], "same_tex_only");
     eprintln!("same_tex_only NaN px: {}", nan_count(&c0));

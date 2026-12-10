@@ -383,6 +383,36 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   v132 chain (s[36:69] compare pairs) and the v41 fma chain, cross-check
   analogue in MacBox/upstream first; (c) synthetic regression test replicating
   the blur select chain in a small shader through our translator.
+
+## Addendum 2026-12-10 (later 7): peek7 stage data; Dec7 AIR looks correct
+
+- Peek7 (bufcap27 burst was a fade frame + overwritten t95/depth - discard;
+  bufcap28 single dump at 90s valid, same spec as bufcap27 so DXIL cache hit,
+  hence no D68F_PEEK lines in its log): restricted to tap1-clean character
+  pixels (28052): tap1 inclusion disagrees with depth-cond proxy in 6189 cases
+  (incl-but-condFalse 5103 - mostly depC=0 pixels where proxy v0=depth110
+  centre may differ from real v0=t124 centre; excl-but-condTrue 1086 with
+  dep diff ~0.0002 < thr yet excluded). Tap2 stage: observed v41 DECREASES
+  from tap1 (e.g. 1.05 -> 0.38) at clean pixels - impossible for correct
+  select semantics (sum is monotonic); incl_only=0 for every neighbour offset.
+  Caveat: peeks read translator SSA values, so peek-vs-model divergence at
+  fma reads may itself reflect the lowering bug (still evidence, weaker).
+- Slot95 dumped (bufcap24): format 61 R8Unorm, content = character coverage
+  mask (255 on character, 0 background). t95 samples in [0,1] always.
+- Dec7 AIR (scratch/bug_a/d68f20375c91c971.air.ll lines 3160-3420) blur chain
+  reads CORRECT: sum selects and count selects use matching conds
+  (%2542&&cmpN), precomputed count+1 chain, final fdiv/fmul, phi at join
+  (%2871: blur result / centre2 / 0 per edge) all sane. So either current
+  translator (Dec10) regressed this chain vs Dec7, or MSC backend miscompiles
+  correct AIR/DXIL selects. Current DXIL dumped from rig to
+  opencode/d68f_current.dxil (111330 B DXBC; DXIL part at 598, bitcode at
+  part+32 "BC\\0\\xde" - llvm-dis chokes on alignment "i8 must be 8-bit
+  aligned"; previous agent's .air.bc/.ll pipeline tool is lost - scratch has
+  outputs only). NEXT (pick one): (a) scratch FFI tool via MSC DXIL2AIR
+  (getDumpDir symbol exists) to dump current AIR and diff vs Dec7 AIR blur
+  region; (b) synthetic overlapping-pair cndmask program (see addendum 6);
+  (c) peek v41 at @r:1f54 in same run as slot95/110/124 dumps and model with
+  t124 as v0 (dump slot124 too).
 - Peek6 (bufcap26, stage peeks @1660/@169c): MSC crashed again (d68f refused,
   crash-* cleared again); no usable stage data (80s MRT0 is a washed wide shot,
   d68f refused from first bind). @w:1660/@w:169c join the avoid list.
