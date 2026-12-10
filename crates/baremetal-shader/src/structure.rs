@@ -874,10 +874,39 @@ impl Structured {
             return Some(m);
         }
         let high = high?;
-        let m = *self
+        // A pair read whose high dword a later compare overwrote (overlapping
+        // dest pairs s[36:37], s[37:38], ...): the low dword's own paired entry
+        // is the mask the reader intends (a low value has exactly one defining
+        // pair), ahead of any frankenpair entry in paired_other.
+        let uniq_paired = {
+            // Only when the high dword is itself a registered compare low (an
+            // overlapping pair write, d68f's tap compares): a constant/data
+            // overwrite of the high dword stays refused (see
+            // `two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other`).
+            let hi_is_mask_low = self.paired_masks.keys().any(|(l, _)| *l == high);
+            let mut uniq: Option<Bool> = None;
+            let mut clash = false;
+            if hi_is_mask_low {
+                for (&(l, _), &cand) in self.paired_masks.iter() {
+                    if l == low {
+                        if uniq.is_some_and(|u| u != cand) {
+                            clash = true;
+                        }
+                        uniq = Some(cand);
+                    }
+                }
+            }
+            if clash { None } else { uniq }
+        };
+        let m = match self
             .paired_masks
             .get(&(low, high))
-            .or_else(|| self.paired_other.get(&(low, high)))?;
+            .or_else(|| uniq_paired.as_ref())
+            .or_else(|| self.paired_other.get(&(low, high)))
+        {
+            Some(&m) => m,
+            None => return None,
+        };
         if self.bools.support(m).into_iter().any(|a| {
             matches!(
                 a,

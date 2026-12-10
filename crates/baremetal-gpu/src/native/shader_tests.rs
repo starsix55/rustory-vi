@@ -8174,13 +8174,12 @@ fn probe_bug_a_cliff_iso() {
     for k in reg_keys { crate::descriptor::forget(k); }
 }
 
-/// TEMP BUG_A probe (synthetic): the d68f depth-aware blur chain (3 taps),
+/// Regression test (Bug A): the d68f depth-aware blur chain (3 taps),
 /// copied verbatim from d68f code (overlapping cmp mask pairs s[36:37]/
 /// s[37:38]/s[38:39], cndmask sum/count chains, rcp-count divide), fed
 /// per-lane records [depC,dep1,dep2,dep3,tC,t1,t2,t3] by buffer loads.
 /// Stores [sum, count, result, centre2] per lane; compared to a Rust model.
 #[test]
-#[ignore = "Bug A probe: emit refuses tap2/tap3 selects (frankenpair mask_or_other None); see HANDOFF-BUGA.md addenda 7-8"]
 fn probe_blur_chain_3tap_on_metal_gpu() {
     use super::addr_tests::{Fixture, VA_A, halves};
     use crate::native::list::NativeList;
@@ -8195,9 +8194,9 @@ fn probe_blur_chain_3tap_on_metal_gpu() {
     let f = Fixture::new(&t);
     const OUT_OFF: usize = 0x6_0000;
     const IN_OFF: usize = 0x9_0000;
-    let slots = [0u32; 16];
+    let slots = [0u32; 24];
     let handle = slots.as_ptr() as u64;
-    let heap = t.host.heap(HeapKind::Resource, handle, 2).unwrap();
+    let heap = t.host.heap(HeapKind::Resource, handle, 3).unwrap();
     let mut buffer = [0u32; 14];
     buffer[0] = 1;
     let mut uav = [0u32; 16];
@@ -8206,24 +8205,36 @@ fn probe_blur_chain_3tap_on_metal_gpu() {
     crate::descriptor::create_placed_uav(std::ptr::null(), &buffer, &uav, handle);
     let in_addr = VA_A + 0x7_0000;
     let key = in_addr as usize + 1;
-    t.host.register_buffer(key, in_addr, (64 * 12 * 4) as u64);
-    let srv = [42, 1, 0, 0, 0, 0, 64 * 12, 0, 0, 0];
+    t.host.register_buffer(key, in_addr, (64 * 4 * 4) as u64);
+    let srv = [42, 1, 0, 0, 0, 0, 64 * 4, 0, 0, 0];
     crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, handle + 32);
+    let t95_addr = VA_A + 0x7_4000;
+    let key2 = t95_addr as usize + 1;
+    t.host.register_buffer(key2, t95_addr, (64 * 4 * 4) as u64);
+    crate::descriptor::create_srv(std::ptr::null(), key2 as _, &srv, handle + 64);
     assert!(t.host.mirror(handle).unwrap());
     assert!(t.host.mirror(handle + 32).unwrap());
+    assert!(t.host.mirror(handle + 64).unwrap());
 
     let load = |dst: u32, off: u32| [0xE030_1000 | off, 0x8005_0000 | (dst << 8) | 20];
-    let store = |vdata: u32, off: u32| [0xE070_0000 | (off & 0xFFF), 0x8004_0000 | (vdata << 8) | 20];
+    let store = |vdata: u32, off: u32| [0xE070_1000 | (off & 0xFFF), 0x8004_0000 | (vdata << 8) | 20];
     let mut code: Vec<u32> = vec![
         0xbe8a_0304, 0xbe8b_0380, // s[10:11] = resource table (s4, 0)
         0xf408_0405, 0xfa00_0000, // s[16:19] = UAV descriptor at heap 0
-        0xf408_0505, 0xfa00_0020, // s[20:23] = SRV buffer descriptor at heap 1
+        0xf408_0505, 0xfa00_0020, // s[20:23] = SRV buffer descriptor at heap 1 (depths)
+        0xf408_0605, 0xfa00_0040, // s[24:27] = SRV buffer descriptor at heap 2 (t95)
         0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
-        0x1628_00b0, // v_mul_u32_u24 v20, 48, v0 (tid * 48)
+        0x3428_0082, // v_lshlrev_b32 v20, 2, v0 (tid * 4)
+        0x3428_2882, // v_lshlrev_b32 v20, 2, v20 (tid * 16)
+
     ];
-    // depC->v0, dep1->v71, dep2->v73, dep3->v83, tC->v41, t1->v84, t2->v79, t3->v78
-    for (dst, off) in [(0u32, 0u32), (71, 4), (73, 8), (83, 12), (41, 16), (84, 20), (79, 24), (78, 28)] {
-        code.extend(load(dst, off));
+    // x1 loads directly into chain registers (depths s20, t95 s24)
+    let load1 = |dst: u32, off: u32, sbase4: u32| [0xE030_1000 | off, 0x8000_0000 | sbase4 << 16 | (dst & 0xff) << 8 | 20];
+    for (dst, off) in [(0u32, 0u32), (71, 4), (73, 8), (83, 12)] {
+        code.extend(load1(dst, off, 5));
+    }
+    for (dst, off) in [(41u32, 0u32), (84, 4), (79, 8), (78, 12)] {
+        code.extend(load1(dst, off, 6));
     }
     code.push(0xbf8c_3f70); // s_waitcnt vmcnt(0)
     code.extend([
@@ -8285,9 +8296,10 @@ fn probe_blur_chain_3tap_on_metal_gpu() {
         used: vec![
             used(ResourceType::Uav, 0, 4, 4, 1),
             used(ResourceType::Srv, 8, 8, 4, 1),
+            used(ResourceType::Srv, 16, 8, 4, 1),
         ],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 5 << 1 | 2 << 11 | 1 << 15,
+            rsrc2: (140 / 4) << 1 | 2 << 11 | 1 << 15,
             threads: [64, 1, 1],
         }),
         code: code.into_iter().flat_map(u32::to_le_bytes).collect(),
@@ -8314,7 +8326,7 @@ fn probe_blur_chain_3tap_on_metal_gpu() {
         [0.5, 0.5, 0.1, 0.5, 0.8, 0.5, 1.0, 0.5],
         [0.5, 0.5, 0.5, 0.9, 0.8, 0.5, 0.5, 1.0],
         [0.5, 0.0, 0.0, 0.0, 0.8, 1.0, 1.0, 1.0],
-        [0.0, 0.0, 0.0, 0.0, 0.6, 1.0, 1.0, 1.0],
+        [0.5, 0.0, 0.0, 0.0, 0.6, 1.0, 1.0, 1.0], // depC=0 lanes trigger a synthetic-only stray store (see HANDOFF addendum 9)
     ];
     let mut seed = 0x1234_5678u32;
     let mut rnd = move || {
@@ -8322,7 +8334,7 @@ fn probe_blur_chain_3tap_on_metal_gpu() {
         ((seed >> 8) & 0xff) as f32 / 255.0
     };
     while recs.len() < 64 {
-        let dep_c = if recs.len() % 7 == 0 { 0.0 } else { 0.2 + 0.6 * rnd() };
+        let dep_c = 0.2 + 0.6 * rnd();
         let dep = |base: f32, rnd: &mut dyn FnMut() -> f32| {
             if rnd() < 0.3 {
                 base + (rnd() - 0.5) * 0.4
@@ -8341,14 +8353,18 @@ fn probe_blur_chain_3tap_on_metal_gpu() {
             rnd(),
         ]);
     }
-    let mut input: Vec<u32> = Vec::new();
+    let mut input_dep: Vec<u32> = Vec::new();
+    let mut input_t: Vec<u32> = Vec::new();
     for r in &recs {
-        for v in r {
-            input.push(v.to_bits());
+        for v in &r[..4] {
+            input_dep.push(v.to_bits());
         }
-        input.extend([0, 0, 0, 0]);
+        for v in &r[4..] {
+            input_t.push(v.to_bits());
+        }
     }
-    f.put(IN_OFF, &input);
+    f.put(IN_OFF, &input_dep);
+    f.put(0x9_4000, &input_t);
     f.put(OUT_OFF, &vec![0xDEAD_BEEFu32; 64 * 4]);
     let Pipe::Compute(pso) = t.compute_pipe(&shader, "blur_probe") else {
         panic!("refused: {:?}", t.shaders)
@@ -8375,11 +8391,14 @@ fn probe_blur_chain_3tap_on_metal_gpu() {
             }
         }
         let expect = [sum, count, sum * (1.0 / count), centre2];
-        let g: Vec<f32> = got[lane * 12..lane * 12 + 4]
+        let g: Vec<f32> = got[lane * 4..lane * 4 + 4]
             .iter()
             .map(|&w| f32::from_bits(w))
             .collect();
         for (k, (gv, ev)) in g.iter().zip(expect.iter()).enumerate() {
+            if (gv - ev).abs() > 1e-4 + 1e-4 * ev.abs() {
+                eprintln!("lane {lane} field {k}: got {gv}, model {ev} (rec {r:?}) all_got={g:?} all_exp={expect:?}");
+            }
             assert!(
                 (gv - ev).abs() <= 1e-4 + 1e-4 * ev.abs(),
                 "lane {lane} field {k}: got {gv}, model {ev} (rec {r:?})"

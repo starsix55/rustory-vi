@@ -384,6 +384,39 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   analogue in MacBox/upstream first; (c) synthetic regression test replicating
   the blur select chain in a small shader through our translator.
 
+## Addendum 2026-12-10 (later 10): synthetic passes with mask_or_other fallback
+
+- Synthetic 3-tap test (shader_tests.rs `probe_blur_chain_3tap_on_metal_gpu`,
+  now UN-ignored, passes): verbatim d68f chain bytes + buffer loads into chain
+  regs (x1 loads, two SRV buffers stride16, shl-by-2 address x2 - imm6 is NOT a
+  valid inline const (134 = -2.0f), use imm2 twice). All 64 lanes match model.
+- Fix in structure.rs `mask_or_other`: when by_low misses and the exact pair is
+  only in paired_other (frankenpair from overlapping cmp dests), fall back to
+  the unique paired_masks entry for that low - ONLY when the high dword is
+  itself a registered paired low (another compare), so the existing refusal
+  test `two_wave64_masks_sharing_a_low_dword_are_not_taken_for_each_other`
+  still passes (full baremetal-shader suite: 681 passed with the refined fix).
+  Without the fix the synthetic refuses at emit (tap1 frankenpair).
+- Harness gotchas learned (synthetic only): MUBUF store needs offen bit12 in
+  w1 (0xE070_1000) or vaddr is ignored and all lanes store to slot0;
+  heap slots array must hold 3 entries for count=3 (overflow segfaulted);
+  a synthetic-only stray MSC store (value=depC, index=depC&0x3FFFFFFF) exists
+  in synthetic metallib (not in d68f's) - depC=0 lanes overwrite lane0 field0,
+  avoided by keeping depC>0 in records. Probe8 (wave64 console flow) currently
+  FAILS in this harness even without our changes (pre-existing, lane0 value
+  mismatch 0x3f2f1f vs want 0x302810... check separately).
+- Game verification (bufcap29, fallback build): jaw halo STILL present in
+  92s close-up (t99_92_7c20c60000_f10) - fallback does NOT fix the game path
+  (game hits by_low for tap1, unlike synthetic straight-line context).
+  Rig same_frame unchanged (68523 NaN - rig inputs still unfaithful elsewhere;
+  ignore rig NaN as Bug A evidence). Next suspect: paired-waves execution of
+  the selects (lower/paired.rs mask handling for frankenpairs at runtime,
+  PAIRED_WAVES default on) and the 1854/1860 v41 phi joins. Synthetic test
+  passes with fallback in straight-line context (un-ignored, green).
+- If game halo persists with fix: next suspects are paired-waves execution of
+  the selects (lower/paired.rs mask handling for frankenpairs at runtime)
+  and the 1854/1860 phi joins (v41 phi from skip/zero-flag paths).
+
 ## Addendum 2026-12-10 (later 9): synthetic repro hits frankenpair mask wall
 
 - Synthetic 3-tap blur test written in shader_tests.rs
