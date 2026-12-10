@@ -2534,13 +2534,26 @@ impl<'a> Lanes<'a> {
                 forward.push((e, m));
             }
         }
-        if forward.len() == args.len()
+        // An EXEC join must stay a phi: the shortcuts below return a
+        // conditional constant/equal mask that is sound only under the
+        // arrival predication of this block, but `sop` combines an EXEC
+        // operand into a new exec whose guard is read unconditionally at
+        // the next execz branch (d68f's `s_and_b32 exec_lo, s36, exec_lo`
+        // at a join: the class-filtered upper lanes would wrongly enter
+        // the body).
+        let exec_phi = [lo, hi].iter().flatten().any(|&(pb, pi)| {
+            matches!(self.p.blocks[pb].phis[pi].reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+        }) && !self.incoming[block]
+            .iter()
+            .any(|&(q, _)| self.index[q] >= self.index[block]);
+        if !exec_phi
+            && forward.len() == args.len()
             && let Some(&(_, m)) = forward.first()
             && forward.iter().all(|f| f.1 == m)
         {
             return Some((m, derived));
         }
-        if !self.console && !self.unresolved.contains(&id) {
+        if !exec_phi && !self.console && !self.unresolved.contains(&id) {
             for value in [true, false] {
                 let b = &self.b;
                 let holds = forward.iter().all(|&(e, m)| {
@@ -4210,7 +4223,6 @@ mod tests {
             true,
         );
         let s = structure(&p).unwrap();
-        eprintln!("blocks={} guards={:?}", s.guards.len(), s.guards);
         let g = s.guards[2][1];
         assert_ne!(
             g,
@@ -4246,7 +4258,6 @@ mod tests {
             true,
         );
         let s = structure(&p).unwrap();
-        eprintln!("guards={:?}", s.guards);
         let g_mask = s.guards[0][2].expect("v3 guard");
         let g_down = s.guards[2][2].expect("v2 guard");
         eprintln!(
@@ -4274,7 +4285,9 @@ mod tests {
                 0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc     (exec = A)
                 0xBF88_0001, // s_cbranch_execz 1
                 0x7E02_0281, // v_mov_b32 v1, 1.0
-                0xD401_0124, 0x0003_0300, // v_cmp_lt_f32 s[36:37], abs(v0), v1 (mask C, as d68f)
+                0x7D84_0081, // v_cmp_eq_u32_e32 vcc, 1, v0        (mask C) [join]
+                0xBEA4_036A, // s_mov_b32 s36, vcc_lo
+                0xBEA5_036A, // s_mov_b32 s37, vcc_lo (pair hi, as d68f's cmp dest)
                 0x877E_7E24, // s_and_b32 exec_lo, s36, exec_lo
                 0xBF88_0001, // s_cbranch_execz 1
                 0x7E04_0282, // v_mov_b32 v2, 2.0
@@ -4304,13 +4317,13 @@ mod tests {
             );
         }
         let a_val = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
-        let s36_val = p.blocks[2].insts[0].write(Reg::S(36)).unwrap();
+        let s36_val = p.blocks[2].insts[1].write(Reg::S(36)).unwrap();
         assert!(
             support.contains(&Atom::Lane(a_val)),
             "body guard dropped entry-exec (hi) factor: {support:?}"
         );
         assert!(
-            support.contains(&Atom::Lane(s36_val)),
+            support.contains(&Atom::Split(s36_val)),
             "body guard dropped compare factor: {support:?}"
         );
     }

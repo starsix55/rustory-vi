@@ -744,4 +744,34 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   Next: trace operand() for EXEC at that and inst in half1 (which value,
   which derivation returns TRUE); fix join/operand so phi exec masks
   stay phi/class masks. Then rig DXIL should change + guard test.
+
+## Addendum 2026-12-10 (later 16): d68f is WAVE32 - exec_lo analysis was a misdecode
+
+- Traced operand/step in rig (no-cache): at 0x18d4 the exec operand key
+  is a wave32 self-pair; def = s_mov_b32 at block41 (the 1854 restore).
+  d68f SP3 signals: saveexec_b32 x16, saveexec_b64 x0, no exec_hi -
+  `infer_wave64` (graphics.rs) returns FALSE. **d68f is a wave32 shader.**
+  The wave64 reading (exec_lo-only restore leaving hi filtered,
+  frankenpair cmp dests) was an artifact of decoding with wave64=true:
+  in wave32, 1854 `s_mov_b32 exec_lo,s12` is a FULL exec restore, cmp
+  dest pairs are 64-bit mask dests with lanes in the low dword, and the
+  AIR branch at 18d4 (cmp only) is CORRECT (arriving lanes have exec=1
+  by construction; sop AND(cmp,TRUE) is right).
+- Consequences: (a) blur13 wave64 synthetic was valid translator testing
+  but not representative of d68f - rebuild as wave32 (wave64=false,
+  32 threads) for fidelity; chain logic itself is per-lane identical.
+  (b) The mask_or_other fallback (wave64 frankenpairs) is irrelevant to
+  d68f but harmless for genuine wave64 shaders. (c) exec_phi join guard
+  (skip holds/forward-equal shortcuts for EXEC phis at non-loop joins)
+  kept: correct for wave64 joins, neutral for wave32 (suite green 684;
+  loop-header joins exempt - waterfall tests need the shortcuts there).
+  (d) step()/sop() inserting Lane(cmp) for and_lo in wave32 halves is
+  CORRECT wave32 semantics, not a bug.
+- Rig lesson (again): always BAREMETAL_NO_SHADER_CACHE=1 for translator
+  A/B; translate_cached otherwise masks code changes (key excludes
+  translator version). Rig DXIL diffs across paired toggles earlier were
+  cache artifacts.
+- Next: wave32 blur13 synthetic; then downstream 1860-1f58 in WAVE32
+  semantics (exec idioms are full-exec ops there - re-audit), writer
+  compute values, rig faithfulness (slot158 texture path).
 - Remove vforce with other peek temp code in cleanup.
