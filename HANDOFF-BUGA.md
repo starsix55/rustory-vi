@@ -734,4 +734,14 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   NOTE: rig uses translate_cached - always bypass with
   BAREMETAL_NO_SHADER_CACHE=1 for translator-change tests, else DXIL
   comparisons are meaningless (cache key excludes translator version).
+- Inserter FOUND (rig trace, no-cache): `step()` via `sop()` in the
+  wave32-halves Lanes inserts masks[(and_lo,and_lo)] = Lane(cmp_lo)
+  ONLY (STEPINSERT trace) - the exec operand of s_and_b32 resolves to
+  TRUE there. In the upper half that operand is the class-filtered exec
+  (phi of class/entry at the 1860 join), so TRUE is wrong; likely
+  `join()`'s holds-shortcut or operand() exec handling collapses it.
+  lo_only_binop never fires in rig because step() pre-inserts the entry.
+  Next: trace operand() for EXEC at that and inst in half1 (which value,
+  which derivation returns TRUE); fix join/operand so phi exec masks
+  stay phi/class masks. Then rig DXIL should change + guard test.
 - Remove vforce with other peek temp code in cleanup.
