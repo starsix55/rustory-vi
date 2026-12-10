@@ -384,6 +384,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   analogue in MacBox/upstream first; (c) synthetic regression test replicating
   the blur select chain in a small shader through our translator.
 
+## Addendum 2026-12-10 (later 6): peek6 crashed MSC; synthetic route next
+
+- Peek5 (bufcap25) analysis (see addendum 5): sum/count chains diverge at
+  spike pixels (count 3-5, result 1.5-2.6, centre2 0.39-0.60 at 90s spikes).
+- Peek6 (bufcap26, `0@w:1660:v41,1@w:169c:v41,2@w:1834:v132` + same-frame
+  t95/depth dumps): D68F_PEEK translation lines present but MSC compile then
+  crashed -> d68f refused ("crashed on an earlier run", cached crash-* files
+  deleted again) -> no d68f draws -> no tables -> s0 loop empty (no tex dumps).
+  80s MRT0 is washed-out wide shot, not usable stage data.
+  CRASHING peek offsets (avoid): @r:1484, @r:1844, @w:1660, @w:169c (suspects;
+  at least one of the peek6 trio). Known-good: @r/@w:1850, @w:1834, @w:1484,
+  @r:1f54, @w:1f50, @r:673c/6740/6744, @r:6550 (Dec6 agent).
+- Next: synthetic GFX10 program replicating the overlapping-cmp-pair +
+  cndmask accumulate/count pattern (SP3 1628-1850 condensed to 2-3 taps),
+  run through our translator to GPU (synthetic_tests / bug_a_probe Rig
+  harness), compare vs Rust model per lane. If it reproduces, debug lowering
+  (boolean/mask_or_other/left_loop_mask + structure.rs paired_masks) on the
+  small case; fix + regression test in that harness. In-game peeks at new
+  offsets only with crash-cache cleared and one offset at a time.
+
 ## Addendum 2026-12-10 (later 5): peek3/4, slot95 = R8 coverage, crash-cache warning
 
 - Peek3 bufcap21 (`0@r:1850:v132,1@w:1850:v41,2@w:1484:v41`): R channel is the
