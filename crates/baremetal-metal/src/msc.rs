@@ -241,8 +241,12 @@ pub(crate) enum CompatMode {
 }
 
 impl CompatMode {
-    pub(crate) fn from_env(value: Option<&str>, family: Option<u32>) -> Self {
-        let sample_nan_to_zero = family.is_none_or(|f| f < 1010);
+    pub(crate) fn from_env(value: Option<&str>, _family: Option<u32>) -> Self {
+        // Sampled NaN reads as zero (as D3D12 hardware does) on every GPU family:
+        // titles sample probe/irradiance data whose unwritten texels hold NaN
+        // sentinels, and the converter otherwise propagates them into lighting
+        // (the MacBox GDK fork's PR #110 fix for Apple 10+; keep bit 32 always).
+        let sample_nan_to_zero = true;
         let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) else {
             return Self::Legacy;
         };
@@ -263,7 +267,7 @@ impl CompatMode {
 
     pub(crate) fn archive_key(value: Option<&str>) -> Option<&'static str> {
         match Self::from_env(value, None) {
-            Self::Legacy => None,
+            Self::Legacy => Some("legacy-nan0-v2"),
             Self::GraphicsSafe { .. } => Some("gfx"),
             Self::Extended { .. } => Some("1"),
         }
@@ -275,7 +279,9 @@ impl CompatMode {
             flags |= BOUNDS_CHECK;
         }
         match self {
-            Self::Legacy => {}
+            Self::Legacy => {
+                flags |= SAMPLE_NAN_TO_ZERO;
+            }
             Self::GraphicsSafe { sample_nan_to_zero } => {
                 flags |= VERTEX_POS_INF_TO_NAN
                     | POSITION_INVARIANCE
@@ -300,7 +306,7 @@ impl CompatMode {
 
     fn key_part(self) -> Option<&'static [u8]> {
         match self {
-            Self::Legacy => None,
+            Self::Legacy => Some(b"msc-legacy-nan0-v2"),
             Self::GraphicsSafe { sample_nan_to_zero: true } => Some(b"msc-compat-gfx-v1"),
             Self::GraphicsSafe { sample_nan_to_zero: false } => Some(b"msc-compat-gfx-v1-a10"),
             Self::Extended { sample_nan_to_zero: true } => Some(b"msc-compat-v1"),
@@ -1481,8 +1487,14 @@ mod tests {
         assert_eq!(CompatMode::from_env(Some("off"), Some(1010)), CompatMode::Legacy);
         assert_eq!(CompatMode::from_env(Some("0"), Some(1010)), CompatMode::Legacy);
         assert_eq!(CompatMode::from_env(Some(""), Some(1010)), CompatMode::Legacy);
-        assert_eq!(legacy.flags(false), TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
-        assert_eq!(legacy.flags(true), BOUNDS_CHECK | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
+        assert_eq!(
+            legacy.flags(false),
+            TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS | SAMPLE_NAN_TO_ZERO
+        );
+        assert_eq!(
+            legacy.flags(true),
+            BOUNDS_CHECK | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS | SAMPLE_NAN_TO_ZERO
+        );
 
         let gfx_a10 = CompatMode::from_env(Some("gfx"), Some(1010));
         let gfx_older = CompatMode::from_env(Some("GFX"), Some(1009));
@@ -1495,7 +1507,7 @@ mod tests {
             assert_eq!(f & DISABLE_NAN_INF_OPT, 0);
             assert_eq!(f & ENSURE_TG_COHERENCY, 0);
         }
-        assert_eq!(gfx_a10.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
+        assert_ne!(gfx_a10.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
         assert_ne!(gfx_older.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
 
         let a10 = CompatMode::from_env(Some("1"), Some(1010));
@@ -1507,7 +1519,7 @@ mod tests {
             assert_ne!(f & DISABLE_NAN_INF_OPT, 0);
             assert_ne!(f & ENSURE_TG_COHERENCY, 0);
         }
-        assert_eq!(a10.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
+        assert_ne!(a10.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
         assert_ne!(older.flags(false) & SAMPLE_NAN_TO_ZERO, 0);
 
         let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
@@ -1517,9 +1529,9 @@ mod tests {
         let kg1 = library_key(dxil, None, layout, (false, true, gfx_a10), None, id);
         let kg2 = library_key(dxil, None, layout, (false, true, gfx_older), None, id);
         assert_ne!(k0, k1);
-        assert_ne!(k1, k2);
+        assert_eq!(k1, k2);
         assert_ne!(k0, k2);
-        assert_ne!(kg1, kg2);
+        assert_eq!(kg1, kg2);
         assert_ne!(kg1, k0);
         assert_ne!(kg1, k1);
         assert_ne!(kg2, k2);
