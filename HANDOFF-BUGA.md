@@ -383,6 +383,19 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   v132 chain (s[36:69] compare pairs) and the v41 fma chain, cross-check
   analogue in MacBox/upstream first; (c) synthetic regression test replicating
   the blur select chain in a small shader through our translator.
+- Peek6 (bufcap26, stage peeks @1660/@169c): MSC crashed again (d68f refused,
+  crash-* cleared again); no usable stage data (80s MRT0 is a washed wide shot,
+  d68f refused from first bind). @w:1660/@w:169c join the avoid list.
+  Synthetic route (next): build_wave(words, wave64=true) pattern in
+  emit/synthetic_tests.rs (Host::new + compute_pipeline + dispatch, per-lane
+  model compare) with a 3-tap condensed blur: buffer_load per-lane depths/t95
+  values, v_cmp_lt_f32 to overlapping pairs s[36:37]/s[37:38]/s[38:39],
+  v_fma+v_cndmask accumulate sum, v_cndmask count chain with precomputed
+  count+1 regs, v_rcp count, v_mul sum*rcp, store sum+count+result.
+  Encodings copy from lower.rs tests: v_cmp_gt_u32_e64 s[12:13]
+  (0xD4C4_000C,0x0202_0490 area), v_cndmask_b32_e64 s[12:13]
+  (0xD501_0001,0x0031_0280), buffer_load/store dwordx4 from synthetic_tests
+  program(). Verify translation-only (lowers_valu/build) before GPU run.
 
 ## Addendum 2026-12-10 (later 6): peek6 crashed MSC; synthetic route next
 
