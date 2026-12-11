@@ -1272,6 +1272,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   term (fresnel/rim/depth-gather) feeding v12/v14/v5 exports
   (@5700/@5708). 1dc0/524e template-siblings exonerated for rim.
 
+## Addendum 2026-12-11 (later 44): exec-idiom + NSA synthetics PASS; peek 7bff63 detail next
+
+- Synthetic GPU tests added (shader_tests.rs, all passing):
+  `wave32_exec_complement_detail_on_metal_gpu` (cmp+saveexec+andn2+
+  cbranch_execz gate, band exactly as computed),
+  `wave32_cmpx_exec_complement_detail_on_metal_gpu` (true cmpx->exec
+  form, word 0x7d240e82 from 1dc0 code, band exact),
+  `nsa_bracket_coords_sample_on_metal_gpu` (NSA [v5,v9] sample =
+  texel(3,0) exact; v6 trap not read). Translator handles all three
+  idiom shapes correctly in isolation (wave32 CS/PS containers).
+- 7bff63 detail section (SP3 @4c80: s_and exec_lo,vcc_lo +
+  cbranch_execz; taps @4c08 [v80,v53], @4ca0/@4cac v[102:103],
+  @4cec v[102:103], @4cf4 [v102,v22]; diffs v122/v123/v7 @5628-5630
+  packed to mrt1, colour fma to mrt0) - bug is elsewhere in its
+  4098 instrs or its in-game lowering path differs (wave64-paired?).
+- RUNNING bufcap61: peek 7bff63 diffs into MRT0
+  (len=22528;peek:0@w:5628:v122,1@w:562c:v123,2@w:5630:v7).
+  Rim texels vs face interior diff magnitudes localise
+  inputs-vs-combine. (Negative diffs clip to 0 in f10 dumps.)
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
