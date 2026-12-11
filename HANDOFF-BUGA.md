@@ -860,6 +860,27 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (bufcap41 redo, NO_CACHE, twin fix) - rim in d68f exports or not;
   (2) rig run with real slot95 (+124 if captured) vs game MRT dumps.
 
+## Addendum 2026-12-11 (later 24): rig NaN 68523 -> 6639 with real slot95; export-force pending
+
+- bufcap44 (export force, twin-fixed, NO_CACHE): MRT0 tonemap dumps
+  show force DID zero exports on some frames (2 dumps exactly black);
+  trajectory missed face close-up again (max orange 0.18) - verdict
+  pending a lucky trajectory or TRACE_FLOW_DRAWS capture naming the
+  consuming pass (present-draw cap of 12 ate budget on splash draws).
+- Rig vs bufcap46 (full raw dumps incl tex_s0_95 + tex_s0_124):
+  bug_a_same_frame tex-only NaN = 0 (was garbage), fed-all NaN = 6639
+  (was 68523 with bufcap17). Slot95 real coverage was the main rig
+  poison. Remaining rig gaps: CBV c173/c176 view files missing
+  (panics caught, fed as zeros), most s0 buffers still zero-block,
+  output extremes +-65504 (f16 clamp) - vs sampling/descriptor issues
+  to fix before rig MRT0 can be diffed vs game MRT0 meaningfully.
+- Next rig steps: fed CBV views for c173/c176 (hook dumps view_s0 files
+  - check why missing: view dump gating), feed remaining s0 buffers via
+  descriptor_map (extend fed-entry coverage), dump rig c0 to ppm and
+  diff vs game MRT0 f10 at same secs (tonemap-invert).
+- Game captures stopped per fan constraint; bufcap46 attempt2 killed
+  after dumps accumulated (buffers/ complete enough for rig).
+
 ## Addendum 2026-12-11 (later 21): branch-force verdict; export-force running
 
 - bufcap40 (force:1f58=1, section 1f5c-2DD8 always skipped): jaw rim
