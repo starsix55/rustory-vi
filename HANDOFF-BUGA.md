@@ -897,6 +897,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   TRACE_FLOW_DRAWS capture to name consuming pass in same run);
   (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
   check payload layout vs working entries 5023b (240B dumped OK)).
+
+## Addendum 2026-12-11 (later 26): bufcap44 export-force works, no close-up; consuming pass unnamed
+
+- bufcap44 (twin-fixed export force + TRACE_PRESENT): MRT0 dumps at
+  secs231/243 exactly black (force works in chosen mode); later MRT0
+  dumps nonzero = other passes overwrite MRT0 in-frame. Trajectory
+  missed face close-up (max orange 0.18) - rim verdict still pending.
+- TRACE_PRESENT=1 named only splash/UI pipelines (12-line cap eaten by
+  early draws). TRACE_FLOW_DRAWS=1 (bufcap47, 766 flow:draw lines) has
+  NO draw targeting the 3840x2160 fmt28 key (0x20005f00320 this run) -
+  writer is likely indirect/mesh/dropped-state draw not in flow:draw,
+  or a compute dispatch (views are host ptrs, addr grep fails).
+  Frame-targets lines confirm: 4K target draws=1/frame, presented
+  1280x720 plane draws=0 (host copy). Next identification route:
+  TRACE_FLOW with draws+dispatches around a present, or rig-style
+  per-pipeline target logging via trace_present_draw with higher cap.
+- Rig status: slot95 fed real data (NaN 6639); c173/c176 CBV views
+  missing from hook dumps (placed-record addr decode -> unmapped).
+  Rig c0 vs game MRT0 diff not yet done (needs ppm dump from rig).
 - Game captures stopped per fan constraint; bufcap46 attempt2 killed
   after dumps accumulated (buffers/ complete enough for rig).
 
