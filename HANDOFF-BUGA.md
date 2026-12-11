@@ -1322,6 +1322,38 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   views in bufcap47 log; (3) rig replay of 7bff63 alone once CBV
   feeding fixed.
 
+## Addendum 2026-12-11 (later 46): 50ff zero also removes jaw rim; template-sibling hypothesis
+
+- bufcap62 (2ee4c9e7 zeroed): phone + two-women frames STILL show
+  rim outlines (same as baseline). 2ee4 not producer for those
+  regions/moments.
+- bufcap63 (50ff2b1f zeroed): Lucia face close-up t55_105 has NO jaw
+  rim outline (broad sun patches only); other frames very dark
+  (50ff is a main-light contributor for its regions, unlike 7bff63
+  whose zeroing left a coherent image). 50ff IMPLICATED like 7bff63.
+- Template family {7bff638d (22528B), 2ee4c9e7 (23552B), 50ff2b1f
+  (20224B)}: same detail-pass template (centre-vs-tap diffs ->
+  mrt1 bit-pack + mrt0 fma colour, LUT taps at y=0/1, exec gates),
+  different material-class regions. Working hypothesis: ONE bug in
+  the shared template path (tap coordinate derivation v102/v103 /
+  v80/v53 chains, LUT param chain via v137, or slot bindings
+  s[64:71]/s[72:79]/s[80:87]) mistranslated; each sibling shows rim
+  in its own regions. Synthetics exonerated: exec idiom forms, NSA
+  bracket coords, flat interp_mov, SDWA WORD_1 (d68f audit).
+- Next steps (in order): (1) AIR-vs-SP3 audit of 7bff63 tap-coord
+  chain: v102/v103 writes before @4ca0 (last: @4938 v120=s39*v103;
+  v102 from @4ce4 s39*v29 for later taps) and v80/v53 for @4c08 -
+  compare each against AIR equivalents; (2) rig replay of 7bff63
+  with bufcap46 descriptor feeds, diff MRT0 vs game same-frame;
+  (3) check slot bindings s[64:71] etc. against flow views
+  (bufcap47 log, views list from s0.46).
+- TEMP synthetics in shader_tests.rs (flat_interp_mov,
+  wave32_exec_complement_detail, wave32_cmpx_exec_complement_detail,
+  nsa_bracket_coords_sample) all PASS - keep as regression tests,
+  remove Bug A probe comments on cleanup. TEMP dump tests in
+  bug_a_probe.rs (dump_7bff_dxil, dump_1dc0_524e_dxil,
+  wave_of_deferred_family) to delete on cleanup.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
