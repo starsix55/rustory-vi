@@ -943,6 +943,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   pass amplifying correct MRT0 edge texel (export-force says rim not
   in MRT0... but crater IS in MRT0 - two symptoms may differ).
 
+## Addendum 2026-12-11 (later 34): peek inconclusive (MRT0 shared); rig real-VS needs VB
+
+- bufcap52 peeks (v2@1440, v8@145c, centre2@1484): MRT0 target is
+  overwritten by later deferred passes in-frame, so peeked values in
+  dumps are unreliable (centre2 inv 1.11-1.16 >1 impossible for R8 cov;
+  v8inv ~4 vs expected 11 at y190 - both suspect overwritten).
+- Rig with real VS 6d94 (BUG_A_REALVS=1 TEMP): draw produces all-zero
+  output - 6d94 reads vertex attributes (vbf30/vbn412) from VB0 which
+  rig.draw doesn't supply (make_vs generates from vid). Rig fidelity
+  needs VB setup for 6d94 (3-vert fullscreen triangle, pos+color).
+- Remaining plan: (1) rig VB for 6d94 -> faithful PS inputs -> compare
+  rig MRT0 vs game MRT0 same-frame; (2) or peek via raw MRT0 dump
+  (tex dump of MRT0 right after d68f draw - hook timing); (3) composite
+  identification via TRACE_FLOW_DRAWS + per-frame last-draw analysis
+  with TRACE_TARGETS on (bufcap50 lacked targets lines).
+
 ## Addendum 2026-12-11 (later 33): VS 6d94 audit - position-only output, division standard
 
 - VS 6d947f878466d04f AIR (395 lines): fullscreen-triangle VS. Computes
