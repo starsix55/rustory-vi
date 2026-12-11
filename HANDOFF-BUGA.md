@@ -1391,6 +1391,23 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   dump_1dc0_524e_dxil, wave_of_deferred_family, dump_ea02_df5f_dxil,
   dump_55a8_dxil), airdump.rs example. Keep the 4 new synthetics.
 
+## Addendum 2026-12-11 (later 48): 7bff63 decode-chain AIR audit partial - all verified
+
+- AIR (temp 7bff_air.txt) vs wave32 SP3 (temp 7bff_w32.sp3) for
+  normal decode @0118-0228: MATCHES op-by-op (x255 cvts, WORD_1
+  pack shl16/or/shl8, &4095, >>12&4095, fma 1/4096-1 @286-287).
+  SDWA dst_sel WORD_1 lowering (write_half) correct.
+- v102 = med3(|v91|, 0.0001, 1.0) @1b18: med3 lowering formula
+  verified correct (lower.rs:6252). v91 dot chain @0cdc/@0e58/@0e78.
+- Tap params: v80 last write @1024 max(|v80|,0.0001); v53 @1054;
+  v120 @4938 = s39*v103 (sqrt chain from v137 @4908, v137 last
+  write @4a34 v137*=v131, earlier @41f8 fma). LUT taps are
+  (param, 0/1) y-edge lookups by design.
+- Remaining audit: v137/v91 upstream chains (@41f8, @0cdc-0e78)
+  and slot bindings; rig replay diff. TEMP files:
+  7bff_w32.sp3 + 7bff_air.txt in opencode temp (regenerate via
+  disasm BAREMETAL_WAVE32=1 / rig dump_7bff_dxil + airdump).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
