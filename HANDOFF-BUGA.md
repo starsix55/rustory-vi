@@ -826,6 +826,27 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   95+110; 124 still missing - capture via glue default slots? hook
   dumps placed-resolvable slots; 95 resolved in bufcap24 via same hook).
 
+## Addendum 2026-12-11 (later 22): export-force verdict INVALID (twin vforce); rig slot95=zero
+
+- bufcap41 (export forces v12/v14/v5=0): rim persisted BUT MRT0 dumps
+  were NOT black (mean 66-118) - the vforce hook only patched
+  `self.vals`, missing the Twin lane map in paired/halves mode, so the
+  force silently no-oped. Verdict invalid; do not cite.
+- Fix in tree (uncommitted TEMP): `Lower::force_val` (paired.rs) writes
+  both lane maps; vforce hook uses it. Rebuilt release contains it.
+  bufcap42 (NO_CACHE) killed by shell error after 111 dumps (MRT0
+  near-black 2/11 - partial evidence force now works); bufcap43 died
+  instantly (shell session error). Export-force verdict still PENDING
+  a clean run (~60 min with NO_CACHE cold start) - deferred per user
+  fan-noise constraint (2026-12-11): no long game captures for now.
+- Rig root cause found: bug_a_probe binds slot95 to tex_zero_853_r8
+  (always-zero coverage) -> centre2=0 in rig -> blur downstream garbage
+  regardless of other inputs. Fix: bind real R8 853x480 texture from a
+  tex_s0_95 dump (bufcap24 had one; temp wiped in restart - recapture
+  or snap_flow f61 all-zero unusable). Slot124 -> dummy_zero currently.
+- Fan constraint (user, 2026-12-11): avoid long game runs / heavy
+  builds; offline analysis + tiny tests only (-j2, nice -n 19).
+
 ## Addendum 2026-12-11 (later 21): branch-force verdict; export-force running
 
 - bufcap40 (force:1f58=1, section 1f5c-2DD8 always skipped): jaw rim
