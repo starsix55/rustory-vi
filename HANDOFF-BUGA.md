@@ -1492,6 +1492,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
 - Then: diff rig MRT0 vs game MRT0 (bufcap59 f10 inverted) to
   localise first divergence; peek in rig is crash-safe.
 
+## Addendum 2026-12-11 (later 53): rig adaptation for 7bff63 in place; root-base/k2 feeds remain
+
+- Rig now binds 7bff63 entries 124 (R32F), 62 (Bc5 128x128,
+  tex_s0_62 dump 16384B slice0 - hook patched for fmt62/fmt83 +
+  Tex3d slice0, glue.rs TEMP), 145 (R8Uint 1024x1624); bufcap65
+  capture has all feeds (tex_s0_124/125/62/54/73/145/94/158 +
+  buffers/ + descriptor_map). Rig compiles; BUG_A_HASH=7bff638d
+  run: tex-only and fed-all MRT0 all-zero (mrt1=1) - 7bff63's
+  root-table base/k2 and buffer feeds differ from d68f's
+  (at0=0x50248 in bufcap65 d68f_tables; feeds used d68f entries).
+- To finish rig replay: find 7bff63's root table index (k2) from
+  bufcap47 flow log (draw root table line near seq 5933) or from
+  descriptor loads (s[8:9] base set by root constant), feed its
+  buffer entries 4/7/24/42/44 + CBVs from bufcap65
+  descriptor_map at ITS base, then diff rig MRT0 vs game MRT0.
+- Hook patches (TEMP, glue.rs): Bc5/R8Uint dump arms + Tex3d
+  slice0 + Bc5 quartered geometry. Release binary rebuilt with
+  them (run-native.sh does NOT rebuild - cargo build --release
+  -p baremetal required after source edits).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
