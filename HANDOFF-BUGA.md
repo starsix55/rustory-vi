@@ -1512,6 +1512,27 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   them (run-native.sh does NOT rebuild - cargo build --release
   -p baremetal required after source edits).
 
+## Addendum 2026-12-11 (later 54): rig 7bff63 exports zero (feeds incoherent); tap peeks crash MSC
+
+- bufcap65 captured (patched hook: fmt62 R8Uint + fmt83 Bc5 slice0
+  dumps present: tex_s0_145_*, tex_s0_62_* 16384B 32x32_1.bin).
+  NOTE: run-native.sh does NOT rebuild - cargo build --release
+  -p baremetal needed after glue.rs edits.
+- Rig (BUG_A_HASH=7bff638d, bufcap65 feeds, binds 124/62/145 +
+  125/94/158/73/54): tex-only and fed-all MRT0 all zero, MRT1
+  constant 0x1. Param peeks (v102/v91/v80) SANE nonzero
+  (v102~0.05-0.5, v91 signed) -> upstream math alive; taps/combine
+  produce zero in rig (feeds incoherent across attempts, Bc5
+  upload semantics unverified, or bindings still off).
+- Peeks directly on tap sample writes (@4ca0/@4cac/@4cec) and
+  downstream ALU writes (@4d00/@4d08/@4d10) make MSC XPC-fail
+  (TEMP peek hook generates DXIL MSC rejects for those sites;
+  param peeks compile fine). Avoid those offsets for peeks.
+- Next: coherent single-frame feed capture (one dump event,
+  all feeds same frame) OR in-game peek of tap diffs via MRT1
+  (hook only replaces MRT0 channels - extend hook to Color(1)),
+  OR AIR audit of v91/v137 chains (@0cdc-0e78, @41f8).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
