@@ -898,6 +898,29 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
   check payload layout vs working entries 5023b (240B dumped OK)).
 
+## Addendum 2026-12-11 (later 31): crater verified; depth smooth - v0 index math suspect
+
+- snap_flow_114 MRT0: cliff at (564,190)=123 -> (565,190)=16 VERIFIED
+  in file; MRT1 drops too. Depth (f54 dumps) smooth (190) across -
+  not a geometry edge. v41 model (bufcap24 raw) never <=0 in face.
+- Remaining in-d68f suspects for crater flip at single texels:
+  v0 buffer index math 145c-1478 (readfirstlane widths s36/s37,
+  tile stride s37=ceil(h/16)*2*ceil(w/16), idx=s37+v8+v73) feeding
+  buffer_load v8 from s[60:63] (s0.4 typed buffer); and class-flag
+  bit from same buffer (1478 load). A width/strideslip flips depC at
+  specific x -> threshold garbage -> taps excluded -> v41=centre2
+  (still >0) - needs centre2 also 0... or NaN depC -> cmpx false ->
+  count=1, sum=centre2 - still >0. Crater needs v41<=0: only centre2=0
+  (t95 centre sample) or NaN sum (NaN tap from t124 buffer at wrong
+  index -> sum NaN -> cmpx_lt(0,NaN)=false -> execz taken -> skip ->
+  dark crater ✓ plausible: wrong-index buffer read returns float
+  garbage/NaN at isolated texels).
+- Composite pass still unnamed (present-draw analysis inconclusive:
+  many scene draws hit 4K target; ead8/7390 = vertex-color blit;
+  35d7 = textured scene material). Next: audit v0 index chain in AIR
+  (compare vs SP3 143c-1478 op by op) + rig with real s0.4 buffer
+  (rig already feeds entry at0+4 = 26624B - check content vs game).
+
 ## Addendum 2026-12-11 (later 30): rig 2ee4 runs clean-ish; composite still unnamed
 
 - Rig with BUG_A_HASH/K2 env overrides (TEMP): 2ee4 fed-all NaN=10px
