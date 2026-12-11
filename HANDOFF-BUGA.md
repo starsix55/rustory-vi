@@ -1408,6 +1408,30 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   7bff_w32.sp3 + 7bff_air.txt in opencode temp (regenerate via
   disasm BAREMETAL_WAVE32=1 / rig dump_7bff_dxil + airdump).
 
+## Addendum 2026-12-11 (later 49): rare-op audit clean; remaining targets are param chains + bindings
+
+- Verified correct in 7bff63 lowering (reading + AIR spot checks):
+  normal decode @0118-0228 (AIR %248-287 exact), SDWA WORD_1 pack,
+  v_med3_f32 formula (lower.rs:6252), v_cmp_class_f16 class bits
+  (0x7c01 @227c = sNaN guard; lowering 15311 ff correct),
+  v_sin_f32 turns semantics (trig_turns, game pre-multiplies
+  1/2pi @557c - consistent), v_cvt_f32_ubyteN shift/and/cvt.
+- Chains mapped (wave32 SP3 temp 7bff_w32.sp3): v80 last @1024
+  max(|v80|,1e-4) from fma chain @0cd8-0e60; v91 @0cdc/@0e58/@0e78
+  dot accumulations on normalized (v77,v78,v79) @0cac-0cd0;
+  v102 = med3(|v91|,1e-4,1.0) @1b18; v53 @1054 fmac; v137 @41f8
+  fma then @4a34 *= v131, feeding LUT param curve @4908
+  (sqrt(1.1*v137-v137^2)) -> v120 @4938 -> tap @4944.
+- NOT yet audited: v91/v137 upstream sources (@0cdc-0e78 inputs
+  v77-79 normalized normal + v43-47 view terms; @41f8 inputs),
+  slot bindings (descriptor loads @0034-006c offsets
+  f80/300/7a0/6c0/920/1240/bc0/13c0 vs flow views s0.46+ in
+  bufcap47 log), sampler s[56:59] words.
+- Next: (1) AIR-vs-SP3 for @0cac-0e78 normalize+dot and @41f8
+  v137 chain; (2) slot binding check; (3) rig replay 7bff63
+  (BUG_A_HASH env exists; bufcap46 feeds in buffers/). Bufcap63
+  attempts all ~190s (exit 3 spawn flakiness continues).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
