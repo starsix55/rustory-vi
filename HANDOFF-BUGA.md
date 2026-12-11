@@ -1097,6 +1097,181 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   v12 chain includes v177 fma at 69a4). Rim stays -> consuming pass
   (identify via trace_draw for 3840x2160 target key in run log).
 
+## Addendum 2026-12-11 (later 36): composite NAMED = 1642 (scene + film grain); grain-zero force running (bufcap53)
+
+- Per-frame sequence analysis on bufcap50 log (runs/20261211-193122,
+  TRACE_PRESENT=1): gameplay frames are [7ff2 x2 -> 1642 x1] repeating.
+  16423351ff2e596c (VS 32dd2f6f, guessed pipeline, Rgba8Unorm) is the
+  once-per-frame LAST writer into alternating presented targets
+  (0x...0820/0x...aa0). dcd2809e ruled out: draws only in splash
+  phase (n 928-9022, bfbf->dcd2->7390 triplets), its tonemap curve is
+  a menu/splash grade.
+- 1642 native (512B code, SP3 in temp 1642.sp3): image_sample scene
+  tex s16 -> v4..v7; grain texel = image_load array tex at
+  ((pos&63),(pos>>16&63), slice=(buf[0x5f0]&31)); v8=2*grain-1;
+  s11=buf[0x18c] scale; exports = sampled RGBA + s11*v8 (fma on B,
+  fma_mixlo/hi f16 on R,G), compr at 0x104. Pure pass-through +
+  film grain: grain is content-independent per-pixel noise, cannot
+  draw a silhouette-shaped rim. Rim therefore almost certainly in
+  1642's sampled scene texture (upstream), not 1642 math - unless
+  grain fetch is structurally wrong (slice/coords).
+- bufcap53 RUNNING: len=512;vforce:d0:s11=0 (grain scale zeroed at
+  its buffer load). VFORCE confirmed in log. Verdicts: grain gone +
+  rim stays -> composite fully exonerated, bug upstream in scene RT
+  writers (35d7 sampled 4805x - textured blit sample->export, alpha
+  *= attr0.x; 7ff2 vertex-color; or deferred consumers of d68f MRT0
+  writing scene RT via compute/other PS). Grain gone + rim gone ->
+  grain fetch (slice/coords/regs v8/v9/v10) is the bug.
+- Code lens (FSPG code_len @part+8, validated vs d68f=27456):
+  35d7=384 (exp 0x98 v4/v6 compr after pkrtz 8c/90), 7ff2=320
+  (exp 0x54 v3/v4), bfbf=448 (exp 0xbc v11/v14), 1642=512,
+  dcd2=576 (exp 0x148 v10/v14).
+
+## Addendum 2026-12-11 (later 37): bufcap53 grain verdict inconclusive for rim; MRT0 last-writer hunt
+
+- bufcap53 (1642 grain=0): capture reached only menu/key-art phase
+  (first 853x480 MRT0 draw at ~264s; NO_CACHE slowed phases). Key-art
+  frame (4K dump t83_263) flat-sky noise std exactly 0.0 vs 0.5-1.2 in
+  normal bufcap46 dumps: grain-off CONFIRMED, 1642 is on presented
+  path. Rim verdict: INCONCLUSIVE (artwork jaw clean in both forced
+  and normal crops; artwork likely bypasses deferred path). Grain
+  scale is ~1 LSB at 8-bit anyway - cannot make rim. 1642 treated as
+  exonerated by code reading (pass-through + grain).
+- MRT0 (aa0 fmt10 853x480 in bufcap47 run) writers from flow trace
+  (runs/20261211-182704, TRACE_FLOW window): per frame ~266 draws to
+  aa0. d68f targets [aa0 fmt10, fmt42, fmt118] = [mrt0 Rgba16Float,
+  mrt1 R32Uint-ish, depth D32] (pipeline state line confirms).
+  ea021310c46ce652 (320B vertex-color pass-through: interp_mov
+  attr0 -> pkrtz -> exp compr v1/v2 at 0x44) writes aa0 59x/frame and
+  is the LAST aa0 writer in record order each frame (after f411b180
+  x12 + ea6e0fda x12 pairs). Record order may scramble across
+  parallel lists, so last-in-record != proven last-executed; but
+  Dec6 crater is in final MRT0 dump, and ea021310 is prime suspect.
+- Other aa0 writers in post-d68f record segment: fullscreen deferred
+  passes 2ee4c9e7 (23552B), 50ff2b1f (20224B), 0e5236... (record
+  segment before next frame's d68f - boundary ambiguous).
+- RUNNING bufcap54: ea021310 exports blacked
+  (len=320;vforce:3c:v1=0;vforce:34:v2=0; offsets chosen so 7ff2/
+  3b0b (also 320B) don't match), warm cache, dumps from 90s every
+  15s. Readouts: MRT0 f10 dumps - black regions = ea021310 writes;
+  crater texels inside/outside those regions attribute the crater.
+  Presented close-up if hit: rim verdict.
+- Code lens: ea021310=320, f411b180=7168, ea6e0fda=704,
+  2ee4c9e7=23552, 50ff2b1f=20224.
+
+## Addendum 2026-12-11 (later 38): ea02 flat-interp theory DEAD (synthetic passes); bufcap54 blackout too destructive; bufcap55 grey force
+
+- Suspect: ea021310 reads attr0 via v_interp_mov (flat) while df5f VS
+  declares TEXCOORD0 linear (PSV0 interp PS=1 vs VS=2 - verified by
+  parsing dumped DXIL PSV0 rows). Synthetic GPU test
+  `flat_interp_mov_reads_provoking_vertex_on_metal_gpu` (shader_tests.rs,
+  SCREEN_TRIANGLE VS exporting pos as param0 + interp_mov PS) PASSES:
+  converter honors PS-side constant. Mismatch exonerated; test kept
+  as regression guard. (Param exp target = 32; 16 = clip.)
+- bufcap54 (ea02 exports blacked): all 3 attempts died ~195s (exit 3)
+  but dumps landed. MRT0 f10 dump t17_135 is 71% black -> ea021310
+  writes most of MRT0 and late (after d68f; dump race with next-frame
+  geometry also possible). Presented t17_90 broken/patchy (black
+  albedo wrecks lighting) - too destructive for rim verdict. MRT0 is
+  intrinsically noisy (hair stipple in normal dumps) - single-texel
+  dip detectors are useless there.
+- RUNNING bufcap55: ea021310 forced to constant grey albedo
+  (len=320;vforce:34:v2=3f800000 [B=0.5f];vforce:3c:v1=38003800
+  [packed RG=0.5,0.5]), warm cache, dumps 90s/15s. Image stays
+  coherent (grey albedo). Rim in presented close-up: gone -> ea02
+  values cause rim (audit its VB fetch/VS df5f translation next, NOT
+  interp); stays -> ea02 exonerated, next suspects are fullscreen
+  aa0 writers after d68f in record order (7bff638d, 2ee4c9e7,
+  50ff2b1f) or the lighting pass consuming MRT0.
+
+## Addendum 2026-12-11 (later 39): id-colour dump names MRT0 writers; 1dc0/524e boundary stipple; bufcap57 forces 1dc0
+
+- bufcap55 verdict MUDDY: ea02 grey -> presented still broken patchy
+  with same jaw blowout as black force (bufcap54). ea02 pattern
+  inconclusive for rim; deprioritised.
+- bufcap56 (DEBUG_PS=id): hash->RGB map built for 18829 containers
+  (9 collisions). MRT0 (853 f10, tonemap sqrt(v/(1+v)) inverted)
+  ev130 Lucia close-up: face interior = 1dc0a712eb424b5c (169,117,86),
+  background = 524e9cdefbf8108c (197,64,85), foliage/hair edge =
+  b4f3d1b2cad6e078 (42,164,51). 1dc0 AND 524e are FULLSCREEN (VS
+  6d94) deferred passes writing [Rgba16Float, R32Uint] MRT0+MRT1 -
+  MRT0 is a deferred accumulation buffer, not raw G-buffer. Jaw
+  boundary: stippled alternation 1dc0/524e/b4f3 at 1px level; 271
+  isolated 524e texels inside face bbox (dump race vs real mask
+  flicker undecided).
+- 1dc0 exports: mrt0 compr v4/v3 @3e5c (last writes v4 @3dcc mixlo,
+  v3 @3e30 mixhi), mrt1 v8 @3e64 (last write @3e50 and_or).
+  524e: mrt0 @3930 v4/v3, mrt1 @3938 v7. 7bff638d: mrt0 @5700
+  v12/v14 (writes @56b4/@56fc), mrt1 @5708 v5 (last @56f0).
+- RUNNING bufcap57: 1dc0 exports zeroed
+  (len=16192;vforce:3dcc:v4=0;vforce:3e30:v3=0;vforce:3e50:v8=0).
+  Verdicts: rim gone (face region black) -> 1dc0 edge values/mask;
+  rim persists -> 524e or downstream (7bff63/2ee4/50ff).
+
+## Addendum 2026-12-11 (later 40): bufcap57 verdict - 1dc0 exonerated for rim; bufcap58 forces 524e
+
+- bufcap57 (1dc0 exports zeroed, confirmed firing): Lucia fence
+  close-up (f10 dump t95_90) shows face DARKENED (1dc0 region zeroed,
+  shirt black patches) but the bright white jaw line PERSISTS,
+  brighter than the face. Rim writer != 1dc0a712. 1dc0 exonerated.
+- Note: fence/paper transition frames (washed rectangle + floating
+  scraps) appear in ALL captures incl. unforced phases - emulator
+  loading-transition artifact, not force effects. Ignore that phase.
+- RUNNING bufcap58: 524e9cde exports zeroed
+  (len=14848;vforce:38a0:v4=0;vforce:3904:v3=0;vforce:3924:v7=0;
+  v4 last write mixlo @38a0, v3 mixhi @3904, v7 and_or @3924).
+  Verdicts: jaw line gone -> 524e implicated (audit its sampler/mask
+  logic vs AIR); persists -> next 7bff638d (exports @5700/5708;
+  forces v12@56b4, v14@56fc, v5@56f0), then 2ee4/50ff.
+
+## Addendum 2026-12-11 (later 41): bufcap58 - 524e exonerated for jaw line; baseline bufcap59 running
+
+- bufcap58 (524e zeroed): presented fence close-up (plain t37_90)
+  still shows the bright white jaw/neck outline; phone scene dark
+  with blown hand highlights. 524e exonerated for the jaw line,
+  same as 1dc0 (bufcap57). OPEN QUESTION: is the white jaw line the
+  Bug A rim or legitimate backlit rim light (sun flare top-left in
+  the same frames)? It appears in every forced variant viewed.
+- RUNNING bufcap59: NO force (baseline presented fence reference +
+  MRT0). Compare jaw line pixel-for-pixel character vs forced
+  frames. If identical in normal -> line is legit lighting OR from
+  an untouched pass (7bff638d/2ee4/50ff/b4f3/35d7); next force
+  7bff638d (len=22528; v12@56b4, v14@56fc, v5@56f0 = 0).
+- Force spec for 7bff638d ready (exports mrt0 compr v12/v14 @5700,
+  mrt1 v5 @5708; last writes pkrtz v12@56b4, pkrtz v14@56fc,
+  and_or v5@56f0).
+
+## Addendum 2026-12-11 (later 42): baseline bufcap59 - jaw line identical unforced; forces continue to 7bff63
+
+- bufcap59 (no force): presented fence close-up (t46_90) shows the
+  SAME dark face + black-splotchy shirt + bright white jaw/neck
+  outline as bufcap57 (1dc0=0) and bufcap58 (524e=0). So those
+  features are not force artifacts; 1dc0/524e exonerated for the
+  jaw line (it does not depend on their exports).
+- Remaining MRT0-writing suspects: 7bff638d0e20d02e (22528B,
+  fullscreen, exports mrt0 compr v12/v14 @5700, mrt1 v5 @5708),
+  2ee4c9e79bbb4bfa (23552B), 50ff2b1f19c33d18 (20224B), geometry
+  b4f3d1b2 (foliage), 35d7ccf2 (blit), ea021310 (muddy verdicts).
+- RUNNING bufcap60: 7bff638d zeroed
+  (len=22528;vforce:56b4:v12=0;vforce:56fc:v14=0;vforce:56f0:v5=0).
+
+## Addendum 2026-12-11 (later 43): bufcap60 verdict - 7bff638d ZERO removes jaw rim; audit next
+
+- bufcap59 baseline presented confirms Bug A rim in normal frames:
+  phone scene white finger/phone edges, two-women frame orange jaw
+  outlines. (Fence-phase dark face/white jaw patch is also in
+  baseline - that phase is generally scruffy; use phone/face/women
+  frames for verdicts.)
+- bufcap60 (7bff638d exports zeroed): Lucia face close-up t75_105
+  has NO jaw rim outline (clean jaw, coherent image - 7bff63
+  contributes only a component, likely rim/specular term, not main
+  lighting). t69_120/t53_135: only broad sun/blind patches, no
+  continuous silhouette outline. Phone frame still blown (window
+  specular, or another contributor). 7bff638d IMPLICATED for rim.
+- Next: audit 7bff63 SP3 vs AIR (rig dump dxil): find edge-sensitive
+  term (fresnel/rim/depth-gather) feeding v12/v14/v5 exports
+  (@5700/@5708). 1dc0/524e template-siblings exonerated for rim.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
