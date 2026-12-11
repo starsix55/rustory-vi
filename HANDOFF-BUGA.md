@@ -847,6 +847,19 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
 - Fan constraint (user, 2026-12-11): avoid long game runs / heavy
   builds; offline analysis + tiny tests only (-j2, nice -n 19).
 
+## Addendum 2026-12-11 (later 23): rig slot95 fix prepared (compile-checked, not run)
+
+- bug_a_probe.rs (TEMP, stays uncommitted): new `tex_cov` R8Unorm
+  853x480 texture bound at s0 slot95 (was tex_zero_853_r8 constant 128);
+  bug_a_same_frame uploads tex_s0_95 dump if present in capture dir.
+  `cargo check --tests` clean. Not executed (fan constraint + capture
+  dirs wiped in restart; needs a fresh capture with slot95 dump).
+- Twin-aware vforce (force_val in paired.rs + hook) also in tree,
+  uncommitted TEMP with the rest of the peek/vforce harness.
+- Pending decisive tests when fan budget allows: (1) export-force rerun
+  (bufcap41 redo, NO_CACHE, twin fix) - rim in d68f exports or not;
+  (2) rig run with real slot95 (+124 if captured) vs game MRT dumps.
+
 ## Addendum 2026-12-11 (later 21): branch-force verdict; export-force running
 
 - bufcap40 (force:1f58=1, section 1f5c-2DD8 always skipped): jaw rim
