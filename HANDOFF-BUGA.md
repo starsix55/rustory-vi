@@ -898,6 +898,18 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
   check payload layout vs working entries 5023b (240B dumped OK)).
 
+## Addendum 2026-12-11 (later 27): rig diff incoherent yet; bufcap48 export-force retry running
+
+- Rig now dumps c0 tonemapped ppm (TEMP edit in bug_a_probe.rs).
+  Best match vs game MRT0 dumps: MAE 37.9 (t81_212) - rig inputs are
+  mixed-frame (latest-per-slot across attempts) + missing CBVs/buffers,
+  so diff hotspots not yet trustworthy. Rig fidelity needs: single-
+  batch file selection (match by mtime cluster), c173/c176 CBV views,
+  feed remaining s0 buffers via descriptor_map.
+- RUNNING bufcap48: export-force (twin-fixed, cache warm from bufcap47)
+  + TRACE_FLOW_DRAWS=1. Verdicts sought: rim in close-up? and consuming
+  pass hash from flow:draw lines targeting 3840x2160 fmt28 key.
+
 ## Addendum 2026-12-11 (later 26): bufcap44 export-force works, no close-up; consuming pass unnamed
 
 - bufcap44 (twin-fixed export force + TRACE_PRESENT): MRT0 dumps at
