@@ -1432,6 +1432,29 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (BUG_A_HASH env exists; bufcap46 feeds in buffers/). Bufcap63
   attempts all ~190s (exit 3 spawn flakiness continues).
 
+## Addendum 2026-12-11 (later 50): slot bindings identical across siblings; rig replay is the remaining route
+
+- Flow views (bufcap47 log): 7bff638d/1dc0/524e/d68f share the
+  IDENTICAL s0 slot->texture map (s0.46-113 fmt/size list equal).
+  Slot-binding guesses are consistent across the family; not the
+  differentiator.
+- Verified correct so far in 7bff63: normal decode chain (AIR
+  %248-315 vs SP3), SDWA WORD_1 pack, med3 formula, cmp_class_f16
+  (0x7c01 sNaN guard), sin turns semantics, NSA bracket coords
+  (synthetic), exec idiom forms (synthetics), ubyte cvts.
+- bufcap62 (2ee4=0): rim persists phone/women. bufcap63 (50ff=0):
+  face rim gone t55_105, other frames dark. All attempts ~190s.
+- Remaining route: rig replay of 7bff63 (BUG_A_HASH env exists in
+  bug_a_probe.rs) fed from bufcap46 (buffers/tex_s0_* +
+  descriptor_map.txt present), diff rig MRT0 vs game MRT0
+  (bufcap59 baseline f10, tonemap-inverted) per-pixel to localise
+  first divergence (param chain vs taps vs combine). Rig needs:
+  7bff63 slot feeds (s[64:71]=entry0x1240/32, s[72:79]=0xbc0/32,
+  s[80:87]=0x13c0/32, s[56:63]=0x920/32, s[48:55]=0x6c0/32,
+  s[40:47]=0x7a0/32, s[24:31]=0xf80/32 from descriptor_map),
+  CBV s[88:95] buffer, VS=make_vs (position-only PS inputs OK
+  for fullscreen deferred). Then fix + regression + verify.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
