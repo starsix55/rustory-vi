@@ -1354,6 +1354,43 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   bug_a_probe.rs (dump_7bff_dxil, dump_1dc0_524e_dxil,
   wave_of_deferred_family) to delete on cleanup.
 
+## Addendum 2026-12-11 (later 47): session consolidation - suspects narrowed to detail-template family
+
+- Force verdicts (presented, vs bufcap59 baseline which confirms
+  rim in normal phone/women/fence frames):
+  - 7bff638d zero -> face jaw rim GONE (bufcap60 t75_105), image coherent.
+  - 50ff2b1f zero -> face jaw rim GONE (bufcap63 t55_105), image darker
+    (50ff is main-light for its regions).
+  - 2ee4c9e7 zero -> rim persists in phone/women frames (bufcap62).
+  - 1dc0/524e/d68f/ea02/1642/dcd2: exonerated (see addenda 36-45).
+- Synthetics passing (shader_tests.rs): flat_interp_mov,
+  wave32 exec complement gate (cmp+saveexec and cmpx forms),
+  NSA bracket-coord sample. SDWA ubyte cvt lowering read-verified.
+  All deferred family containers wave32 (translator-assigned).
+- 7bff63 structure (wave32 SP3 in temp 7bff_w32.sp3): GGX-like
+  detail pass; LUT taps keyed by derived params (v80/v53 @4c08
+  [v80,v53], v102 @4ca0/@4cec, [v102,v22=1.0] @4cf4); param chain
+  via v137 (sqrt(1.1*v137-v137^2) @4908) fed by normal/position
+  decode @0118-0300 from G-buffer loads @00e8-0108; exec gates
+  @48f8 (s_and exec,s22) and @4c80 (s_and exec,vcc_lo ->
+  cbranch_execz 4E38). Diffs v122/v123/v7 -> mrt1 bit-pack,
+  colour -> mrt0 (@56b4/@56fc/@56f0 forces used in bufcap60).
+- Remaining suspects inside template: (a) tap param derivation
+  (v137/v80/v53/v102 chains from G-buffer samples), (b) slot
+  bindings s[64:71]/s[72:79]/s[80:87] (loads @0034-006c offsets
+  0xf80/0x7a0/0x6c0/0x920/0x1240/0xbc0/0x13c0 - verify against
+  flow views s0.46+ in bufcap47 log), (c) sampler words s[56:59]
+  (immediate sampler loads - clamp/point assumed).
+- Next steps: (1) AIR-vs-SP3 audit of normal/param decode
+  @0118-0300 + v137 chain in 7bff_air.txt (temp); (2) rig replay
+  7bff63 with bufcap46 feeds, diff MRT0 vs game same-frame;
+  (3) slot-binding check vs flow views. Fix + regression test +
+  screenshot verify on phone/fence/women frames.
+- Cleanup TODO (unchanged): TEMP peek/vforce in lower.rs/paired.rs,
+  glue dump hook, bug_a_probe.rs dump tests (dump_7bff_dxil,
+  dump_1dc0_524e_dxil, wave_of_deferred_family, dump_ea02_df5f_dxil,
+  dump_55a8_dxil), airdump.rs example. Keep the 4 new synthetics.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
