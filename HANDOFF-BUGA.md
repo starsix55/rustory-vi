@@ -898,6 +898,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
   check payload layout vs working entries 5023b (240B dumped OK)).
 
+## Addendum 2026-12-11 (later 30): rig 2ee4 runs clean-ish; composite still unnamed
+
+- Rig with BUG_A_HASH/K2 env overrides (TEMP): 2ee4 fed-all NaN=10px
+  (vs d68f 6639) but output saturated garbage (missing CBVs/buffers
+  dominate; same-frame coherence also off - latest-mtime mix across
+  attempts). Rig MRT comparison not yet trustworthy; needs c173/c176
+  views + full buffer feeding + single-batch selection.
+- Composite identification: present draws are plentiful (27,974 in
+  bufcap50) but last-before-present tally is sampling-skewed; ead8/7390
+  ruled out (vertex-color blit, no sampling). Dominant 4K writer
+  6324/35d7 is a frequent scene material PS, not composite. True final
+  pass still unnamed - needs per-frame sequence analysis on bufcap50
+  log (every=1): last 4K-target draw before each frame-presented line,
+  using 4K keys from frame-targets lines of the SAME run (that run had
+  TRACE_TARGETS off - rerun with both envs or correlate bufcap49 keys
+  by pipeline/key within run).
+- d68f exoneration stands (exports zeroed, rim persists). Remaining:
+  consuming composite OR sibling deferred passes (2ee4/50ff/0e5236 -
+  force their exports via len= vforce in game, or rig once faithful).
+
 ## Addendum 2026-12-11 (later 29): bufcap48 verdict - rim NOT in d68f; composite hunt via present trace
 
 - bufcap48 (export force, twin-fixed): close-up hit (t47_100, secs=100).
