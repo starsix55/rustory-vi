@@ -898,6 +898,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
   check payload layout vs working entries 5023b (240B dumped OK)).
 
+## Addendum 2026-12-11 (later 29): bufcap48 verdict - rim NOT in d68f; composite hunt via present trace
+
+- bufcap48 (export force, twin-fixed): close-up hit (t47_100, secs=100).
+  Jaw rim STILL PRESENT with d68f MRT0/MRT1 zeroed. d68f fully
+  exonerated (blur, downstream section, exports all force-tested).
+- Present-draw tracing (cap raised in glue.rs TEMP): many pipelines
+  draw to the 3840x2160 fmt28 target (scene draws at 4K internal res);
+  dominant sampled: 6324056596c421f9/35d7ccf2b9a07a53 (111 hits, single
+  SRV input - likely blit/composite), 55a8c45cedb69755/7ff23f10f25de78c
+  (CBV-only scene draw), ead8/7390 splash. Composite not yet named:
+  sampled every=50 missed per-frame sequencing.
+- RUNNING bufcap50: TRACE_PRESENT=1 (every present-target draw, cap
+  raised), 300s, no forces - name composite by last-4K-draw-per-present
+  sequence position. vforce is generic via `len=<codelen>;` clause
+  (debug_ps_matches) for when the pass is named.
+
 ## Addendum 2026-12-11 (later 28): exports zeroed, rim persists - bug is NOT in d68f
 
 - bufcap48 (export force, twin-fixed, cache from bufcap47): close-up hit
