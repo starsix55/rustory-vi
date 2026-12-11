@@ -898,6 +898,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
   check payload layout vs working entries 5023b (240B dumped OK)).
 
+## Addendum 2026-12-11 (later 28): exports zeroed, rim persists - bug is NOT in d68f
+
+- bufcap48 (export force, twin-fixed, cache from bufcap47): close-up hit
+  (t47_100, orange 0.37, secs=100). Jaw rim STILL PRESENT with v12/v14/v5
+  forced 0 at exp. Force verified active (MRT0 black frames in bufcap44;
+  hoodie darkening in bufcap48).
+- Verdict: d68f exonerated at blur, downstream section, and exports.
+  Rim is produced by a later pass writing the 3840x2160 fmt28 target
+  (draws=1/frame; presented 720p is a host copy of it), or by another
+  deferred pass (2ee4/50ff/0e5236... writing same MRTs in-frame).
+- Consuming pass unnamed: TRACE_PRESENT cap (12) eaten by splash draws;
+  flow:draw has no 3840-target lines (indirect/mesh/dropped path).
+  TEMP glue.rs edit: present-draw cap raised 12 -> 100000 (uncommitted);
+  next capture with BAREMETAL_TRACE_PRESENT=50 names it by elimination
+  (draws whose targets include the 4K key, every 50th).
+
 ## Addendum 2026-12-11 (later 27): rig diff incoherent yet; bufcap48 export-force retry running
 
 - Rig now dumps c0 tonemapped ppm (TEMP edit in bug_a_probe.rs).
