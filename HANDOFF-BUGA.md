@@ -1292,6 +1292,36 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   Rim texels vs face interior diff magnitudes localise
   inputs-vs-combine. (Negative diffs clip to 0 in f10 dumps.)
 
+## Addendum 2026-12-11 (later 45): peek inconclusive (MRT0 overwritten); remaining suspects narrowed
+
+- bufcap61 peek (7bff63 diffs v122/v123/v7 @5628/562c/5630 into MRT0
+  channels): MRT0 dumps at fence/phone moments mostly show OTHER
+  passes' content (later writers overwrite 7bff63's MRT0 before dump
+  readback - same race as bufcap44). Peek values visible only in
+  patches (peek_105 characters black = diffs<=0 there). Inconclusive.
+- Synthetic exonerations (all passing, shader_tests.rs):
+  flat_interp_mov (PS-side constant honoured), wave32 exec
+  complement gate (cmp+saveexec+andn2 form AND cmpx form, bands
+  exact), NSA bracket-coord sample (texel exact). Translator idiom
+  handling for these shapes is correct in isolation.
+- 7bff638d remains implicated by bufcap60 zero-force (face rim gone,
+  image coherent). Its detail taps use bracket coords [v80,v53],
+  [v102,v22], [v120,v110], [v59,v63] and v[102:103] contiguous -
+  NSA/contiguous both proven in synthetic. Remaining in-7bff63
+  suspects: tap coordinate computation upstream (v80/v53/v102/v22
+  derivations from PS inputs), sampler/lod regs (s[56:59] loads,
+  image_sample_l lod values), slot->texture binding guesses
+  (s[64:71]/s[72:79]/s[80:87] loads at head), or the vcc-gated
+  execz section @4c80 in its full paired context.
+- Untested: 2ee4c9e7 (23552B), 50ff2b1f (20224B) export forces.
+  Phone-frame blowout persisted under 7bff63 zero (bufcap60 t78_105)
+  - may be legit window specular or a second contributor.
+- Next steps: (1) force 2ee4/50ff exports (len=23552/20224; SP3 in
+  scratch, get export offsets via disasm); (2) audit 7bff63 AIR vs
+  SP3 for tap coords v102/v103 derivation + slot bindings vs flow
+  views in bufcap47 log; (3) rig replay of 7bff63 alone once CBV
+  feeding fixed.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
