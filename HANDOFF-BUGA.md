@@ -826,6 +826,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   95+110; 124 still missing - capture via glue default slots? hook
   dumps placed-resolvable slots; 95 resolved in bufcap24 via same hook).
 
+## Addendum 2026-12-11 (later 21): branch-force verdict; export-force running
+
+- bufcap40 (force:1f58=1, section 1f5c-2DD8 always skipped): jaw rim
+  STILL PRESENT in presented close-up (t62_80). Combined with bufcap37
+  (v41 forced constant): rim is produced either before 1f58 in d68f
+  (v101/v135 bilateral path, samples - audited clean in AIR but not
+  force-tested) or in the consuming pass. NOT the 1f5c section, NOT v41.
+- Server restart wiped opencode temp (all bufcap dirs gone; findings in
+  this file + pushed commits survive). bufcap40 frames re-viewed post-
+  restart from pruned set before wipe... (t62_80 viewed live).
+- RUNNING bufcap41: vforce export sources v12@6a10=0, v14@6a58=0,
+  v5@6a4c=0 (after their cvt_pkrtz/and_or writes, before exp mrt0/mrt1).
+  Rim gone -> rim is in d68f MRT0/MRT1 exports (then narrow channel:
+  v12 chain includes v177 fma at 69a4). Rim stays -> consuming pass
+  (identify via trace_draw for 3840x2160 target key in run log).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
