@@ -1470,6 +1470,28 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   Prime remaining suspects: v91/v137 upstream chains
   (@0cdc-0e78, @41f8) - AIR audit those spans next, or rig diff.
 
+## Addendum 2026-12-11 (later 52): rig replay recipe for 7bff63 (entries/formats measured)
+
+- 7bff63 descriptor entries (SP3 load offsets/32, formats from
+  bufcap47 flow views): 124 fmt41 R32F 853x480 (s[24:31]),
+  125 fmt28 853 (s[32:39]), 24 buffer (s[16:19]), 62 fmt83 128x128
+  (s[40:47] LUT), 54 fmt19 depth 853 (s[48:55]), 73 fmt29 853
+  (s[56:63]), 145 fmt62 1024x1624 (s[64:71]), 94 fmt28 853
+  (s[72:79]), 158 fmt28 853 (s[80:87]). Buffer entries: 4 (s[20:23]
+  @0x80), 42 (s[28:31] @0x540), 7 (s[32:35] @0xe0) + CBV s[88:95].
+- Capture for feeds: env BAREMETAL_DUMP_S0_SLOTS=124,125,62,54,73,
+  145,94,158 + BAREMETAL_DUMP_BUFFERS=<dir> (hook in glue.rs:2013;
+  env-form launch only - inline assignment broke run-native.sh
+  parsing in bufcap36). bufcap46 lacks 62/145 dumps (d68f slot set).
+- Rig adaptation: bind per-entry textures with correct Format/size
+  (Rig::new bind_tex by entry; add fields for 124 R32F, 62 fmt83
+  128px, 145 fmt62 1024x1624, 73 fmt29), upload tex_s0_<entry>
+  dumps, feed buffers via descriptor_map (7bff63 root base = same
+  heap snapshot as d68f at0 in same frame). First attempt with
+  d68f feeds only: saturated garbage (slot/format mismatch).
+- Then: diff rig MRT0 vs game MRT0 (bufcap59 f10 inverted) to
+  localise first divergence; peek in rig is crash-safe.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
