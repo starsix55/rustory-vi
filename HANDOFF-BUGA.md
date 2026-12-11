@@ -898,6 +898,24 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
   check payload layout vs working entries 5023b (240B dumped OK)).
 
+## Addendum 2026-12-11 (later 35): rig real-VS draw empties (VB layout)
+
+- ead8/7390 ruled out as composite (vertex-color blit, no sampling;
+  sequence tally was sampling artifact). 35d7 = textured scene PS
+  (single sample + f16 pack, no rim math). Composite still unnamed;
+  bufcap50 every=1 present draws exist for per-frame analysis with
+  keys from a TRACE_TARGETS run of same session (keys differ per run).
+- Rig BUG_A_REALVS=1 (real 6d94 VS + fullscreen VB at pool 0x380000):
+  draw produces all-zero output - guessed VB layout (stride/attr order
+  from VS signature locations 13/14) mismatches rig VB packing, or
+  root constants [k2,1,0,0] wrong for real pipeline. Needs pipeline
+  state from game capture (guessed pipeline name=vertex 6d94... pixel
+  d68f... in log) instead of rig guess_base.
+- d68f exoneration stands (forces). Bug in post-d68f processing:
+  other deferred passes (2ee4/50ff/0e5236...) or final composite.
+  Force-test those exports next (len= vforce generic) once named by
+  per-frame sequence analysis on a TRACE_TARGETS+TRACE_PRESENT log.
+
 ## Addendum 2026-12-11 (later 31): crater verified; depth smooth - v0 index math suspect
 
 - snap_flow_114 MRT0: cliff at (564,190)=123 -> (565,190)=16 VERIFIED
