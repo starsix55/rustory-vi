@@ -921,6 +921,28 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (compare vs SP3 143c-1478 op by op) + rig with real s0.4 buffer
   (rig already feeds entry at0+4 = 26624B - check content vs game).
 
+## Addendum 2026-12-11 (later 32): v0 index algebra verified; v2/v8 are VS varyings
+
+- AIR index chain (d68f_air.txt ~2558-2613) matches SP3 143c-1478
+  algebraically: AIR computes (2*ceil(h/16) + v8in)*ceil(w/16) + (v2>>4)
+  vs SP3 2*ceil(h/16)*ceil(w/16) + ceil(w/16)*v8in + (v2>>4) - equal by
+  distributivity. Width/height via saturating fptoui + readfirstlane
+  ballot/shuffle ✓. Buffer read via read_texture_buffer_1d at
+  idx+base(%490) ✓. Centre load coords (%18&65535, %21>>16) ✓.
+- v0 buffer = s0.4 typed buffer, 6656 floats (16x16-tiled layout,
+  2*ceil(853/16)*ceil(480/16)=6480<=6656) - NOT tex_s0_124 texture
+  (R32F 853x480, [-0.21,1] - likely bent/depth copy, different data).
+  Rig feeds s0.4 correctly from buf_*26624.bin via descriptor_map.
+- v1/v2/v8 at 143c are PS varyings (no writers in PS before 145c):
+  v1 = a16 packed pos, v2/v8 = tile coords from VS 6d947f878466d04f.
+  Python model needs VS varying definitions (dump VS AIR next).
+- Crater mechanism still open: index math correct + rig feeds correct
+  buffer, yet game crater exists. Candidates narrowed to: (a) VS
+  varying v2/v8 values wrong in our translation (tile coords), (b)
+  s24/s25 width/height constants wrong (CBV binding), (c) composite
+  pass amplifying correct MRT0 edge texel (export-force says rim not
+  in MRT0... but crater IS in MRT0 - two symptoms may differ).
+
 ## Addendum 2026-12-11 (later 30): rig 2ee4 runs clean-ish; composite still unnamed
 
 - Rig with BUG_A_HASH/K2 env overrides (TEMP): 2ee4 fed-all NaN=10px
