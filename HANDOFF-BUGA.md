@@ -1455,6 +1455,21 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   CBV s[88:95] buffer, VS=make_vs (position-only PS inputs OK
   for fullscreen deferred). Then fix + regression + verify.
 
+## Addendum 2026-12-11 (later 51): rig replay needs 7bff63-specific feeds (attempt = saturated garbage)
+
+- BUG_A_HASH=7bff638d rig run: output saturates at f16 clamp
+  (+-65504) - rig binds d68f slots (146/125/94/158/73/134/54...)
+  while 7bff63 loads entries 124/24/62/54/73/145/94/158
+  (offsets f80/300/7a0/1240/bc0/13c0/920/6c0 /32). Proper replay
+  needs: bind bufcap46 tex_s0_<entry> dumps at 7bff63's translator
+  t-indices, feed its CBV/buffer entries via descriptor_map
+  (7bff63 root base from flow log views), then diff rig MRT0 vs
+  game MRT0 (bufcap59 baseline, tonemap-inverted) per-pixel.
+- Everything else verified: decode, med3, cmp_class, sin turns,
+  NSA coords, exec idioms, slot maps identical across siblings.
+  Prime remaining suspects: v91/v137 upstream chains
+  (@0cdc-0e78, @41f8) - AIR audit those spans next, or rig diff.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
