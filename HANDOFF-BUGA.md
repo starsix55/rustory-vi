@@ -943,6 +943,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   pass amplifying correct MRT0 edge texel (export-force says rim not
   in MRT0... but crater IS in MRT0 - two symptoms may differ).
 
+## Addendum 2026-12-11 (later 33): VS 6d94 audit - position-only output, division standard
+
+- VS 6d947f878466d04f AIR (395 lines): fullscreen-triangle VS. Computes
+  x = vid % width, y = vid / width via reciprocal-multiply division
+  (magic 0x41EFFFFF) with two correction steps; samples 2 textures at
+  (x,y) for bit tests; outputs ONLY sv_position (x/y/z from texel
+  coords scaled by CBV floats, w=1). No varyings exported.
+- So PS inputs v1 (a16 packed pos), v2, v8 are translator PS-input
+  mappings derived from fragment position (SV_Position / builtins),
+  not VS varyings. Suspect area shifts to PS input mapping for
+  position-derived registers in wave32 mode (v1 packed a16 layout,
+  v2 = ?, v8 = ?): if v2/v8 (tile coords %147/%149 in AIR) are wrong
+  (e.g. swapped x/y or off-by-scale), index math reads wrong tile ->
+  wrong depC/class -> crater texels. Audit PS input lowering next
+  (lower.rs PS input setup for wave32: v1 a16 pack, v2, v8 sources).
+- Rig note: rig draws d68f with make_vs() trivial VS (not 6d94) - its
+  varyings differ from game pipeline -> rig PS inputs v1/v2/v8 wrong
+  regardless of textures. Rig fidelity needs real VS 6d94 draw.
+
 ## Addendum 2026-12-11 (later 30): rig 2ee4 runs clean-ish; composite still unnamed
 
 - Rig with BUG_A_HASH/K2 env overrides (TEMP): 2ee4 fed-all NaN=10px
