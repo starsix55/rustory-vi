@@ -878,6 +878,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   - check why missing: view dump gating), feed remaining s0 buffers via
   descriptor_map (extend fed-entry coverage), dump rig c0 to ppm and
   diff vs game MRT0 f10 at same secs (tonemap-invert).
+
+## Addendum 2026-12-11 (later 25): export-force works (twin fix); no close-up in bufcap44
+
+- bufcap44 (export force + twin fix + NO_CACHE): D68F_VFORCE x9, MRT0
+  dumps at secs 231/243 exactly black (force works in chosen mode);
+  later MRT0 dumps nonzero = other passes overwrite MRT0 in-frame.
+  Trajectory missed face close-up again (max orange 0.18) - rim verdict
+  still pending a lucky trajectory.
+- Rig vs bufcap46: tex-only NaN 0; fed-all NaN 6639. c173/c176 CBV view
+  dumps missing in hook (placed-record addr decode -> unmapped/zero-len
+  skip at glue.rs:1996); rig feeds them as zeros. Remaining suspects
+  for rig garbage: c173/c176 zeros + unfed s0 buffers (zero block).
+- bufcap46 done (3 attempts, last killed by agent SIGTERM after dumps
+  accumulated; buffers/ complete: descriptor_map, d68f_tables, tex_s0
+  incl 95/110/124). Rig bc path now bufcap46 (TEMP edit, uncommitted).
+- Next: (1) export-force retry until trajectory hits close-up (or
+  TRACE_FLOW_DRAWS capture to name consuming pass in same run);
+  (2) rig: fix hook view dump for placed CBVs (addr decode for kind2:
+  check payload layout vs working entries 5023b (240B dumped OK)).
 - Game captures stopped per fan constraint; bufcap46 attempt2 killed
   after dumps accumulated (buffers/ complete enough for rig).
 
