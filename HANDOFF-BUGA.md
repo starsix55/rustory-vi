@@ -2467,6 +2467,37 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   dim-conversion machinery for other shaders and only
   a verdict frame can prove it.
 
+## Addendum 2026-12-12 (94): verdict hunts exhausted for now; state summary
+
+- Verdict captures bufcap105-110: 5 misses + 1 empty
+  (capped-fps variant never presented - stuck compiling
+  pipelines whole run). Closest: bufcap105 t83_90
+  character behind fence, face black (transition).
+  Runs die ~155s (exit 3 / Metal stopping) before or
+  during the close-up window in most trajectories.
+  Retry advice: max-fps variant, dumps from 60s every
+  10s, expect ~1 in 3-4 trajectories to land a clean
+  face (prior hits: bufcap81 t61_105 rim present).
+- Capture infra: run_capture.sh / run_capture_capped.sh
+  in temp dir (ASLR retries, lockf, nice -n5).
+  hunt_face.py scores dumped frames by skin fraction.
+  Dumps need BAREMETAL_TRACE_TARGETS=1.
+- Rig: feeds regenerated (bufcap108), entry27 fed,
+  c173 still missing (TABLE-kind record i=5605, map
+  key=0; its 32304B buf file exists in the dump but is
+  unlinked). Rig output zero until c173 fed. Feeding
+  by size-match (_32304.bin) is the obvious next hack.
+- Everything else verified: kinds bitmask (add85/86),
+  dim conversion + resource subs (80/83), dynamic
+  attribution absolute + vd-consistent (88/89),
+  samplers immediate (90/92), full loop audit (93),
+  50ff provenance (93). TEMP traces all removed;
+  probes kept: cube-over-2d (ignored), buffer-sampler
+  (ignored, translator refuses - shape unused),
+  dynloop + tex3d (passing). Code uncommitted in the
+  dirty tree (~40 files WIP as before); HANDOFF pushed
+  through addendum 94.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
