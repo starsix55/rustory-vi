@@ -2034,6 +2034,51 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   carry other agents' uncommitted work; HANDOFF pushes
   via index trick as before.
 
+## Addendum 2026-12-12 (80): dim-conversion machinery landed (uncommitted); slot72 not a static mismatch
+
+- Landed in tree (uncommitted, tests green): (1) placed
+  Tex3d<->Tex2dArray alias-copy path (copies_into_placed_dim,
+  always-on; alias_copy_list mixed origin-z encoding; backend
+  fits_region 3D slice bound). Two regression tests pass.
+  (2) Bind-layer dim conversion: analyze_dxil records DXIL
+  kind per sampled handle (StageTextureIndex.kind + new
+  Binding.texture_dims (slot,offset,kind) via resolve_index);
+  bake (ReadScan::visit) notes wants; Title::dim_learn at
+  sync (begin_sync) builds converted copy (Layout::new of
+  cloned desc, LINEAR fallback when 3D layout invalid e.g.
+  SW_256B_D), registers alias-copy refresh via share_late,
+  writes entry + NativeHost dim_subs so mirror reapplies.
+  entry_resource: stamp resources, else decode record
+  (placed views have no stamp resource; absent stamp must
+  NOT early-return). Size gates: >2048 side/depth skipped
+  (5088-wide conversion crashed MTL descriptor validation).
+  Probe probe_tex3d_load_over_2darray_host passes.
+- In-game: conversions DO fire (fmt98 BC7 2048x1024 etc.
+  kind4 pairs logged) - real mismatches elsewhere fixed.
+  BUT slot72 (fmt10 128x128x7 object) is NOT among 7bff63's
+  statically resolved kind4 handles: resolved are (1,10)=
+  fmt42 107x60 Tex3d and (0,139)=fmt34 64x64 Tex3d, both
+  already correct dim. Slot72's range handle is unresolved/
+  dynamic (kind2/kind5 loop handles) - mismatch theory for
+  slot72 UNPROVEN. Rim persists in bufcap81 face frame and
+  transition frames; no clean verdict frame since.
+- All TEMPBUG traces removed 2026-12-12. bug_a_probe.rs
+  gained BUG_A_S72 env rig switch + bug_a_dims_probe/
+  bug_a_layout_probe TEMP tests (delete with rig cleanup).
+- NOT committed: tree has ~40 modified files of accumulated
+  WIP (msc library-key test currently FAILING from TEMP
+  msc.rs changes - do not commit wholesale). Cleanup step
+  must: remove TEMP probes (lower.rs peek/vforce, glue.rs
+  dump hook, bug_a_probe.rs), fix/revert msc.rs TEMP, then
+  commit dim-conversion files (textures.rs, host.rs,
+  list.rs, title.rs, bake.rs, packet_prep_bake.rs,
+  list_local.rs, gfx.rs, tests).
+- Next for rim: AIR audit 7bff63 loop body @1ce4+ and
+  v137 chain @41f8 (unresolved dynamic handles inside loop:
+  entry145 load, cube taps); dynamic-index dim learning via
+  bake runtime resolution if a mismatch shows there; face
+  close-up verdict capture (trajectory ~50%).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
