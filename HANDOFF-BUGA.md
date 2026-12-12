@@ -2407,6 +2407,32 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   not on shader behaviour.
 - Loop audit continues @3d00+ (see next addendum).
 
+## Addendum 2026-12-12 (92): sampler provenance settled - all taps immediate; buffer-loaded sampler refused (unused)
+
+- Write-trace of s56:59 in 7bff63 SP3: @0a44 buffer load
+  result is DEAD - @0c34 rebuilds s56:59 inline
+  (movk/bfm/mov_b64 immediate sampler) before any tap
+  reads it. Cube taps likewise rebuild s52:55 inline
+  (@29b0/@2cb8/@2ec8/@33c4). Every tap sampler in the
+  loop is an immediate sampler, handled correctly.
+- Synthetic probe_buffer_loaded_sampler (kept, ignored):
+  sampler words round-tripped through a buffer are
+  REFUSED by the translator ("a descriptor neither
+  loaded nor built" at image_sample). The shape never
+  feeds a tap in 7bff63, so this does not affect the
+  game. (First version also tripped "descriptor changed
+  after loading" via a register overlap in the synthetic
+  itself - fixed allocation, refusal remained the
+  buffer-sampler classification.)
+- Loop audit @2f00-2f90, @34c0-35c0, @3d00-3e40 read:
+  dynamic 2D taps @3d9c/@3e2c/@3e34 use the same two
+  light-record index fields (s95/s75) as cube taps,
+  inline samplers (@3d60 build for @3d9c). Values are
+  standard fma/mix/pack idioms throughout.
+- Remaining for rim: loop accumulation @3e40-4bd8
+  (exports/exit) audit, verdict capture (4 misses;
+  retry when convenient), rig c173 feed (add85/91).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
