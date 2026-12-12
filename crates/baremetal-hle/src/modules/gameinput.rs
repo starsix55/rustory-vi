@@ -597,17 +597,43 @@ const HELD: Duration = Duration::from_millis(200);
 /// 0.2 s that long after input starts, with or without focus. A key is a
 /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
 /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-/// `BAREMETAL_KEYS_FILE=<path>` adds live keys for a headless run: each line
-/// appended to that file while the game runs (one key name) is held 0.2 s from
-/// when the host reads it ([`LiveKeys`]).
+/// `<seconds>+<hold-seconds>:<key>` holds for that long instead - the
+/// scripted-camera form (#282): `IJKL` drive the right stick in the
+/// fallback pad map, so e.g. `40+3:L,43+2:I` turns the camera right for
+/// 3 s then up for 2 s. `BAREMETAL_KEYS_FILE=<path>` adds live keys for a
+/// headless run: each line appended to that file while the game runs (one
+/// key name) is held 0.2 s from when the host reads it ([`LiveKeys`]).
+#[cfg(any(not(windows), feature = "diagnostics"))]
+fn parse_key_entry(entry: &str) -> Option<(Duration, Duration, u8)> {
+    let (at, key) = entry.split_once(':')?;
+    let (start, dur) = match at.split_once('+') {
+        Some((s, d)) => (
+            s,
+            Some(Duration::try_from_secs_f64(d.trim().parse().ok()?).ok()?),
+        ),
+        None => (at, None),
+    };
+    Some((
+        Duration::try_from_secs_f64(start.trim().parse().ok()?).ok()?,
+        dur.unwrap_or(HELD),
+        key_named(key)?,
+    ))
+}
+
+/// The scripted keys held `elapsed` after input starts.
+#[cfg(any(not(windows), feature = "diagnostics"))]
+fn scripted_held(list: &[(Duration, Duration, u8)], elapsed: Duration) -> Vec<u8> {
+    list.iter()
+        .filter(|&&(at, dur, _)| (at..at + dur).contains(&elapsed))
+        .map(|&(_, _, vk)| vk)
+        .collect()
+}
+
 #[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
-    static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
+    static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
         let list = baremetal_core::switches::KEYS.var().unwrap_or_default();
-        let keys = list.split(',').filter_map(|entry| {
-            let (at, key) = entry.split_once(':')?;
-            Some((Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?, key_named(key)?))
-        });
+        let keys = list.split(',').filter_map(parse_key_entry);
         (Instant::now(), keys.collect())
     });
     static LIVE: LazyLock<Option<std::sync::Mutex<LiveKeys>>> = LazyLock::new(|| {
@@ -615,7 +641,7 @@ fn scripted() -> Vec<u8> {
     });
     let (start, keys) = &*SCRIPT;
     let now = start.elapsed();
-    let mut held: Vec<u8> = keys.iter().filter(|&&(at, _)| (at..at + HELD).contains(&now)).map(|&(_, vk)| vk).collect();
+    let mut held: Vec<u8> = scripted_held(keys, now);
     if let Some(live) = &*LIVE {
         held.extend(live.lock().unwrap_or_else(|e| e.into_inner()).held(Instant::now()));
     }
@@ -1708,6 +1734,31 @@ mod tests {
         assert!(live.held(t2 + Duration::from_millis(400)).is_empty());
         assert_eq!(key_named(" q "), Some(b'Q'));
         assert_eq!(key_named("Escape"), None);
+    }
+
+    /// #282: `<at>+<dur>:<key>` holds for `dur` (scripted camera moves via
+    /// IJKL right-stick keys); the plain form keeps the 0.2 s tap.
+    #[test]
+    fn scripted_key_entries_support_sustained_holds() {
+        assert_eq!(
+            parse_key_entry("35:Enter"),
+            Some((Duration::from_secs(35), HELD, 0x0D))
+        );
+        assert_eq!(
+            parse_key_entry("40+3:L"),
+            Some((Duration::from_secs(40), Duration::from_secs(3), b'L'))
+        );
+        assert_eq!(parse_key_entry("40+nope:L"), None);
+        assert_eq!(parse_key_entry("40:"), None);
+        let list: Vec<(Duration, Duration, u8)> = ["35:Enter", "40+3:L", "43+2:I"]
+            .iter()
+            .filter_map(|e| parse_key_entry(e))
+            .collect();
+        assert_eq!(scripted_held(&list, Duration::from_secs(35)), [0x0D]);
+        assert!(scripted_held(&list, Duration::from_secs_f64(35.3)).is_empty());
+        assert_eq!(scripted_held(&list, Duration::from_secs_f64(41.5)), [b'L']);
+        assert_eq!(scripted_held(&list, Duration::from_secs_f64(44.0)), [b'I'], "L released at 43 s, I held until 45 s");
+        assert!(scripted_held(&list, Duration::from_secs(46)).is_empty());
     }
     use baremetal_pe::ImportSymbol;
 

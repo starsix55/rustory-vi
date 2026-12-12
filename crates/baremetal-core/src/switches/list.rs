@@ -162,7 +162,7 @@ super::switches! {
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
     KEYS: List = "unset", Hle, Stable, Value,
-        "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
+        "Scripted input: <seconds>:<key>,... holds each key 0.2 s; <seconds>+<hold>:<key> longer (IJKL camera)";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
         "File path: each key name appended while the title runs is held 0.2 s (live input for headless runs)";
     MUTE: Bool = "off", Hle, Stable, Number,

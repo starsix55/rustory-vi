@@ -114,7 +114,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_GUESS_DSP` | bool | off | set | experimental | Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent |
 | `BAREMETAL_HANDLES_RWLOCK` | bool | on | number | kill switch | Use a shared read lock for HLE handle table lookups (0 forces exclusive write lock) |
 | `BAREMETAL_INPUT_LATCH` | bool | off | value | experimental | Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off |
-| `BAREMETAL_KEYS` | list | unset | value | stable | Scripted input: &lt;seconds&gt;:&lt;key&gt;,... holds each key 0.2 s at that time after input starts |
+| `BAREMETAL_KEYS` | list | unset | value | stable | Scripted input: &lt;seconds&gt;:&lt;key&gt;,... holds each key 0.2 s; &lt;seconds&gt;+&lt;hold&gt;:&lt;key&gt; longer (IJKL camera) |
 | `BAREMETAL_KEYS_FILE` | string | unset | value | stable | File path: each key name appended while the title runs is held 0.2 s (live input for headless runs) |
 | `BAREMETAL_MUTE` | bool | off | number | stable | Plays no sound: the title's audio is mixed at the device clock and dropped, as with no audio device |
 | `BAREMETAL_READ_CACHE` | string | unset | value | experimental | &lt;dir&gt;:&lt;prefix&gt;: keeps 64 KiB DirectStorage read blocks of files under &lt;prefix&gt; in &lt;dir&gt; across runs |
