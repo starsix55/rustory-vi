@@ -27,13 +27,15 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// What `BAREMETAL_DESC_SITES` holds: `1` on, `check` for the always-scan
-    /// comparison, anything else off (a warning the switch registry gives).
+    /// What `BAREMETAL_DESC_SITES` holds: unset or `1`/`on` is on (the
+    /// default since the #536 live-bench flip), `check` for the always-scan
+    /// comparison, `0`/`off` (and anything else) off.
     pub fn from_switch() -> Self {
         match baremetal_core::switches::DESC_SITES.var().as_deref() {
-            Ok("1") => Self::On,
             Ok("check") => Self::Check,
-            _ => Self::Off,
+            Ok("0" | "off") => Self::Off,
+            Ok(_) => Self::On,
+            Err(_) => Self::On,
         }
     }
 

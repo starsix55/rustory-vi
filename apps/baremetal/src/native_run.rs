@@ -425,7 +425,7 @@ pub fn run(
             println!("patches below  apply to lifted code only if the lift was made with examples/lift_input");
             let armed = if matches!(
                 baremetal_core::switches::DESC_SITES.var().as_deref(),
-                Ok("1") | Ok("check")
+                Ok("1" | "on" | "check") | Err(_)
             ) {
                 match known.and_then(|b| b.descriptor_sites) {
                     Some(map) => match crate::native_arch::install_desc_sites(map.stores.len()) {

@@ -2848,6 +2848,27 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   driven (serial stamps, in-flight uploads, archive
   warmth), not map order; that is M2 territory.
 
+## Addendum 2026-12-12 (107): #536 flipped - DESC_SITES on by default
+
+- A/B (bench-local warm, 280s each, same commit): off =
+  median 6.7 fps, wall 143.8ms, lock_held 122.5ms,
+  remirror 26.6ms, refused 88, no-pipeline 1.9%. On =
+  median 6.5 fps, wall 131.6ms, lock_held 110.1ms,
+  remirror 23.6ms, refused 89, no-pipeline 2.1%.
+  Fps within noise (on-run had ~3.6GiB more swap);
+  host-side medians consistently better with sites on.
+  No correctness regression (refused/no-pipeline same).
+- Flip: Mode::from_switch now maps unset/`1`/`on` to On
+  (`0`/`off` off, `check` unchanged); native_run install
+  gate matches (`Ok("1"|"on"|"check") | Err(_)`); registry
+  default "1", status Stable. Lifts without a site map
+  still degrade safely (armed=false, scan path).
+- Verified live: rebuilt binary, lifted run with no env
+  var logs "desc sites 32 stores + 3 bulk imports
+  announce writes (lifted)" (bufcap119 log).
+  switches tests 8 passed, gpu desc_sites tests 5 passed,
+  policy ok, app builds.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

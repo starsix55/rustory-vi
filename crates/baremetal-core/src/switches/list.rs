@@ -277,8 +277,8 @@ super::switches! {
         "0 restores the old sparse per-entry heap state, quick buffer mirrors and Metal ownership slab";
     DESCRIPTOR_BATCH_SYNC: Enum = "on", Gpu, Stable, Value,
         "Batches raw writes within each ordered table (0/off disables; check audits sync; #537)";
-    DESC_SITES: Enum = "off", Gpu, Experimental, Value,
-        "1: descriptor writes announce themselves from instrumented title store sites; check also rescans and counts (#536)";
+    DESC_SITES: Enum = "1", Gpu, Stable, Value,
+        "1 (default): descriptor writes announce themselves from instrumented store sites; check also rescans and counts (#536)";
     DEPTH_TWIN_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: limits writable depth twins to mip 0 and identity shader mappings (#528, expires 7 days after merge)";
     DEPTH_TWINS: Bool = "on", Gpu, KillSwitch, UnlessZero,
