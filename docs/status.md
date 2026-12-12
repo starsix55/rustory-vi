@@ -58,3 +58,18 @@ Follow-up fixes on `--lifted` (`lifted-opt-pgo`, `--console series-s`, `--max-fp
 | unknown | house | headless | 4.9 | 4.5 | 213.5 | 86 | 14303 (1.8%) | 0 | time limit | 15822 MB |
 
 Last-300-traced-frame medians: `wall=178.65 ms`, `cpu_union=151.50 ms`, `gpu_union=61.00 ms`, `lock_held=147.60 ms`, `execute=87.15 ms`, `prep_sync_tables=34.75 ms`, `remirror=34.30 ms`, `texture_bake=28.65 ms`, `hold_submit=59.60 ms`. Slower than the 2026-12-10 warm-archive section above, consistent with cold archives + swap pressure rather than a code regression; re-run warm before comparing. Rosetta `bench.sh house` on the same day never presented (cold x86 archives, 0 frames in 280 s x3) - the lifted bench-local path is the practical harness on this machine.
+
+## Warm baseline refresh, three scenes (2026-12-12 evening)
+
+House/prologue rows via `bench.sh --rows` on lifted logs (commit `3fd3d4b5` in both logs' headers; the earlier cold row above read `unknown` because that binary predated the commit stamp):
+
+| commit | scene | mode | median fps | p10 fps | seconds to world | refused programs | draws without a pipeline | GPU errors | ended | peak memory |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 3fd3d4b5 | house | headless | 4.5 | 4.0 | 97.5 | 87 | 24320 (2.1%) | 0 | watchdog/kill line | 15652 MB |
+| 3fd3d4b5 | prologue | headless | 30.0 | 29.7 | 212.6 | 0 | 0 (0.0%) | 0 | time limit | 7478 MB |
+
+House: `bench-local.sh --force --seconds 280` attempt 2 (attempt 1 died on the lifted ASLR attach flake, 0 frames). Warm archives this time: world at 97.5 s vs 213.5 s cold above. Traced medians: `wall=164.00 ms`, `cpu_union=141.10 ms`, `gpu_union=46.50 ms`, `lock_held=141.00 ms`, `execute=88.45 ms`. Still well below the 2026-12-10 warm section (8-10 fps world blocks, wall 93.7 ms): swap was ~7 GiB used at start (forced run), so treat as a lower bound, not a regression signal. Refused count (87) is in the same range as every baseline since Nov (86-90).
+
+Prologue: fresh-save profile (`~/leonida-local/bench-profiles/prologue`, storage only + empty saves), lifted capture 300 s. Caveat: the 30.0 fps median is the menu/title 30 fps cap, not world fps - the draw-count "world" threshold crossed at 212.6 s during the title/loading sequence, so this row measures boot-to-title throughput (0 refused, peak 7478 MB), not world performance. A prologue *interior* world row needs a longer timeline or a later save checkpoint.
+
+Character close-up picture score: no comparable frame in the 2026-12-12 evening capture (bufcap117 timeline reached only title cards by 183 s under dump overhead; best skin-score frames are title art). Reference frame stays at `bench-profiles/closeup/reference.ppm` (bufcap114 t72_134); score future close-up frames with `picture-score.py --mask skin` when the timeline lands one.

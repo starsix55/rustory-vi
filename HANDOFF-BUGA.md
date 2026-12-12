@@ -2728,6 +2728,43 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   closed; any remaining flakes are not reproduced by
   two full CI-suite runs on this machine.
 
+## Addendum 2026-12-12 (103): warm baselines + prologue row; close-up scoring still timeline-blocked
+
+- House warm bench-local (280s, --force, swap ~7GiB):
+  median 4.5 fps, p10 4.0, world 97.5s (vs 213.5s cold),
+  refused 87, no-pipeline 2.1%, peak 15652MB, ended
+  watchdog/kill line. Traced: wall 164.0ms,
+  lock_held 141.0ms. Below Dec-10 warm section - swap
+  pressure, not a regression signal. Rosetta bench.sh
+  remains cold-cache-bound (0 presents in 280s x3);
+  bench-local (lifted) is the practical harness here.
+  ASLR attach flake killed attempt 1 (0 frames);
+  attempt 2 succeeded - wrap bench-local in retries.
+- Prologue scene row: fresh-save profile boots to
+  title/loading and presents (bufcap115 artwork,
+  frames at 45/105/120/150s). bench.sh --rows gives
+  median 30.0 (menu cap, NOT world fps), world
+  threshold crossed 212.6s during title sequence,
+  refused 0, peak 7478MB. Useful as boot-throughput
+  baseline only; interior world row needs longer
+  timeline or later checkpoint.
+- Close-up picture scoring: bufcap117 (dumps every 2s
+  from 120s) never reached the close-up in-window
+  (dump overhead stretches the attract timeline;
+  183s frame is the "EL DESTINO EXTIENDE" title card,
+  skin-metric false positive). Whole-frame SSIM vs
+  bufcap114 reference at 134s was therefore meaningless
+  (0.58 on a grey fade, 0.58 on the title card). The
+  scorer itself is verified (self=1.0, unrelated=0.32).
+  To score: capture without dump overhead until the
+  close-up window (~134s at light load), then dump.
+- status.md gained the warm rows section (this commit).
+  M0 exit criteria status: bench rows on house +
+  prologue exist; character close-up picture score and
+  3-night nightly remain open (machine/cron), #297
+  fuzzer and #282 camera scripting remain open,
+  #148 root-caused+fixed (addendum 102), #492 done.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
