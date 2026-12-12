@@ -2079,6 +2079,43 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   bake runtime resolution if a mismatch shows there; face
   close-up verdict capture (trajectory ~50%).
 
+## Addendum 2026-12-12 (81): slot72 theory revised; loop audit from SP3 (AIR regen blocked)
+
+- In-game traces (bufcap89-94): dim_learn conversion fires
+  for real mismatches (fmt98 BC7 Tex2d->Tex3d etc.), but
+  7bff63's only statically resolved kind4 sampled textures
+  are (1,10)=fmt42 107x60 Tex3d and (0,139)=fmt34 64x64
+  Tex3d - BOTH already correct dimension. Slot72's range
+  handle is unresolved/dynamic (kind2 x4, kind5 x4 loop
+  handles, ids 7578+ in scan dump); slot72 (fmt10 128x128x7
+  Tex2dArray object) most likely read via a dynamic handle.
+  Offline Binding::of(7bff PS): texture_dims 34 entries,
+  texture_indices EMPTY, unbounded=true.
+- Materialize chain bugs found+fixed en route:
+  entry_resource early-returned None when no mirror stamp
+  (now decode fallback always tried); dim_learn info for
+  placed descriptors with no Title entry now built via
+  entry_placed_info + copy_source_at; Layout::new rejects
+  Tex3d+SW_256B_D (slot72 swizzle 0x2) -> LINEAR fallback
+  layout for converted copy (alias copies fill texel-wise);
+  >2048-side conversions gated (Metal validation abort).
+- Clamp verified: dx.op.unary opcode 7 = Saturate (dxc
+  check in emit/mod.rs tests); v137 chain @41f8 clamped
+  FMAs fine. Loop body @1ce4-1d80 re-read: light loads,
+  ubyte3 (synthetic-verified), smooth accumulation idioms
+  consistent with translator.
+- AIR regen blocked: brew llvm-dis 23 rejects both AIR
+  bitcode (carved from MSC metallib at MTLB section) and
+  translator DXIL bitcode ("i8 must be 8-bit aligned").
+  Prior 7bff_air.txt lost in temp wipe. Audit loop body
+  from SP3 vs translator source instead.
+- Next: dynamic-handle dims (bake runtime resolution of
+  loop handles -> wants by resource; cube kind5 entries
+  suspect), loop-body value audit @1ce4+ from SP3, then
+  face-frame verdict capture. TEMP traces all removed;
+  bug_a_probe gained bug_a_dims_probe/bug_a_layout_probe
+  + DXIL dump write (delete with rig cleanup).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
