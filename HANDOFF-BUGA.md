@@ -1820,6 +1820,24 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   with aliasing views. Force evidence (7bff63/50ff zero -> rim
   gone) unchanged.
 
+## Addendum 2026-12-11 (later 70): host placed-view aliasing for slot72 is prime remaining suspect
+
+- Slot72 registry info (bufcap68 log): format=10 w=128 h=128
+  layers=7 dim=Tex2d (host object), but 7bff63 loads it as
+  Texture3D (SQ_RSRC_IMG_3D, z=tile counter). Title memory is
+  shared via placed views (textures.rs alias_copy_list /
+  placed_view): the 3D view is a different host texture over
+  the same title memory. If alias copies/conversion between
+  the 7-layer array object and the 3D view are wrong (slice
+  mapping, pitch, or stale sync), 7bff63 reads wrong tile
+  ranges/light data -> rim, while d68f (array view) is fine.
+- Translator side fully cleared (synthetics + AIR audits,
+  addenda 36-69). In-game forces: 7bff63/50ff zero -> rim gone.
+- Next: audit placed-view creation/sync for slot72 + entry145
+  (textures.rs placed_view/alias_copy_list, title.rs texture
+  resolution by dim); check game log for slot72 view sizes;
+  rig with aliasing views (same memory, two dims).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
