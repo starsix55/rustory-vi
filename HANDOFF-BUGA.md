@@ -2352,6 +2352,34 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   over_2d_host stays #[ignore]d as host-behaviour
   reference (cube over 1-layer 2D reads zero here).
 
+## Addendum 2026-12-12 (90): sampler audit clean; loop chunk @2c48-2f00 clean
+
+- Dynamic index base settled (bufcap102/104 TEMP trace,
+  removed after use): s14 = heap START, indices are
+  absolute. vd9 targets are always layers=6, vd4 always
+  layers=1 (574 records logged). Binding correct.
+- Sampler audit: the +0x70 group loaded @2320 is light
+  data (packed f16 colours), NOT sampler state. Cube
+  taps' sampler s52:55 is an IMMEDIATE sampler built
+  inline (@29b0 movk/bfm/mov_b64, rebuilt @2cb8/@2ec8
+  with a different literal) - Source::Constant ->
+  static sampler, correct by construction. PS has 5
+  static samplers (Binding probe). No sampler refusals
+  or warnings in game logs.
+- Loop chunk @2c48-2f00 read: cube taps 2 (dynamic
+  desc @2c80, index s75 from light record) and 3
+  (same desc, accumulated direction), fmaak with lit
+  1.5 (lowered as fma with literal operand), f16x2
+  packing via v_lshrrev_b64, light-type branch @2e10.
+  All standard idioms; nothing anomalous found.
+- TEMP traces all removed (bake.rs light27, list.rs
+  SAMPKIND14, bug_a_probe SAMPLERS print). Suites:
+  dims probe + dynloop + tex3d probe pass, cube-over-2d
+  probe ignored (2 passed, 1 ignored).
+- Remaining: loop accumulation @2f00-4bd8 value audit,
+  then face verdict capture. Prime suspect narrowing
+  continues to loop-carried values / downstream.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
