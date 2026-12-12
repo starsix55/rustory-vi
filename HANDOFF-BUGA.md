@@ -1838,6 +1838,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   resolution by dim); check game log for slot72 view sizes;
   rig with aliasing views (same memory, two dims).
 
+## Addendum 2026-12-11 (later 71): host binding audit pointers (slot72 dim mismatch)
+
+- Slot72 heap record (bufcap68 descriptor_map entry 328152):
+  kind0 resource -> object 0x20001cd5b40 (registry: fmt10
+  128x128 layers=7 dim=Tex2d). 7bff63 DXIL declares Texture3D.
+  View creation: descriptors.rs texture_view (463+) decodes
+  dim from descriptor d[1] (TEXTURE_3D -> ViewDim::D3 @519);
+  gfx.rs view creation (~2400) errors on D3 view over 2DArray
+  source - binding path for guessed pipelines (root_views ->
+  texture_of) may bypass descriptor views entirely and bind
+  the 2DArray object into a Texture3D slot (Metal mismatch =
+  undefined/zero reads) or refuse silently to a dummy.
+- Entry145: record kind0 -> object 0x200985c6e00, registry
+  fmt62 1024x1624 (2D), shader loads dim SQ_RSRC_IMG_3D.
+- Next: trace slot72/145 binding in game log (root_views lines
+  for 7bff63 draw in bufcap47 show s0.72/s0.145 views with dims);
+  check gfx.rs arg-buffer texture set for dim conversion;
+  textures.rs placed_view/alias_copy_list for 3D-over-array.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
