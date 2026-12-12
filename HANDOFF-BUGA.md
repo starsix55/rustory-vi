@@ -2284,6 +2284,74 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   nibble unpack, div/mod idioms, cmp_class): standard
   shapes, already covered idioms, nothing suspicious.
 
+## Addendum 2026-12-12 (88): bufcap98/99 runtime attribution attempts; TEMP light27 trace in bake
+
+- bufcap98 (BAREMETAL_TRACE_HEAP_DRAWS=7bff638d): 82 named
+  draws traced. Scanned buffers are table CBVs
+  t0.171-180 (<=4096B) and sbufs (<=512B); the light
+  buffer (entry27 SRV, far larger) is never scanned, so
+  no cube-index candidates appear at record+0x30
+  offsets. Hundreds of false-positive candidates from
+  raw word scans (values naming unrelated records).
+- bufcap99 (buffer dumps, no skip): entry27's descriptor
+  record is an inline PLACED view, addr 0x7118201800
+  (that run); dump view_s0_50263_7118201800_4194304.bin.
+  512B record rhythm visible at +0x70 (packed constants
+  repeat), but +0x30 is 0 for records 0-14 and sparse
+  nonzero later (99142, 61623, 81103, 50092, 63073,
+  105678...; 148 distinct values over the full 4MiB
+  pool dump - mostly stale pool). Relative (at+idx)
+  targets exist in descriptor_map (absolute do not);
+  decoded kinds are MIXED (TABLE i=4 for 99142,
+  CONSTANT for 61623/50092, PLACED for 81103/63073/
+  105678) - no clean "per-light cube texture" answer,
+  and several buffers (14336B @0x71185b0000 etc.) hold
+  small ints at +0x30 (7..49). Entry27 may not be the
+  buffer s52:55 points to at loop time (it is rewritten
+  by loads @1878/@2320).
+- Added TEMP trace in bake.rs trace_heap_draws (remove
+  with probes): for 7bff63 named draws, reads entry27
+  buffer first 4096B, resolves record+0x30 indices
+  through the draw's slot-0 table, logs texture info
+  ("TEMPBUG light27 cube idx"). bufcap100 capture
+  launched with it; result pending at this writing.
+- Capture infra note: lifted attach flakes on ASLR
+  base mismatch ~half the time; run_capture.sh wrapper
+  (temp dir) retries up to 5x. Dump hooks need
+  BAREMETAL_TRACE_TARGETS=1 or dump_targets never fires.
+
+## Addendum 2026-12-12 (89): dynamic attribution RESOLVED - absolute indices, vd9/vd4 all consistent; cube binding correct
+
+- TEMP trace in bake.rs trace_heap_draws (added bufcap100,
+  refined 101-104, REMOVED after use): for 7bff63 named
+  draws, read entry27 buffer (192KiB, 512B records),
+  resolve record+0x30 indices (SP3 @2318/@238c/@2c08)
+  both ways and log target texture + SRV view dim.
+- Result: indices are ABSOLUTE heap indices (dynamic
+  base s14 = heap start, not table base): 1665/1665
+  abs hits are textures, rel hits mostly non-textures.
+  Targets are placed BC7 square textures. View dims:
+  vd9 (TEXTURE_CUBE) always over layers=6 resources,
+  vd4 (TEXTURE_2D) always over layers=1. No mismatches
+  in 574 logged draws' worth of records.
+- Conclusion: per-light dynamic descriptors (both the
+  cube taps @2c4c+ via @2c08 and the 2D taps via @27ec)
+  bind CORRECTLY by descriptor in our build. The
+  cube-over-2D zero-read probe scenario does not occur
+  for 7bff63 in game. Static entry100 (fmt35 127x128
+  Tex2d) serves only static 2D taps and is correctly
+  dimensioned there too.
+- Remaining rim suspects narrowed to: loop-body values
+  @1ce4+ (accumulation/downstream), per-light SAMPLER
+  handling (sampler loaded from light buffer @2320
+  +0x70 for cube taps; @1a2c +0x110 for others), and
+  the dynamic-descriptor VALUE path in the translator
+  (dynloop synthetic passes, but with table base; the
+  s14 heap-base path is exercised only here).
+- TEMP trace removed from bake.rs. probe_cube_sample_
+  over_2d_host stays #[ignore]d as host-behaviour
+  reference (cube over 1-layer 2D reads zero here).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
