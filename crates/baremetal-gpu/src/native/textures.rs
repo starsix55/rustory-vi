@@ -3522,8 +3522,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .filter(|&(&k, t)| !is_placed_key(k) && t.info.shows_placed(info))
                 .max_by_key(|(_, t)| t.serial)
                 .map(|(&k, _)| k)
-                .or_else(|| self.copies_of.iter().find(|&(&k, (_, i))| !is_placed_key(k) && i.shows_placed(info)).map(|(&k, _)| k))
-                .or_else(|| self.pending.iter().find(|&(&k, i)| !is_placed_key(k) && i.shows_placed(info)).map(|(&k, _)| k));
+                // Deterministic pick (#230): newest owner serial first, then the
+                // smallest key - a plain `find` here took whichever copy the
+                // hash map yielded first, so the same view could share a fresh
+                // copy in one run and a stale one in the next.
+                .or_else(|| {
+                    self.copies_of
+                        .iter()
+                        .filter(|&(&k, (_, i))| !is_placed_key(k) && i.shows_placed(info))
+                        .max_by_key(|&(&k, (owner, _))| {
+                            (
+                                self.textures.get(&owner).map_or(0, |t| t.serial),
+                                std::cmp::Reverse(k),
+                            )
+                        })
+                        .map(|(&k, _)| k)
+                })
+                .or_else(|| {
+                    self.pending
+                        .iter()
+                        .filter(|&(&k, i)| !is_placed_key(k) && i.shows_placed(info))
+                        .map(|(&k, _)| k)
+                        .min()
+                });
         }
         if obj.is_none() && wide {
             // Only realized ones: one made later takes the view then ([`Self::share_late`]).

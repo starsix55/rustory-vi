@@ -2822,6 +2822,32 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   picture score (frame alignment), low-swap warm
   house re-run for a cleaner baseline number.
 
+## Addendum 2026-12-12 (106): #230 flake audit - deterministic share pick fixed
+
+- Upstream already landed the main #230 fix (table-view
+  texture indices default-on, PR #797) and #489 (zero
+  levels after barrier Unmap, PR #581, test in
+  textures.rs). #465 has its own regression test
+  (texture_census_cache_protects_the_current_alias_owner).
+- Remaining nondeterminism found by audit: in
+  `alias_placed`'s format-67 fallback branches, the
+  shared-copy source was picked by `find` over std
+  HashMaps (copies_of/pending) - arbitrary per-process
+  order, so the same placed view could share a fresh
+  copy in one run and a stale one in the next (black
+  vs textured). Now: newest owner serial first, then
+  smallest key (copies_of); smallest key (pending) -
+  mirroring the realized branch above it. Eviction
+  choice was already deterministic (sort by used,key).
+- Verified: texture suite 110 passed after the fix.
+  No new scenario test added: the realized branch's
+  newest-wins behavior is already covered by
+  a_placed_view_moves_to_an_object_made_after_it, and
+  the fallback now uses the same total order.
+- Residual run-to-run variance is timing/budget
+  driven (serial stamps, in-flight uploads, archive
+  warmth), not map order; that is M2 territory.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
