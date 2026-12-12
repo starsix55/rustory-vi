@@ -1709,6 +1709,27 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   single-frame feeds + 3D-correct entry145/72 textures is the
   remaining definitive route (recipes in addenda 52/56/57).
 
+## Addendum 2026-12-11 (later 64): rig zero explained - slot72 packed tile-range read as f16
+
+- Rig all-zero traced: loop range texel %3338 = bitcast of slot72
+  texel R. Dump bytes are PACKED U32 (minTile lo16, maxTile hi16:
+  texel(0,0)=0x5dcd5ad4 -> min 23252, max 24013, sane), but rig
+  binds slot72 as Rgba16Float Tex3D: f16 conversion garbles bits
+  -> min>max in rig -> loop head exits to discard block (%10175)
+  -> zero exports. In game the host texture format matches the
+  shader's 3D declaration (packed storage), loop runs.
+- Rig fix: tex_e72_3d as R32Uint Tex3D (depth>=24013?? game
+  texture registry says layers=7 for the key the hook found -
+  placed-view aliasing: same memory viewed as 2DArray7 by d68f
+  and 3D-deep by 7bff63; resolve object dims from title
+  descriptor record for slot72's entry in descriptor_map).
+  Upload dump bytes raw (u32/texel).
+- Translator-side producers remain fully exonerated by
+  synthetics; in-game force evidence (7bff63/50ff zero -> rim
+  gone) stands. Remaining: rig with correct slot72/145 dims +
+  coherent feeds, diff MRT0; or AIR audit of loop body
+  @1c48-4bac (entry145 loads @1b10/@1c50 inside loop setup).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
