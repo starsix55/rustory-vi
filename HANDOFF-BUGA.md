@@ -2515,6 +2515,30 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   probe ignored in shader_tests).
 - Verdict retry #6 (bufcap111) launched; result pending.
 
+## Addendum 2026-12-12 (96): long-run verdict attempts; attract timeline mapped
+
+- Swap cap matters: BAREMETAL_SWAP_GROWTH_MB=16384 lets
+  runs survive past the ~155s death wall (bufcap112
+  exit=3 at 181s; bufcap113 full clean 302s at
+  --seconds 300). run_capture_long.sh in temp dir.
+- Timeline in this save state (max-fps, dumps from 45s):
+  yard scene with characters ~70-80s (faces small,
+  backlit - best skin scores 0.065-0.077, no clean
+  close-up), whiteout ~85s, "NINE MONTHS AGO" card
+  ~90s, black/card section, "PROLOGUE" card ~165s,
+  then black/menu idle to 300s. No face close-up in
+  any presented frame across bufcap105-113 (244
+  1280x720 frames in bufcap113 alone, all scored).
+  Prior session's face frame (bufcap81 t61_105) came
+  from an earlier save state / different trajectory.
+- Verdict remains visual-only open. Everything else
+  (translator, binding, samplers, descriptors, loop
+  audit, rig feeds except c173 plumbing) is closed
+  and documented through addendum 95. Next verdict
+  attempt needs an earlier save state or a timeline
+  that reaches a close-up; grinding the same save
+  state will keep missing.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
