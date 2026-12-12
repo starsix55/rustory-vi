@@ -2433,6 +2433,40 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (exports/exit) audit, verdict capture (4 misses;
   retry when convenient), rig c173 feed (add85/91).
 
+## Addendum 2026-12-12 (93): 7bff63 loop audit complete; 50ff provenance clean
+
+- 7bff63 SP3 audit finished end-to-end this session:
+  entry/tile loop (@1b10-1cf8), light loop body
+  (@1ce4-4bd8: entry121/145 loads, all six cube taps,
+  dynamic 2D taps @3d9c/@3e2c/@3e34, accumulation,
+  light-type branches), exit (@4bac back-edge to
+  @1cc0/@1c48), post-loop taps (@4c08 entry132,
+  @4cac entry152, @4cec entry135, @4e7c/@4eac/@4ed8
+  entries 126/57/50), final combine (@4f40-5400) and
+  second detail path (@5280 entry134 load, normalize,
+  accumulate into v76/v91/v54 exports). Every idiom is
+  standard and covered (fmaak/fmamk lit operands,
+  ubyte unpack, f16x2 packing, cmp_class, div/mod
+  expansions, exp/log/sqrt chains). No anomaly found.
+- 50ff2b1f audit (scripted provenance, 3644 insns):
+  static G-buffer loads, entry72 read as 2D_ARRAY x7
+  (correct dim), entry153 1D x2, cluster 3D loads
+  slot1 entry10 x2, dynamic 2D+CUBE taps via heap-base
+  loads (s52/s44 bases, s93/s67 indices) - same
+  mechanisms as 7bff63, no new anomaly. One NOSOURCE
+  at @0100 is the x16 prologue load (entry124).
+- Verdict captures: 4 misses (bufcap105 black-face
+  transition frame at 90s is the closest). Retry #5
+  launched (bufcap109). Rig c173 feed still missing
+  (addendum 91); rig output zero until fed.
+- Net: translator + binding + samplers + descriptors
+  all verified for both shaders. Remaining suspects
+  for the rim are input DATA (upstream writers:
+  d68f GI/bent values, G-buffer writers) or downstream
+  of 50ff exports, or the rim is already fixed by the
+  dim-conversion machinery for other shaders and only
+  a verdict frame can prove it.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
