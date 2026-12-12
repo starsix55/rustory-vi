@@ -2498,6 +2498,23 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   dirty tree (~40 files WIP as before); HANDOFF pushed
   through addendum 94.
 
+## Addendum 2026-12-12 (95): rig c173 fed by-size; rig draw still zero (setup/coherence)
+
+- Rig cbv feed fallback added (TEMP, bug_a_probe.rs):
+  c173 (TABLE-kind record, map key=0) now feeds from
+  the unique *_32304.bin buffer dump by size-match.
+  Feed lands (4096B into pool block 0x402000), yet
+  same_fed_all output is still all-zero with both the
+  synthetic VS and BUG_A_REALVS=1. So rig zero output
+  is rig draw setup / feed coherence (multi-dump
+  latest-mtime mixing), not shader behaviour. Prior
+  session rig work (addenda 36-74) already cleared the
+  translator end-to-end; further rig plumbing has low
+  value. Rig edits left in place (bc=bufcap108,
+  entry27 feed, c173 by-size fallback, buffer-sampler
+  probe ignored in shader_tests).
+- Verdict retry #6 (bufcap111) launched; result pending.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
