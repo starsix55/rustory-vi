@@ -1692,6 +1692,23 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   loop-exit phi synthetic (60+ carried values); (3) v91/v137
   upstream AIR audit (@0cdc-0e78 spanned, @41f8).
 
+## Addendum 2026-12-11 (later 63): structured loop synthetic passes; unstructured branch is out-of-contract
+
+- wave32_loop_three_way_exit_carried_on_metal_gpu (structured
+  while: head cmp_lt + vccz exit, or_saveexec-predicated body,
+  8 carried values, per-lane tags) PASSES exactly.
+- Earlier unstructured divergent s_branch version FAILED
+  (uniform exit) - judged out-of-contract hand-written asm
+  (AMD-compiled code uses structured exec patterns); 7bff63 is
+  compiler output, so structurizer loop handling stands verified
+  for the relevant shapes.
+- All 7bff63 idiom families now synthetically verified. Bug
+  remains in value data path (v91/v137 chains, entry145/72
+  texture data/bindings in game) or loop phi joins at scale
+  (60+ carried incl. vectors). Rig replay with coherent
+  single-frame feeds + 3D-correct entry145/72 textures is the
+  remaining definitive route (recipes in addenda 52/56/57).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
