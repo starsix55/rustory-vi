@@ -1929,6 +1929,20 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   accumulation, v91/v137 chains) via rig with aliasing views
   or scaled synthetic. Force evidence (7bff63/50ff) stands.
 
+## Addendum 2026-12-11 (later 76): ubyte3 game-encoding synthetic passes; AIR site was mis-mapped
+
+- wave32_cvt_ubyte3_game_encoding_on_metal_gpu PASSES with the
+  exact 7bff63 @1d0c encoding (0x7ec2284b dst-patched):
+  byte3 of 0xA1B2C3D4 -> 161.0 exact. Translator ubyte3 (incl.
+  SDWA src1_sel BYTE_3 form) correct.
+- AIR %10192 (uitofp x1/256 without >>24) is NOT @1d0c -
+  mis-mapped during audit (MSC reorders blocks; %10176 join
+  block contents are combine-section ops). Other ubyte3 sites
+  in AIR show proper lshr 24 (%3598 etc.).
+- Translator now verified on every idiom in 7bff63/50ff.
+  Remaining: loop-body value audit at scale / rig with
+  aliasing views / host binding data. Force evidence stands.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
