@@ -2116,6 +2116,43 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   bug_a_probe gained bug_a_dims_probe/bug_a_layout_probe
   + DXIL dump write (delete with rig cleanup).
 
+## Addendum 2026-12-12 (82): loop handles are dynamic; resource-level subsign next
+
+- Loop-body image ops (SP3 @20cc-4e7c) all use descriptors
+  loaded dynamically from the light buffer s[52:55]
+  (s_buffer_load_dwordx2/4/8 at counter offsets; sampler
+  s[56:59] static). Cube samples @2c4c/2cdc/2d8c/335c/33ec/
+  34c0 (kind5 unresolved x4). Cube idiom itself IS covered
+  (shader_tests cube synthetic ~3820 passes: face/sc/tc/ma).
+- Clamp: dx.op.unary opcode 7 = Saturate (dxc-verified in
+  emit tests); v137 clamped FMAs fine. Loop entry idioms
+  re-read clean.
+- Next implementation (designed, not built): resource-level
+  mirror substitution. dim_learn already records
+  (source,kind) in dim_converts; mirror should also consult
+  a host-side resource->(kind,converted) map (populated by
+  dim_learn) and substitute whenever descriptor dim differs
+  from learned kind dim - covers dynamic-index entries of
+  statically learned resources. Bake runtime resolution
+  (scan_bytes candidate indices) is the alternative learner
+  for never-statically-resolved resources.
+- Verdict frames: bufcap81/87/89/90/95 all missed clean
+  Lucia close-up (transition phases); rim verdict still
+  open. Face frame exists in bufcap81 t61_105 (rim present,
+  pre-fallback build).
+
+## Addendum 2026-12-12 (83): resource-level mirror substitution built
+
+- dim_learn now also registers host dim_res_subs
+  (resource -> (kind, source_dim, converted tex)); mirror
+  consults it when the per-entry sub is absent and the
+  descriptor dim differs from the learned kind's, whole-
+  texture views only. Covers dynamic entries of statically
+  learned resources. 207 tests pass (probe + texture +
+  mirror suites).
+- Still unlearned: resources only ever read dynamically
+  (bake scan_bytes attribution) - next if rim persists.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
