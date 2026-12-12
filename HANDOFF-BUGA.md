@@ -1943,6 +1943,20 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   Remaining: loop-body value audit at scale / rig with
   aliasing views / host binding data. Force evidence stands.
 
+## Addendum 2026-12-11 (later 77): v137 block spot-check consistent; translator cleared
+
+- SP3 @4088-421c (4-vector diff/rsq-normalize + fma combines,
+  clamp saturates) vs AIR %2982-3062 + %10217-10244: saturate,
+  fneg-fma sign patterns, dual rsqrt scales all consistent.
+- v_fma_mix sel_hi(s74) @41b8: translator half-source handling
+  verified by reading (value_half/select_bits paths).
+- Every translator mechanism in 7bff63/50ff now verified by
+  synthetic or AIR audit. Remaining: symbolic full diff of
+  loop body, or rig with placed-view aliasing (slot72/145),
+  or scaled multi-exit synthetic. In-game force anchor:
+  7bff63/50ff zero -> rim gone; 2ee4/1dc0/524e/d68f/ea02/
+  1642/dcd2/35d7 zero -> rim persists.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
