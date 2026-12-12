@@ -1765,6 +1765,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   Next: AIR audit of @1b10/@1c50 coords + %3478-3485 chain, or
   rig with placed-view aliasing for slot72 + entry145 as 3D.
 
+## Addendum 2026-12-11 (later 67): PS position packing + tile coords verified in AIR
+
+- AIR %16-21: SV_Position.xy fptoui -> packed (y<<16)|x uint =
+  SP3 v1 semantics ✓. Tile coords %146/%147 (x&65535, y>>4)
+  match SP3 bfe/WORD_1>>4; clamps %148-151 match v8/v9 mins.
+- Entry145 coords: SP3 v115/v116 = (uint)(v3/v5) @1b04-1b08,
+  v3/v5 = (pos+0.5)*0.125 @1af0/1af8 from head cvts - matches
+  AIR %3320/%3321 = (pos+0.5)*0.125 fptoui tile coords.
+- All translator paths in 7bff63 now verified by synthetics or
+  AIR audit except: loop body @1ce4+ (light buffer loads +
+  accumulation), v137 chain @41f8, and host-side texture
+  binding/dim fidelity for entry145 (3D declared vs 1024x1624
+  2D storage) / slot72 (packed u32 tile-range vs f16 views).
+  Rig replay with placed-view aliasing remains the definitive
+  route; in-game force evidence (7bff63/50ff) stands.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
