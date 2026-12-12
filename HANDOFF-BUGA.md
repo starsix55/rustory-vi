@@ -1730,6 +1730,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   coherent feeds, diff MRT0; or AIR audit of loop body
   @1c48-4bac (entry145 loads @1b10/@1c50 inside loop setup).
 
+## Addendum 2026-12-11 (later 65): rig slot72 view-aliasing blocks replay; in-game evidence stands
+
+- Rig slot72 as R32Uint Tex3D depth16 (packed u32 dump): still
+  all-zero exports. Loop range texel %3338 in game must decode
+  lo<=hi small; dump bytes (packed-looking u32 0x5dcd5ad4 at
+  (0,0)) give min 23252 max 24013 as u32 or inverted as f16 -
+  neither matches a 128-deep texture z range, so the host
+  texture object for slot72 (registry: 7-layer view in dumps)
+  is a placed-view alias of title memory also bound as 3D by
+  7bff63's pipeline; rig cannot reproduce aliasing with one
+  Metal texture. Rig replay needs host placed-view binding
+  (same memory, two dims) - out of rig scope today.
+- Translator side fully verified by synthetics/audits (see
+  addenda 44-63). In-game: 7bff63+50ff zeroing removes rim.
+  Remaining: (1) AIR audit of loop body @1c48-4bac incl.
+  entry145 loads @1b10/@1c50 (in-loop, z=counter) vs AIR
+  %3481 read_texture_3d chain; (2) three-way-exit synthetic
+  at scale (60 phis); (3) rig with placed-view aliasing.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
