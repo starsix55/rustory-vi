@@ -1913,6 +1913,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (c) downstream consumer of MRT1 detail (scene-RT writer).
   In-game forces remain the anchor: 7bff63/50ff zero -> rim gone.
 
+## Addendum 2026-12-11 (later 75): mirror path reviewed; no view errors in game log
+
+- Host mirror (host.rs ~4950): decoded view dim from game heap
+  descriptor -> create_texture_view (? propagates Err) ->
+  write_texture(resource ID). No mirror errors in capture logs:
+  slot145/72 views create successfully in game (descriptor dim
+  and host texture dim agree there; DXIL type comes from title
+  container records, not code dim guess).
+- Full desc dumps (bufcap71 desc_s0_145/72.bin): obfuscated
+  Xbox descriptors (magic 0x45495676, encoded fields) - dim
+  only via host decode (texture_view descriptors.rs:463).
+- Translator + binding now both verified as far as logs show.
+  Remaining: loop-body value audit at scale (@1ce4+ light
+  accumulation, v91/v137 chains) via rig with aliasing views
+  or scaled synthetic. Force evidence (7bff63/50ff) stands.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
