@@ -1992,6 +1992,48 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   bufcap70) -> rim persists (exonerated); 2ee4/1dc0/524e/d68f/
   ea02/1642/dcd2 exonerated.
 
+## Addendum 2026-12-12 (79): dim-pair placed-view fix landed+tested; bind-layer 3D-over-2DArray reads zero
+
+- Host bug fixed + synthetics pass (textures.rs): placed
+  Texture3D view over GPU-written Texture2DArray object (and
+  reverse) now takes alias copy path always-on via new
+  copies_into_placed_dim (same memory/extent/swizzle/samples,
+  equal texel bytes, one Tex3d other Tex2d); alias_copy_list
+  mixed case copies plane-by-plane with origin-z at slice 0
+  (Metal ignores 3D slice in blits: first attempt landed every
+  copy on plane 0, last writer won). Tests
+  a_placed_3d_view_over_2darray_object_gets_its_texels +
+  a_placed_2darray_view_over_3d_object_gets_its_slices pass;
+  texture suite 110/110 green.
+- Backend fix (gfx.rs fits_region): Type3D slice bound is
+  mip depth, not mtl_texture_slices(=1). Metal suite green
+  except pre-existing dirty-tree msc library-key failure
+  (unrelated TEMP msc.rs changes).
+- bufcap73 (300s, fix active, no SHARE/force): NO verdict
+  frame (trajectory stuck in fence-transition phase) and
+  ZERO dim-pair registrations in log. Slot72 heap info is
+  Tex2dArray7 fmt10 (bufcap68 dump hook) - so the in-game
+  shape is DXIL-Texture3D over a 2DArray host texture, NOT
+  a 3D placed descriptor. Dim-pair fix inert for slot72.
+- DECISIVE synthetic: probe_tex3d_load_over_2darray_host
+  (IGNORED, kept as regression TODO): probeK2's image_load
+  dim:3D over D2Array host texture reads ALL ZERO; control
+  over true D3 host reads slice z correctly (0x20021).
+  So 7bff63's slot72 range texels (and entry145 3D loads
+  over Tex2d host?) read zero in game purely from bind
+  dim mismatch -> empty tile range -> loop entry-skip
+  phis -> exports carry wrong detail term = rim. Fits all
+  force evidence (translator cleared; zeroing 7bff63
+  exports removes rim).
+- Next: bufcap74 TEMP trace (placed_view Tex3d log) to
+  confirm no 3D placed descriptor for slot72/145 in game;
+  then fix at bind layer: when a pipeline's DXIL slot is
+  Texture3D but host texture is 2D/2DArray (or reverse),
+  bind a converted copy texture. Un-ignore probe on fix.
+- Tree note: code commits deferred - textures.rs/gfx.rs
+  carry other agents' uncommitted work; HANDOFF pushes
+  via index trick as before.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
