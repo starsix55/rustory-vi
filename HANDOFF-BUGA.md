@@ -2598,6 +2598,33 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   commit is remote-only via commit-tree (same pattern
   as HANDOFF pushes, now with a full tree).
 
+## Addendum 2026-12-12 (99): TEMP tooling removed and committed (1c433edd)
+
+- lower.rs: removed the whole Bug A debug apparatus -
+  debug_peek field/init, vforce:/peek: clause handling
+  in the per-instruction debug block, MRT1 peek override
+  + comp9 peek branch in export lowering, branch
+  force:/list debug block, and debug_ps_matches.
+  baremetal-shader suite: 684 passed.
+- host.rs: removed last_d68f_tables_store, its two
+  recording sites (trace_draw + deferred draw path),
+  and the last_d68f_tables/buffer_ranges/descriptor_map
+  accessor probes.
+- glue.rs: removed the entire TEMP buffer-dump block in
+  dump_targets (BAREMETAL_DUMP_BUFFERS subtree: raw buf
+  dumps, descriptor_map.txt, view_s dumps, s0/s1 tex
+  dumps, heap dumps). Presented-frame dumps
+  (BAREMETAL_DUMP_TARGETS ppm path) are untouched.
+  NOTE: rig feed regeneration and light-buffer dumps
+  no longer work from this tree - by design (cleanup).
+- gpu suites after removal: shader+texture+mirror 245
+  passed; release binary builds. Committed to fork as
+  1c433edd (lower.rs, host.rs, glue.rs on 7cfd0ca5).
+- Remaining local-only TEMP: bug_a_probe.rs (undeclared,
+  on disk), rig edits inside it. Everything else in the
+  tree is committed to the fork through 1c433edd +
+  this addendum.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
