@@ -1972,6 +1972,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   for slot72/entry145 in game (alias_copy_list), rig replay
   with aliasing views. See addenda 70-77 for exact targets.
 
+## Addendum 2026-12-11 (later 76): PLACED_SHARE=1 capture inconclusive (trajectory missed clean frames)
+
+- bufcap72 (PLACED_SHARE=1): dumps only caught scruffy fence-
+  transition phase (present in all captures incl baseline) - no
+  clean face/phone verdict frames. Code reading shows share path
+  requires dimension equality (shows_placed_wide/copies_into_
+  placed both require self.dimension == placed.dimension), so
+  slot72 (Tex2d object vs Tex3d view) cannot share/copy even
+  with the switch on - verdict would be unchanged regardless.
+- Host fix candidate (if aliasing is the cause): allow
+  Tex2dArray<->Tex3d placed pairs with identical memory layout
+  in shows_placed_wide/copies_into_placed (slice pitch equal),
+  creating a D3 view/copy. Needs a test: game with 3D view over
+  2DArray object sharing expected... verify via rig placed-view
+  synthetic (two views, one object, write via one read via other).
+- Translator fully cleared (addenda 44-75). Force anchor stands:
+  7bff63/50ff zero -> rim gone; 35d7 zero (NO_CACHE-verified,
+  bufcap70) -> rim persists (exonerated); 2ee4/1dc0/524e/d68f/
+  ea02/1642/dcd2 exonerated.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
