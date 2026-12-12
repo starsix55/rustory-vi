@@ -1896,6 +1896,23 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   chain @41f8, and scaled multi-exit loop synthetic. In-game
   force evidence (7bff63/50ff zero -> rim gone) is the anchor.
 
+## Addendum 2026-12-11 (later 74): loop body AIR-consistent; translator cleared end-to-end
+
+- AIR loop body (%10192 ubyte3 *1/256, %10245+ LUT samples with
+  (x,0) coords, saturate/select chains) matches SP3 @1ce4-1d74
+  patterns spot-checked. Loop head/exits/phis match addendum 69.
+- 7bff63 translator output now verified across: PS inputs,
+  head loads, normal decode, normalize, dot chains, med3,
+  tile-range reduction, loop structure/exits, loop body loads
+  and LUT taps, export packing. All idiom synthetics pass.
+- Remaining suspects are NOT translator: (a) MSC AIR->Metal
+  conversion of this shader (test: compile 7bff_rig.dxil via
+  MSC and run metallib directly in Metal vs AIR semantics -
+  rig already does this implicitly), (b) host feeds in game
+  (buffer entries 27/10 light data, entry145/72 views),
+  (c) downstream consumer of MRT1 detail (scene-RT writer).
+  In-game forces remain the anchor: 7bff63/50ff zero -> rim gone.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
