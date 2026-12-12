@@ -1593,6 +1593,29 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   write: try @w:1b10:v117 cautiously); (2) coherent single-frame
   capture for feeds; (3) AIR audit of loop body @1b10-1c50 vs SP3.
 
+## Addendum 2026-12-11 (later 58): rig blocked by texture dim fidelity; in-game evidence stands
+
+- Rig peeks @1b54 v3 / @1b90 v190 / @1b98 v117: all zero after
+  tonemap (v3=-1 bits = NaN->0 in dump; v117=0 post-cndmask) -
+  consistent with native semantics reading. Rig MRT0 zero traces
+  to texture dim/format fidelity: entry145 bound as 2D R8Uint in
+  rig but DXIL declares Texture3D (load @1b10 dim 3D unorm);
+  slot72 bound Tex3D Rgba16Float but game storage is packed/
+  7-slice views (registry Tex3d 128 layers vs d68f D2Array7).
+  Loads return 0 -> tile loop range degenerate -> discard/zero.
+- In-game evidence remains: 7bff63-zero and 50ff-zero remove jaw
+  rim (bufcap60 t75_105, bufcap63 t55_105); 2ee4-zero does not
+  (phone/women). All idiom synthetics + decode/med3/cmp_class/sin
+  audits pass. Bug is in the siblings' loop/tap data path
+  (entry145 3D load @1b10/@1c50, tile-range reduction
+  @1b40-1bbc DPP quads + permlane + readlane, or LUT param chain).
+- Next: (1) rig with entry145 as Tex3D matching DXIL + coherent
+  single-frame feeds, diff MRT0; (2) AIR audit of @1b10-1bbc
+  reduction vs SP3 (DPP quad_perm/row_mirror + permlanex16 +
+  readlane idiom is the prime suspect family); (3) synthetic
+  DPP wave-reduction test (min/max across 32 lanes via quad
+  perms + permlane + readlane) in wave32 PS/CS.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
