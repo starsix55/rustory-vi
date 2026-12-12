@@ -2893,6 +2893,38 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   no interior gameplay frames yet in 300s; refused
   counts in those logs were 0 at menu stage.
 
+## Addendum 2026-12-12 (109): refusal census (sweep) - lane-mask-as-data dominates; #1 next step scoped
+
+- Corpus sweep over the local container cache (21,582
+  distinct containers, symlink farm + `examples/sweep`):
+  20,244 ok, 1,338 refused. By reason: 535 lane mask
+  "not written by a scalar ALU instruction" (VECTOR),
+  221 untracked-mask join as data, 194 lane mask read
+  as data, 152 first half of interpolation, 103 mask
+  read after loop with differing exits, 80 saveexec/EXEC
+  masks, 18 conditional export, 12 shifted masks, rest
+  single digits. The lane-mask-as-data family is
+  ~85% of all refusals.
+- Sampled VECTOR refusals (disasm at refusal offset):
+  producers are vector compares (`v_cmpx_*` writing
+  vcc) read as data at exports/branches; `mask_number`
+  (lower.rs) only recomputes scalar-SOP producers and
+  refuses everything else there. The ballot path in
+  `mask_dword` handles active masks via
+  `boolean(mask_atom)` at the defining block; inactive
+  or quad-derived masks route to `mask_number`.
+- Scoped next step for #1's cluster: teach
+  `mask_number` the VECTOR producer (v_cmp/v_cmpx
+  writing vcc) via ballot-at-def-block of the compare
+  predicate, Host mode first (PS/VS are MaskData::Host),
+  with semantics tests for ballot lane mapping. This is
+  translator-core work - do not rush it into a drive-by.
+- Interior-black symptom check: longrun logs show the
+  post-PROLOGUE section draws at ~3.5fps with most
+  pipelines dropped (no host pipeline) - consistent
+  with the refusal census, not a separate lighting bug
+  candidate at this stage.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
