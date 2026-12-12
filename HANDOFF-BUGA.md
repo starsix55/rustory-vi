@@ -2625,6 +2625,31 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   tree is committed to the fork through 1c433edd +
   this addendum.
 
+## Addendum 2026-12-12 (100): loose ends closed - tools committed, TEMP rig archived, local main aligned
+
+- Local main fast-forwarded to the fork tip by loose
+  ref (update-ref refs/heads/main): the default index
+  cannot be rewritten (root-owned .git/index in a
+  sticky-bit dir; read-tree HEAD fails "unable to write
+  new index file"), so local `git status` compares
+  against the stale Dec-6 index and shows phantom
+  modifications. Working tree content itself matches
+  the fork tip for all committed paths. Fix when the
+  volume owner can chown .git or delete the stale index.
+- tools/ launcher updates committed (d02f2757):
+  run-native.sh max-fps defaults (720p Series S cap via
+  BAREMETAL_OUTPUT on <=24GB, NAMES_ONCE_A_FRAME,
+  SHADER_OPT 487360, WAVE32_SAFE=proved,
+  COMPUTE_BUDGET_MS, DEPTH_CLEAR_SKIP_UNUSED_PLANE,
+  COMPUTE_HAZARD_WAW_FREE, METAL_ENCODE_WORKER on) +
+  target-directory.sh fixture sync. Test passes.
+- TEMP rig archived to fork in the same commit
+  (bug_a_probe.rs, airdump.rs example) and deleted
+  locally. Nothing Bug A-related remains uncommitted
+  anywhere: fork main = d02f2757 + this addendum.
+- Remaining optional proof only: same-scene sunset
+  close-up for the rim (addendum 97 caveat).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
