@@ -2212,6 +2212,36 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   BAREMETAL_DIM_DEBUG in list.rs = 0 hits. bug_a_probe.rs
   DXIL-dump write remains (delete with rig cleanup).
 
+## Addendum 2026-12-12 (86): CORRECTION to 85 - s[10:11] is slot1 table base; (1,10) is the loop texture, already Tex3d
+
+- Addendum 85's "root pair, no static handle" claim was
+  WRONG. Verified 2026-12-12 by dumping ps.user_data in
+  bug_a_dims_probe (temp print, removed): 7bff63 has
+  exactly two user-data entries, index8 = slot0 Table and
+  index9 = slot1 Table. The SP3 prologue (s10=s9, s11=0)
+  copies the slot1 base pointer from s9 into the s[10:11]
+  pair; s[8:9] is slot0's pair the same way.
+- So 1ae4 (s[10:11]+0x140) = slot1 entry10 = dims (1,10,4)
+  statically resolved kind4. Its in-game resource is
+  fmt42 107x60 depth13 Tex3d with dim gate ok (want Tex3d,
+  dim Tex3d; bufcap90 trace, addendum 80). The other
+  s[10:11] load at +0x120 = (1,9) kind2, likewise
+  consistent with dims. Loop 3D loads 1b10/1c50 DO have a
+  static handle, and it is already correctly dimensioned;
+  dim conversion is a no-op for it. Same conclusion as
+  486c/(0,139) fmt34 Tex3d.
+- What survives from 85: kinds bitmask fix (no effect on
+  this shader), entry160 is kind2-only at its dim2D site,
+  no slot0-entry72 heap load in SP3, slot72 was never
+  7bff63's loop texture. Entry10 (fmt42 cluster) IS the
+  loop texture and reads correctly-dimensioned.
+- Consequence: rim cause is NOT the loop texture's
+  dimension anywhere statically resolvable. Remaining
+  suspects unchanged: dynamic light-buffer handles inside
+  the loop (cube taps, entry145/121 class loads), loop-
+  body values @1ce4+, downstream of the loop. No root-
+  descriptor capture needed: (1,10)'s resource is known.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
