@@ -1749,6 +1749,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   %3481 read_texture_3d chain; (2) three-way-exit synthetic
   at scale (60 phis); (3) rig with placed-view aliasing.
 
+## Addendum 2026-12-11 (later 66): 7bff63 loop idiom mapped (bit-iteration over tile masks)
+
+- Loop @1c48-4bac: per iteration load entry145 3D texel at
+  (v115,v116,z=counter++), OR-reduce across wave (quad perms +
+  permlane @1c74-1c9c), ff1 lowest set bit @1cc4, process that
+  light for lanes holding the bit (cmpx exec @1cdc), clear bit,
+  repeat. Prologue @1b10 same load + cmpx_ne exec gate @1b40.
+- All idiom pieces synthetically verified individually (DPP
+  reduction, permlane, readlane, exec gates, cndmask SGPR-cond,
+  NSA coords, divergent loops). Untested: s_ff1_i32_b32 @1cc4
+  (scalar, unlikely), entry145 load coords v115/v116 derivation
+  (@1980-1b10 from position), loop phis at scale (60+ carried).
+- In-game force evidence stands (7bff63/50ff zero -> rim gone).
+  Next: AIR audit of @1b10/@1c50 coords + %3478-3485 chain, or
+  rig with placed-view aliasing for slot72 + entry145 as 3D.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
