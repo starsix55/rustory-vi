@@ -1,0 +1,9090 @@
+//! The native host: what `host.rs` is for D3D12, over any [`GraphicsBackend`].
+//!
+//! One thread drives it (backends hold Objective-C objects). Queues, fences, pipelines, descriptor
+//! heaps and textures are made here; title lists are [`NativeList`]s; [`NativeHost::execute`] turns
+//! lists into passes and submits them without waiting. Title memory is wrapped lazily, one buffer
+//! per pool (see [`super::memory`]); nothing is copied to or from it.
+
+use super::addr::{self, Mapping, Pages, Pairs};
+use super::descriptors::{Classified, Decoded, Res, classify_view, decode, typed_buffer};
+use super::fold_clears;
+use super::list::{
+    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
+};
+use super::memory::PoolTable;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use baremetal_backend::backend::{
+    BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
+};
+use baremetal_backend::resources::*;
+
+/// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
+#[derive(Clone, Debug)]
+pub enum EntryView {
+    /// A buffer view: its first element's title address, its bytes, the bytes of an element and
+    /// its typed format (none for raw and structured views).
+    Buffer { addr: u64, size: u32, element: u32, format: Option<Format> },
+    /// A texture view of this resource.
+    Image(usize),
+}
+use super::twin::{self, Twin};
+#[cfg(target_os = "macos")]
+use baremetal_metal::frame_time::{self, Metric, Timer};
+
+#[cfg(test)]
+thread_local! {
+    /// Signature walks to compare or build direct title wraps, for tests.
+    pub(crate) static SIGNATURES: Cell<u64> = const { Cell::new(0) };
+    /// Views [`NativeHost::follow_title_pages`] tested, for tests.
+    pub(crate) static FOLLOW_VISITS: Cell<u64> = const { Cell::new(0) };
+    /// Entries [`NativeHost::follow_title_pages`] mirrored again, for tests.
+    pub(crate) static FOLLOW_MIRRORED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Pair lookups [`NativeHost::root_view`] made, for tests.
+    pub(crate) static ROOT_VIEWS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Buffers over ranges of the title's own addresses, by `(start, end)`: the signature of the
+/// mappings they were made over, the pool-table generation last verified against, when they were
+/// last used, and the buffer.
+type TitleAliases<Buf> = RefCell<super::FxMap<(u64, u64), (u64, u64, u64, Rc<Buf>)>>;
+
+/// Count of live or pending tracked no-copy `own_buffer` wraps across hosts: lets `Memory::drop`
+/// skip locking `TITLE` when no host-memory buffer has been wrapped for the GPU.
+static OWN_WRAPS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// TEMP BUG_A PROBE: last root tables of d68f draws (`trace_draw`), for glue's buffer dump.
+fn last_d68f_tables_store() -> &'static std::sync::Mutex<Vec<(u8, u64, u64)>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<Vec<(u8, u64, u64)>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn has_live_own_wraps() -> bool {
+    OWN_WRAPS_LIVE.load(Ordering::Acquire) != 0
+}
+
+/// RAII balance token for [`OWN_WRAPS_LIVE`].
+struct OwnWrapGuard;
+
+impl OwnWrapGuard {
+    fn new() -> Self {
+        OWN_WRAPS_LIVE.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for OwnWrapGuard {
+    fn drop(&mut self) {
+        OWN_WRAPS_LIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A tracked no-copy wrap of a host-memory buffer (`own_buffer`).
+struct OwnWrap<Buf> {
+    buf: Rc<Buf>,
+    /// Flips to `true` once the backend and all command buffers, views, and heaps have dropped `buf`.
+    released: Arc<AtomicBool>,
+    guard: OwnWrapGuard,
+}
+
+/// A registered host-memory buffer (`register_own_buffer`): its exclusive end and lazy wrap.
+struct OwnBuffer<Buf> {
+    stop: u64,
+    wrap: Option<OwnWrap<Buf>>,
+}
+
+/// A released host-memory buffer wrap whose backing pages must stay mapped until the backend sets
+/// `released` and all work submitted before `mark` has finished.
+struct PendingOwnWrap {
+    #[cfg(target_os = "macos")]
+    start: u64,
+    #[cfg(target_os = "macos")]
+    stop: u64,
+    released: Arc<AtomicBool>,
+    mark: Option<u64>,
+    _guard: OwnWrapGuard,
+}
+
+/// A dropping host-memory allocation held until every overlapping no-copy wrap has finished.
+#[cfg(target_os = "macos")]
+struct HeldMemory {
+    memory: crate::resource::RawMemory,
+    pool_mark: Option<u64>,
+    waits: Vec<(Arc<AtomicBool>, Option<u64>)>,
+}
+
+#[cfg(target_os = "macos")]
+impl HeldMemory {
+    fn is_ready<B: DescriptorBackend>(&self, backend: &B) -> bool {
+        pool_may_go(self.pool_mark, |mark| backend.work_done(mark))
+            && self.waits.iter().all(|(rel, mark)| {
+                rel.load(Ordering::Acquire) && pool_may_go(*mark, |mark| backend.work_done(mark))
+            })
+    }
+}
+
+/// Deferred host-memory allocations held as the last field of [`NativeHost`] so every buffer,
+/// cache, heap, and `kept_until_done` queue drops before this [`Drop`] runs.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct HeldMemories(Vec<HeldMemory>);
+
+#[cfg(target_os = "macos")]
+impl Drop for HeldMemories {
+    fn drop(&mut self) {
+        for entry in self.0.drain(..) {
+            // This is the last host field. Without the backend a still-queued pool hold
+            // cannot be proven complete, so returning that memory would permit early reuse.
+            if entry.pool_mark.is_none()
+                && entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire))
+            {
+                watch_held(Held::Released, entry.memory.len());
+                drop(entry.memory);
+            } else {
+                watch_held(Held::KeptMapped, entry.memory.len());
+                tracing::warn!(
+                    at = format_args!("{:#x}", entry.memory.address()),
+                    len = entry.memory.len(),
+                    "native host dropped with an unresolved memory hold; keeping pages mapped"
+                );
+                std::mem::forget(entry.memory);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// The held-memory queue's counts for `BAREMETAL_MEMWATCH` (#196): host memory held for GPU work,
+/// in counts and bytes — pushed, released once its work finished, and still unresolved at the
+/// host's teardown, where #863's rule keeps such holds' pages mapped on purpose.
+static HELD_WATCH: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// What happens to one held host-memory allocation, for [`HELD_WATCH`]'s counters.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum Held {
+    Pushed,
+    Released,
+    /// Still unresolved when the host dropped: its pages stay mapped on purpose (#863).
+    KeptMapped,
+}
+
+#[cfg(target_os = "macos")]
+fn watch_held(what: Held, len: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    HELD_WATCH[what as usize].fetch_add(1, Relaxed);
+    HELD_WATCH[what as usize + 3].fetch_add(len, Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+/// What [`HELD_WATCH`] holds: allocations pushed, released, kept mapped at teardown, then the
+/// bytes of each.
+pub(in crate::native) fn held_counts() -> [u64; 6] {
+    HELD_WATCH
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(target_os = "macos")]
+/// The released pools held for work in flight ([`NativeHost::held_pools`]) for
+/// `BAREMETAL_MEMWATCH` (#196): batches pushed, their pool ids, and the ids let go once their
+/// work finished. What is still held is the difference, the memory the exit drain cannot yet give
+/// back (#530).
+static HELD_POOLS_WATCH: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(target_os = "macos")]
+fn watch_pool_holds(ids: usize, let_go: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let_go {
+        HELD_POOLS_WATCH[2].fetch_add(ids as u64, Relaxed);
+    } else {
+        HELD_POOLS_WATCH[0].fetch_add(1, Relaxed);
+        HELD_POOLS_WATCH[1].fetch_add(ids as u64, Relaxed);
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// What [`HELD_POOLS_WATCH`] holds: batches pushed, pool ids in them, pool ids let go.
+pub(in crate::native) fn held_pool_counts() -> [u64; 3] {
+    HELD_POOLS_WATCH
+        .each_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Buffers in the host's own memory by `(start, key)`: their end and their wrap once made.
+type OwnBuffers<Buf> = RefCell<std::collections::BTreeMap<(u64, usize), OwnBuffer<Buf>>>;
+
+type DepthTextures<T> = RefCell<super::FxMap<usize, (Rc<T>, TextureDesc)>>;
+/// A pool mapping resolved, its buffer, and the mapping's signature if asked for.
+type PoolWay<Buf> = (Mapping, Rc<Buf>, Option<u64>);
+/// Pool mappings resolved last, most recent first, for one pool-table generation: a buffer view
+/// that fits one of them needs no search and no buffer lookup.
+struct PoolHits<Buf> {
+    generation: u64,
+    /// Each with the signature of its mapping ([`super::memory::PoolTable::signature`]), which
+    /// is that of every view the mapping holds; `None` if not asked for.
+    hits: [Option<PoolWay<Buf>>; POOL_WAYS],
+}
+const POOL_WAYS: usize = 8;
+const NAMED_CACHE_SLOTS: usize = 1 << 14;
+
+#[derive(Clone, Copy)]
+struct NamedSlot {
+    record: [u8; 12],
+    epoch: u64,
+    state: u8, // 0 = empty, 1 = none, 2 = some(key)
+    key: usize,
+}
+
+impl NamedSlot {
+    const EMPTY: Self = Self { record: [0; 12], epoch: 0, state: 0, key: 0 };
+}
+
+#[inline]
+fn named_slot_index(r: [u8; 12]) -> usize {
+    let a = u64::from_ne_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+    let b = u32::from_ne_bytes([r[8], r[9], r[10], r[11]]) as u64;
+    let h = a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h ^ (h >> 32)) as usize) & (NAMED_CACHE_SLOTS - 1)
+}
+impl<Buf> Default for PoolHits<Buf> {
+    fn default() -> Self {
+        Self { generation: u64::MAX, hits: Default::default() }
+    }
+}
+type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
+
+/// `BAREMETAL_ARGS_MEMO`: what root views resolved to, for the pool-table generation and pair-slot
+/// epoch in `at`; a change of either empties it.
+struct ArgsMemo<B: DescriptorBackend> {
+    at: (u64, u64),
+    /// Root view address: its pool buffer and GPU address.
+    bufs: super::FxMap<u64, (Rc<B::Buffer>, u64)>,
+    /// Root view address and heap size: the pair and offset the shader is given.
+    views: super::FxMap<(u64, usize), (u32, u32)>,
+}
+
+impl<B: DescriptorBackend> ArgsMemo<B> {
+    fn revalidate(&mut self, generation: u64, epoch: u64) {
+        if self.at != (generation, epoch) {
+            self.at = (generation, epoch);
+            self.bufs.clear();
+            self.views.clear();
+        }
+    }
+}
+
+/// What a table scan found a record to be before mirroring it, decoded under one lock of the
+/// view table for the whole table ([`NativeHost::classify`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum Quick {
+    /// A kind only the general path writes (images, samplers, null and typed buffer views).
+    General,
+    /// No view, or one that decodes to nothing now: the entry keeps what it shows.
+    Nothing { kind: Nothing, words: Option<([u32; 8], u32)> },
+    /// A plain buffer view (constant buffer or raw / structured view that needs no typed view):
+    /// its title range, the resource its stamp follows, and its address and stride words.
+    Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 8], u32)> },
+}
+
+/// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum Nothing {
+    /// Twelve zero bytes over an entry that was mirrored: the title cleared the record.
+    Empty,
+    /// Bytes that are not a view record.
+    Foreign,
+    /// A record of a view whose resource the title released since.
+    DeadView,
+    /// A view of a resource object the host has not registered (not realized yet, or gone).
+    Unregistered,
+    /// A view the host does not decode (a plain sampler description, an unknown dimension).
+    Unknown,
+}
+type ResolvedBuffer<B> = (Rc<B>, *const u8);
+/// A [`ResolvedBuffer`] with the signature of the title's mappings under it, if followed.
+type FollowedBuffer<B> = (Rc<B>, *const u8, Option<u64>);
+struct ResolvedView<B> {
+    buf: Rc<B>,
+    ptr: *const u8,
+    span: Option<SpanRef>,
+    own: Option<usize>,
+}
+#[cfg(target_os = "macos")]
+type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
+#[cfg(target_os = "macos")]
+type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
+#[cfg(target_os = "macos")]
+pub(super) type BakeBuffers = std::sync::Arc<super::FxMap<usize, Res<()>>>;
+#[cfg(target_os = "macos")]
+pub(super) type DescResources = std::sync::Arc<super::FxMap<usize, Res<()>>>;
+
+#[path = "descriptor_batch.rs"]
+pub(in crate::native) mod descriptor_batch;
+#[path = "desc_sites.rs"]
+pub(in crate::native) mod desc_sites;
+#[cfg(target_os = "macos")]
+mod raw_publish;
+#[path = "mirror_cache.rs"]
+mod mirror_cache;
+#[path = "span_pruning.rs"]
+pub(super) mod span_pruning;
+#[path = "note_written.rs"]
+mod note_written;
+#[path = "quick_run.rs"]
+mod quick_run;
+#[path = "table_clean.rs"]
+mod table_clean;
+#[path = "view_heap.rs"]
+pub(crate) mod view_heap;
+pub use mirror_cache::DescriptorBackend;
+
+struct SpanCensus {
+    writes: desc_sites::SpanGens,
+    deferred_epoch: u64,
+    forget_epoch: u64,
+    keys: Box<[usize]>,
+}
+
+const SPAN_CENSUS_CAP: usize = 2048;
+
+pub struct NativeHost<B: DescriptorBackend> {
+    #[cfg(target_os = "macos")]
+    texture_gpu_writes: RefCell<super::textures::write_watch::GpuWrites>,
+    pub backend: B,
+    cache_mirrors: bool,
+    /// `BAREMETAL_MIRROR_CACHE_KEEP` (#537): see [`Self::drop_moved_snapshots`].
+    cache_keep: bool,
+    keep_placed_srv: bool,
+    span_prune: bool,
+    fast_buffers: bool,
+    /// Heap buffer views one pool run holds are followed when the title's pages under them
+    /// change ([`Self::follow_title_pages`]), unless `BAREMETAL_FOLLOW_POOL_VIEWS=0`.
+    follow_pool_views: bool,
+    /// [`Self::follow_title_pages`] walks only the views over the ranges the pool table changed,
+    /// unless `BAREMETAL_FOLLOW_CHANGED=0` (every view).
+    follow_changed: bool,
+    dense_entries: bool,
+    /// Read descriptor records with plain loads where the heap's memory is known readable
+    /// (`BAREMETAL_RECORD_LOADS=0`, or `BAREMETAL_DENSE_ENTRIES=0`: always through the kernel).
+    record_loads: bool,
+    /// Counts submission preparations: what a title-placed heap's readability is asked once for.
+    prep_scope: Cell<u64>,
+    /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
+    quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
+    /// Scratch of [`Self::remirror_tables`]: compact off-lock hints matching `quick` 1-to-1.
+    quick_hints: RefCell<Vec<quick_run::HintRef>>,
+    /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
+    #[cfg(test)]
+    quick_mirrored: Cell<u64>,
+    census_cache: bool,
+    quick_buffer_cleanup: mirror_cache::PrepMode,
+    quick_run: quick_run::Switch,
+    pool_map_signature: mirror_cache::PrepMode,
+    descriptor_batch: descriptor_batch::Mode,
+    table_clean: bool,
+    /// `BAREMETAL_DESC_SITES` (#536): whether the title's write announces let
+    /// clean tables survive submissions, and whether `check` scans to compare.
+    desc_sites: desc_sites::Mode,
+    /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
+    table_ranges: bool,
+    clean_tables: table_clean::CleanTables,
+    note_written_memo: super::command_verify::PrepMode,
+    last_pool: PoolHit<B::Buffer>,
+    named_cache: RefCell<Vec<NamedSlot>>,
+    release_generation: Cell<u64>,
+    /// `BAREMETAL_ARGS_MEMO`: root views' buffers and pairs, kept while the pool table and pair slots hold.
+    args_memo: RefCell<ArgsMemo<B>>,
+    args_memo_on: bool,
+    mirror_cache_limit: usize,
+    // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
+    mirror_misses: RefCell<super::FxMap<[u8; 12], mirror_cache::Miss>>,
+    #[cfg(target_os = "macos")]
+    cache_working: RefCell<(u64, super::FxSet<[u8; 12]>)>,
+    mirror_cache: RefCell<super::FxMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    mirror_cache_index: RefCell<mirror_cache::CacheIndex>,
+    dirty_cache_resources: RefCell<Vec<usize>>,
+    span_census: RefCell<super::FxMap<(u64, usize, usize), SpanCensus>>,
+    #[cfg(target_os = "macos")]
+    trace_mirrors: bool,
+    memory: Arc<PoolTable>,
+    /// A buffer over each pool, made the first time the GPU needs it.
+    buffers: RefCell<super::FxMap<usize, Rc<B::Buffer>>>,
+    /// Buffers over the title's own addresses, by page-aligned range ([`Self::title_alias`]).
+    aliases: TitleAliases<B::Buffer>,
+    /// New small and large wraps since the alias cache was last trimmed.
+    new_aliases: Cell<[usize; 2]>,
+    /// The pool table's mappings as [`Self::mapping_list`] last read them, and their generation.
+    maps: RefCell<Option<(u64, Rc<[Mapping]>)>>,
+    /// Pools released whose buffers went, not yet taken by [`Self::released_pools`].
+    released: RefCell<Vec<usize>>,
+    /// Released pools whose buffers and memory are kept until the work submitted before the host
+    /// heard of the release has finished ([`Self::let_go_of_pools`]).
+    held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
+    /// The pool-table generation [`Self::follow_title_pages`] last looked at.
+    followed: Cell<u64>,
+    /// The pool-table generation [`Self::follow_title_pages`] last finished running for.
+    followed_done: Cell<u64>,
+    /// The highest pool-table generation at which a pool was actually released (`forget_released`).
+    pool_released_gen: Cell<u64>,
+    resources: RefCell<super::FxMap<usize, Res<Rc<B::Texture>>>>,
+    #[cfg(target_os = "macos")]
+    bake_buffers: RefCell<Option<(u64, BakeBuffers)>>,
+    #[cfg(target_os = "macos")]
+    desc_resources: RefCell<Option<(u64, DescResources)>>,
+    /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
+    /// ([`Self::own_buffer`]).
+    own: OwnBuffers<B::Buffer>,
+    /// Released `own_buffer` wraps still waiting for the backend and in-flight GPU work to let go.
+    pending_own: RefCell<Vec<PendingOwnWrap>>,
+    /// Buffers registered in the host's own memory so far ([`Self::register_own_buffer`]), and
+    /// that count when [`Self::refresh_spans`] last tried the null-view entries again.
+    own_made: Cell<u64>,
+    own_seen: Cell<u64>,
+    /// Counts changes to [`Self::resources`], so unrealized table entries retry once registered.
+    resources_epoch: std::cell::Cell<u64>,
+    /// Counts removals from [`Self::resources`], so off-lock selective epoch checks fall back cleanly
+    /// if a resource was forgotten since snapshot capture.
+    resources_removed_epoch: std::cell::Cell<u64>,
+    /// Bumped whenever `apply_deferred` modifies a descriptor heap slot under `TITLE`.
+    #[cfg(target_os = "macos")]
+    deferred_epoch: std::cell::Cell<u64>,
+    /// Last `deferred_epoch` at which each heap start was touched by `apply_deferred`.
+    #[cfg(target_os = "macos")]
+    deferred_heaps: RefCell<super::FxMap<u64, u64>>,
+    /// Per-submission off-lock descriptor preparation consumed by `remirror_tables_with_proof`.
+    #[cfg(target_os = "macos")]
+    remirror_prepared: RefCell<Option<Rc<super::packet_prep_remirror::Prepared>>>,
+    /// Cached live-resource validation and host format for keys currently in [`Self::resources`].
+    known_resources: RefCell<super::FxMap<usize, KnownResource>>,
+    /// Scratch buffer reused when collecting unique resource dependencies for `clean_tables`.
+    scratch_res_deps: RefCell<Vec<(usize, u64)>>,
+    /// Scratch batch buffers reused across `remirror_tables` and `mirror_deferred` calls.
+    scratch_raw_bufs: RefCell<Vec<BufferEntry<Rc<B::Buffer>>>>,
+    scratch_raw_descs: RefCell<Vec<(usize, B::Descriptor)>>,
+    scratch_views: RefCell<quick_run::Views>,
+    /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
+    /// a re-registration always gets a fresh nonzero version, even at the same title address.
+    resource_versions: RefCell<super::FxMap<usize, u64>>,
+    /// Textures made without their top levels (`BAREMETAL_TEXTURE_DROP_TOP_MIP`): key to
+    /// (levels dropped, levels the host texture has).
+    dropped: RefCell<super::FxMap<usize, (usize, usize)>>,
+    heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
+    view_heap: view_heap::ViewHeap<B>,
+    contract: RefCell<Contract<B>>,
+    /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
+    /// 64 KiB aligned start and length.
+    spans: RefCell<super::FxMap<(usize, usize), Span<B>>>,
+    /// Span buffers whose range the title has mapped differently since, with the submission
+    /// count they were replaced at and the backend's work mark then. The heap entries that showed
+    /// one are written again at the next submission ([`Self::refresh_spans`]); the buffer is kept
+    /// until the work submitted before it was replaced has finished (where the backend cannot tell,
+    /// for [`SPAN_GRACE`] submissions more).
+    retired_spans: RefCell<std::collections::VecDeque<RetiredSpan<B::Buffer>>>,
+    /// The pool-table generation [`Self::refresh_spans`] last ran for.
+    span_generation: std::cell::Cell<u64>,
+    /// The pool-table generation [`Self::refresh_spans`] last finished running for.
+    spans_done: std::cell::Cell<u64>,
+    /// Span buffers made so far (each gets the next number as its version).
+    spans_made: std::cell::Cell<u64>,
+    /// [`Self::spans_made`] when [`Self::refresh_spans`] last looked through the entries that show
+    /// a span.
+    spans_looked: std::cell::Cell<u64>,
+    /// Calls of [`Self::execute`] so far.
+    submissions: std::cell::Cell<u64>,
+    /// Draws and dispatches dropped because they read a root parameter the title never set.
+    unset_roots: std::cell::Cell<u64>,
+    /// Draws and clears dropped because none of their targets has a host texture.
+    no_targets: std::cell::Cell<u64>,
+    /// Whole-target clears folded into the next render pass's load action (`fold_clears`).
+    folded_clears: std::cell::Cell<u64>,
+    /// Commands dropped because they name title memory outside every mapped pool.
+    unmapped: std::cell::Cell<u64>,
+    /// With `BAREMETAL_TRACE_TARGETS`: those commands by kind and error text (at most 512 kinds).
+    unmapped_kinds: RefCell<HashMap<String, u64>>,
+    /// Heap entries cleared because the texture they showed was released.
+    cleared: std::cell::Cell<u64>,
+    /// Commands dropped because the host could not prepare them for another reason.
+    failed: std::cell::Cell<u64>,
+    /// Passes handed to the backend.
+    passes: std::cell::Cell<u64>,
+    /// The value writes of submissions that never committed and waited for a fence value not yet
+    /// reached, oldest first ([`Self::pay_held_fills`]).
+    held_fills: RefCell<std::collections::VecDeque<HeldFills<B>>>,
+    /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
+    typed_views: std::cell::Cell<u64>,
+    /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
+    /// taken by [`Self::take_written`].
+    written: RefCell<Option<super::FxSet<usize>>>,
+    /// The same keys always, for the title side to stop filling them from title memory
+    /// ([`Self::take_gpu_written`]).
+    gpu_written: RefCell<super::FxSet<usize>>,
+    /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
+    evicted: RefCell<super::FxSet<usize>>,
+    #[cfg(target_os = "macos")]
+    texture_give_ups: std::cell::Cell<u64>,
+    /// Covered placed copies stay null until the title places them again. Unlike budget
+    /// evictions, merely reading or copying an old descriptor cannot revive them.
+    covered: RefCell<super::FxSet<usize>>,
+    /// Evicted textures an entry's record named since the last [`Self::take_wanted`].
+    wanted: RefCell<Vec<usize>>,
+    /// Textures a heap entry showed through an unordered access view: what a shader may write,
+    /// so the host texture may hold what title memory does not and is never given up.
+    unordered: RefCell<super::FxSet<usize>>,
+    /// The depth textures among the title's, by key, as their descriptions say
+    /// ([`Self::register_depth`]).
+    depths: DepthTextures<B::Texture>,
+    /// Their writable twins ([`super::twin`]), each made at the first unordered access view of
+    /// its texture; `None` where the host could make none.
+    twins: RefCell<super::FxMap<usize, Option<Rc<Twin<B>>>>>,
+    /// Depth keys whose colour SRVs were mirrored before their writable twin existed and must be
+    /// re-mirrored once the current mirror or clear lookup releases `resources` (#230).
+    twin_remirror: RefCell<Vec<usize>>,
+    /// Copies between a depth texture and its twin so far, either way.
+    twin_copies: std::cell::Cell<u64>,
+    /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
+    /// what an unordered access clear can clear.
+    clearable: RefCell<super::FxSet<usize>>,
+    /// #533: pool-backed blocks held from the title's allocator until the fence of their release
+    /// (`BAREMETAL_HOLD_UNTIL_FENCE`), in their own fence-ordered queue
+    /// ([`hold_until_fence::FenceHolds`]) so a title-lock drop that reclaims memory pays one
+    /// fence check, not a walk of every held block. Declared before [`Self::held_memory`], whose
+    /// `Drop` frees what it can first.
+    #[cfg(target_os = "macos")]
+    fence_holds: RefCell<super::hold_until_fence::FenceHolds>,
+    /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
+    /// were still live in Metal. Declared last so all host-held buffers, caches, and heaps drop
+    /// before [`HeldMemories::drop`] frees any backing memory.
+    #[cfg(target_os = "macos")]
+    held_memory: RefCell<HeldMemories>,
+}
+
+/// Warns that a dropped command was a fill: a bottom-of-pipe value write, which another queue's
+/// list (or this queue's next segment) may wait for with no other way to go on.
+fn lost_fill<B: GraphicsBackend>(c: &Cmd<B>, why: &str) {
+    // Once per page: a title writes the same unmapped words every frame.
+    static PAGES: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if let Cmd::Fill { dst, len, value } = c {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if pages.len() < 50 && pages.insert(dst >> 12) {
+            tracing::warn!("native host drops a value write: byte {value:#x} x{len} at {dst:#x}: {why}");
+        }
+    }
+}
+
+/// How the error of a root parameter read with nothing set in it ends ([`NativeHost::execute`]
+/// drops that draw or dispatch alone).
+const NEVER_SET: &str = "was never set";
+
+/// How the error of title memory outside every mapped pool ends ([`NativeHost::execute`] drops
+/// that command alone).
+const NOT_MAPPED: &str = "is not in a mapped pool";
+
+/// The host's side of the pool-offset contract ([`super::addr`]).
+/// A buffer over a title range whose 64 KiB pages come from several pools, or from places of one
+/// pool that are not next to each other: an alias of those pages side by side
+/// (`ComputeBackend::wrap_title_span`).
+struct Span<B: GraphicsBackend> {
+    buf: Rc<B::Buffer>,
+    /// Where the alias is mapped: title address `start + n` is `base + n`.
+    base: *mut u8,
+    /// What the range showed when the alias was made (`PoolTable::covering`).
+    layout: Vec<(usize, usize, usize, usize)>,
+    /// The pool-table generation the layout was last checked in.
+    generation: u64,
+    /// Which buffer this is of those made for the range: a heap entry written for another one
+    /// shows a buffer since replaced.
+    version: u64,
+    used: u64,
+}
+
+/// How many submissions a replaced span buffer outlives the rewrite of the heap entries that
+/// showed it, on a backend that cannot tell when submitted work has finished
+/// (`ComputeBackend::work_mark` is `None`). Where it can (Metal), the buffer is kept until the
+/// work submitted before it was replaced has finished, however many submissions that takes: a
+/// count let a buffer go (and its alias be unmapped) while command buffers that read it were
+/// still queued behind held work, and the GPU then faulted on the unmapped pages (docs/hang-notes.md).
+const SPAN_GRACE: u64 = 64;
+
+/// Released pools ([`NativeHost::held_pools`]): the pool-table generation of the release, the
+/// backend's work mark (updated after dirty heaps are flushed once `follow_title_pages` has
+/// rewritten or cleared stale heap entries), whether dirty heaps were flushed for this batch,
+/// the buffers (pool buffers and invalidated title aliases) kept alive, and the released pool ids.
+struct HeldPools<Buf> {
+    release_gen: u64,
+    mark: Option<u64>,
+    flushed: bool,
+    buffers: Vec<Rc<Buf>>,
+    ids: Vec<usize>,
+}
+
+/// Whether released pools held with work mark `mark` may go: once the work before the mark has
+/// finished (`done`); at once on a backend that cannot tell (`None`), as before.
+fn pool_may_go(mark: Option<u64>, done: impl FnOnce(u64) -> bool) -> bool {
+    mark.is_none_or(done)
+}
+
+/// A replaced span buffer ([`NativeHost::retired_spans`]): the submission count when it was
+/// replaced, the backend's work mark then, and the buffer.
+type RetiredSpan<Buf> = (u64, Option<u64>, Rc<Buf>);
+
+/// Whether a replaced span buffer retired at submission `at` with work mark `mark` may go at
+/// submission `now`: once the work before `mark` has finished (`done`), or without a mark after
+/// [`SPAN_GRACE`] submissions.
+fn span_may_go(at: u64, mark: Option<u64>, now: u64, done: impl FnOnce(u64) -> bool) -> bool {
+    match mark {
+        Some(mark) => done(mark),
+        None => at + SPAN_GRACE <= now,
+    }
+}
+
+/// The most heap entries with a view of unmapped memory that are tried again when the pool table
+/// changes ([`NativeHost::refresh_spans`]).
+const UNMAPPED_ENTRIES: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// Heap entries [`NativeHost::refresh_spans`] mirrored again on this thread (tests: what a
+    /// look costs).
+    pub(crate) static SPAN_REFRESH_TRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Looks of [`NativeHost::refresh_spans`] through the entries that show a span.
+    pub(crate) static SPANNED_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A span's key (64 KiB aligned start and length) and the version of its buffer.
+pub(super) type SpanRef = ((usize, usize), u64);
+
+/// The longest title range one span buffer covers.
+const SPAN_LIMIT: usize = 1 << 30;
+const IDLE_SPANS: usize = 1024;
+
+struct Contract<B: GraphicsBackend> {
+    pairs: Pairs,
+    /// The memory the null view (pair 0) has, with size 0.
+    null: Option<Rc<Pages<B>>>,
+    /// The lock words of 64-bit image atomics under locks ([`NativeHost::lock_words`]).
+    locks: Option<Rc<Pages<B>>>,
+    /// A resource heap of the host's own, for shaders that need the pairs and the title bound none.
+    heap: Option<Rc<NativeHeap<B>>>,
+}
+
+impl<B: GraphicsBackend> Default for Contract<B> {
+    fn default() -> Self {
+        Contract {
+            pairs: Pairs::default(),
+            null: None,
+            locks: None,
+            heap: None,
+        }
+    }
+}
+
+// By hand: `B` itself is not `Clone`.
+impl<B: GraphicsBackend> Clone for Prep<B> {
+    fn clone(&self) -> Self {
+        Prep {
+            root: self.root.clone(),
+            ps_root: self.ps_root.clone(),
+            bufs: self.bufs.clone(),
+            vertex: self.vertex.clone(),
+            index: self.index.clone(),
+            blit: self.blit.clone(),
+            indirect: self.indirect.clone(),
+            count: self.count.clone(),
+            heap: self.heap.clone(),
+            heap_all_stages: self.heap_all_stages,
+            heap_all_buffer_stages: self.heap_all_buffer_stages,
+            heap_all_writes: self.heap_all_writes,
+            heap_ranges: self.heap_ranges,
+            heap_ranges_complete: self.heap_ranges_complete,
+        }
+    }
+}
+
+/// The fills of a submission that never committed, held on the CPU until every fence it waited
+/// for reaches its value (#484).
+struct HeldFills<B: GraphicsBackend> {
+    waits: Vec<(Rc<B::Fence>, u64)>,
+    /// Title address, length and byte value of each fill, in queue order. The address is
+    /// resolved again when the fill is paid: the title may have unmapped it meanwhile.
+    fills: Vec<(u64, usize, u8)>,
+}
+
+/// What one command resolved to: title addresses are made into buffers here, kept alive until the
+/// submission has been handed over.
+struct Prep<B: GraphicsBackend> {
+    root: RootArgs,
+    /// The pixel stage's own arguments.
+    ps_root: Option<RootArgs>,
+    bufs: Vec<Rc<B::Buffer>>,
+    vertex: Vec<(usize, Rc<B::Buffer>, *const u8)>,
+    index: Option<(Rc<B::Buffer>, *const u8)>,
+    blit: Vec<(Rc<B::Buffer>, *const u8)>,
+    /// The `ExecuteIndirect` argument record.
+    indirect: Option<(Rc<B::Buffer>, *const u8)>,
+    /// Its count buffer word and the record's index.
+    count: Option<(Rc<B::Buffer>, *const u8, u32)>,
+    /// The resource heap the work needs in place of the one the title bound (none bound).
+    heap: Option<Rc<NativeHeap<B>>>,
+    /// Unbounded stage bits (`STAGE_FIRST`, `STAGE_FRAGMENT`), whether any unbounded stage may
+    /// write to the resource heap, and `[start, end)` into `execute`'s shared `HeapRange` buffer.
+    heap_all_stages: u8,
+    heap_all_buffer_stages: u8,
+    heap_all_writes: bool,
+    heap_ranges: (usize, usize),
+    heap_ranges_complete: bool,
+}
+
+fn push_stage_heap_ranges<B: GraphicsBackend>(
+    stage: &StageHeapAccess,
+    fragment: bool,
+    root: &[Option<Root<B>>],
+    bound_heap: Option<&Rc<NativeHeap<B>>>,
+    p: &mut Prep<B>,
+    ranges_from: usize,
+    ranges: &mut Vec<HeapRange>,
+) {
+    if stage.unbounded {
+        let bit = if fragment { STAGE_FRAGMENT } else { STAGE_FIRST };
+        p.heap_all_stages |= bit;
+        if stage.unbounded_buffers {
+            p.heap_all_buffer_stages |= bit;
+        }
+        p.heap_all_writes |= stage.unbounded_writes;
+        if stage.unbounded_writes {
+            return;
+        }
+    }
+    let max_idx = baremetal_shader::emit::HEAP_VIEWS as usize - 1;
+    let mut push = |start: usize, end: usize, writes: bool, pool_pairs: bool| {
+        if start >= end || (stage.unbounded_buffers && !writes) {
+            return;
+        }
+        if ranges.len() > ranges_from
+            && let Some(last) = ranges.last_mut()
+            && last.end == start
+            && last.writes == writes
+            && last.fragment == fragment
+            && last.pool_pairs == pool_pairs
+        {
+            last.end = end;
+        } else {
+            ranges.push(HeapRange {
+                start,
+                end,
+                writes,
+                fragment,
+                pool_pairs,
+            });
+        }
+    };
+    let mut included_pairs = false;
+    for &elem in &stage.bounded {
+        match elem {
+            StageHeapElem::Table { slot, offset, writes } => {
+                if let Some(Some(Root::Table(h, at))) = root.get(usize::from(slot))
+                    && h.kind == HeapKind::Resource
+                {
+                    let idx = *at + offset as usize;
+                    p.heap_ranges_complete &= idx <= max_idx;
+                    let idx = idx.min(max_idx);
+                    push(idx, idx + 1, writes, false);
+                } else {
+                    p.heap_ranges_complete = false;
+                }
+            }
+            StageHeapElem::Pairs { .. } => {
+                if std::mem::replace(&mut included_pairs, true) {
+                    continue;
+                }
+                let writes = stage.bounded.iter().any(|e| matches!(e, StageHeapElem::Pairs { writes: true }));
+                if let Some(bh) = bound_heap {
+                    let pairs = bh.pairs.get().1;
+                    p.heap_ranges_complete &= pairs > 0;
+                    push(bh.count, bh.count + 2 * pairs, writes, true);
+                } else {
+                    p.heap_ranges_complete = false;
+                }
+            }
+            StageHeapElem::RootPair { dword, writes } => {
+                let args = if fragment {
+                    p.ps_root.as_ref().unwrap_or(&p.root)
+                } else {
+                    &p.root
+                };
+                let at = dword as usize * 4;
+                if let Some(bytes) = args.0.get(at..at + 4) {
+                    let idx = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+                    p.heap_ranges_complete &= idx <= max_idx;
+                    let idx = idx.min(max_idx);
+                    push(idx, idx + 1, writes, false);
+                } else {
+                    p.heap_ranges_complete = false;
+                }
+            }
+            StageHeapElem::Fixed { index, writes } => {
+                let idx = (index as usize).min(max_idx);
+                p.heap_ranges_complete &= idx == index as usize;
+                push(idx, idx + 1, writes, false);
+            }
+        }
+    }
+}
+
+/// The bytes of an `ExecuteIndirect` argument record of `cmd`'s kind.
+fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
+    match cmd {
+        Cmd::Draw { call: DrawCall::Indexed { .. } | DrawCall::InstancedRect, .. } => 20,
+        Cmd::Draw { call: DrawCall::Arrays { .. } | DrawCall::Rects, .. } => 16,
+        _ => 12,
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Group {
+    #[cfg(target_os = "macos")]
+    Ambient(usize),
+    #[cfg(target_os = "macos")]
+    Upscale(usize),
+    Compute(usize, usize),
+    Blit(usize, usize),
+    Render(usize, usize),
+    Clear(usize),
+    /// A draw pass that clears whole targets in its load actions instead of in passes of their
+    /// own ([`fold_clears::fold`], `BAREMETAL_RENDER_FOLD_CLEARS`).
+    ClearedRender { clears: Vec<usize>, a: usize, b: usize },
+}
+
+type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
+
+fn heaps<B: GraphicsBackend>(h: &HeapPair<B>) -> Heaps<'_, B> {
+    Heaps {
+        resource: h.0.as_ref().map(|h| &h.heap),
+        sampler: h.1.as_ref().map(|h| &h.heap),
+    }
+}
+
+/// The title's record in descriptor slot `handle` (tag, view index, generation).
+fn record_at(handle: u64) -> [u8; 12] {
+    record_read(handle).0
+}
+
+/// [`record_at`], and whether the record could be read (zeros when not).
+fn record_read(handle: u64) -> ([u8; 12], bool) {
+    let mut r = [0u8; 12];
+    let read = super::safe_read(handle as *const u8, &mut r);
+    (r, read)
+}
+
+/// [`record_at`] with a plain load, for a slot of a heap whose memory is known readable
+/// ([`NativeHost::records_readable`]).
+///
+/// # Safety
+/// `handle..handle + 12` is mapped readable. The title may store to it meanwhile, as it may
+/// between any two reads of the kernel path.
+pub(in crate::native) unsafe fn record_loaded(handle: u64) -> [u8; 12] {
+    // SAFETY: the caller's. Volatile: the bytes are the title's, never assumed unchanged.
+    unsafe { (handle as *const [u8; 12]).read_volatile() }
+}
+
+/// Whether two records are the same bytes: two integer compares, not a call.
+#[inline(always)]
+pub(in crate::native) fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
+    let words = |r: &[u8; 12]| {
+        (u64::from_ne_bytes(r[..8].try_into().expect("8 bytes")), u32::from_ne_bytes(r[8..].try_into().expect("4 bytes")))
+    };
+    words(a) == words(b)
+}
+
+pub(in crate::native) const META_SPANNED: u16 = 1 << 0;
+pub(in crate::native) const META_UNMAPPED: u16 = 1 << 1;
+pub(in crate::native) const META_OWN: u16 = 1 << 2;
+pub(in crate::native) const META_TITLE: u16 = 1 << 3;
+pub(in crate::native) const META_IMAGE: u16 = 1 << 4;
+pub(in crate::native) const META_TWIN_UAV: u16 = 1 << 5;
+pub(in crate::native) const META_TWIN_SRV: u16 = 1 << 6;
+pub(in crate::native) const META_DEPTH_SRV: u16 = 1 << 7;
+pub(in crate::native) const META_TYPED: u16 = 1 << 8;
+pub(in crate::native) const META_AUX: u16 =
+    META_SPANNED | META_UNMAPPED | META_OWN | META_TWIN_UAV | META_TWIN_SRV | META_DEPTH_SRV;
+pub(in crate::native) const META_ALL: u16 = (1 << 9) - 1;
+
+#[derive(Clone, Copy)]
+enum KnownResource {
+    NotResource,
+    Resource(Option<Format>),
+}
+
+/// Mirror timestamps track title memory and resource changes; metadata bitmask tracks populated heap side tables.
+/// same title address to another pool slice without changing the descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorStamp {
+    record: [u8; 12],
+    memory: u64,
+    /// An address-only buffer record naming zero cannot change without a record rewrite.
+    fixed_null: bool,
+    /// The quick path cleared the slot's auxiliary view state when publishing this stamp.
+    quick_buffer: bool,
+    /// This descriptor has no `NativeHost::resources` dependency at all (e.g. inline CBV,
+    /// sampler, or placed buffer), so unrelated `resources_epoch` bumps never invalidate it.
+    no_resources: bool,
+    /// Registered non-placed image, sampler, or `addr == 0` buffer: never reads `PoolTable`.
+    pub(in crate::native) no_memory: bool,
+    /// Single-mapping pool buffer (`title_views`) or span (`spanned`) audited by
+    /// `follow_title_pages` and `refresh_spans` on every `PoolTable` change.
+    pub(in crate::native) mem_followed: bool,
+    /// Bitmask of `META_*` per-slot side tables populated on `NativeHeap` by this mirror.
+    pub(in crate::native) meta: u16,
+    /// The single key this view names and its version. None uses the global epoch instead
+    /// (address-only views, samplers, and UAVs with a separate counter resource).
+    resources: Option<(usize, u64)>,
+    /// Global epoch when the dependency was last checked, so the usual table scan needs no
+    /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
+    epoch: Cell<u64>,
+}
+
+impl MirrorStamp {
+    #[inline]
+    pub(in crate::native) fn meta(&self) -> u16 {
+        self.meta
+    }
+}
+
+impl Nothing {
+    fn of(e: crate::descriptor::RecordError) -> Self {
+        use crate::descriptor::RecordError;
+        match e {
+            RecordError::Empty => Nothing::Empty,
+            RecordError::Foreign => Nothing::Foreign,
+            RecordError::Stale => Nothing::DeadView,
+        }
+    }
+
+    /// Why `view`, which `decode` made nothing of, did not decode.
+    fn undecoded<T, S: std::hash::BuildHasher>(view: &crate::descriptor::View, resources: &HashMap<usize, Res<T>, S>) -> Self {
+        use crate::descriptor::View;
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) if !resources.contains_key(r) => Nothing::Unregistered,
+            _ => Nothing::Unknown,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn metric(self) -> Metric {
+        match self {
+            Nothing::Empty => Metric::MissEmpty,
+            Nothing::Foreign => Metric::MissForeign,
+            Nothing::DeadView => Metric::MissDeadView,
+            Nothing::Unregistered => Metric::MissUnregistered,
+            Nothing::Unknown => Metric::MissUnknown,
+        }
+    }
+}
+
+impl<B: DescriptorBackend> NativeHost<B> {
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn enable_descriptor_batch_for_test(&mut self) {
+        self.descriptor_batch = descriptor_batch::Mode::On;
+    }
+
+    pub fn new(backend: B) -> Self {
+        Self::with_memory(backend, Arc::new(PoolTable::default()))
+    }
+
+    /// A host over a pool table the pool observer already feeds.
+    pub fn with_memory(backend: B, memory: Arc<PoolTable>) -> Self {
+        NativeHost {
+            backend,
+            keep_placed_srv: baremetal_core::switches::TEXTURE_KEEP_PLACED_SRV.on(),
+            span_prune: baremetal_core::switches::SPAN_PRUNE.on(),
+            cache_mirrors: std::env::var_os("BAREMETAL_MIRROR_CACHE").is_none_or(|v| v != "0"),
+            cache_keep: mirror_cache::keep_untouched(),
+            mirror_cache: RefCell::default(),
+            mirror_cache_index: RefCell::default(),
+            dirty_cache_resources: RefCell::default(),
+            span_census: RefCell::default(),
+            mirror_cache_limit: std::env::var("BAREMETAL_MIRROR_CACHE_LIMIT").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(mirror_cache::CACHE_LIMIT),
+            mirror_misses: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            cache_working: RefCell::default(),
+            dense_entries: std::env::var("BAREMETAL_DENSE_ENTRIES").as_deref() != Ok("0"),
+            record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
+            prep_scope: Cell::new(0),
+            quick: RefCell::default(),
+            quick_hints: RefCell::default(),
+            #[cfg(test)]
+            quick_mirrored: Cell::new(0),
+            census_cache: baremetal_core::switches::TEXTURE_CENSUS_CACHE.on(),
+            quick_buffer_cleanup: mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_BUFFER_CLEANUP),
+            quick_run: quick_run::Switch::new(mirror_cache::PrepMode::read(&baremetal_core::switches::QUICK_RUN)),
+            pool_map_signature: mirror_cache::PrepMode::read(&baremetal_core::switches::POOL_MAP_SIGNATURE),
+            fast_buffers: std::env::var("BAREMETAL_BUFFER_FAST").as_deref() != Ok("0"),
+            follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
+            follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
+            descriptor_batch: descriptor_batch::Mode::from_switch(),
+            table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
+            desc_sites: desc_sites::Mode::from_switch(),
+            table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
+            clean_tables: Default::default(),
+            note_written_memo: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_MEMO),
+            last_pool: RefCell::default(),
+            named_cache: RefCell::default(),
+            release_generation: Cell::new(u64::MAX),
+            args_memo: RefCell::new(ArgsMemo {
+                at: (u64::MAX, 0),
+                bufs: super::FxMap::default(),
+                views: super::FxMap::default(),
+            }),
+            args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
+            #[cfg(target_os = "macos")]
+            trace_mirrors: frame_time::enabled(),
+            memory,
+            buffers: RefCell::default(),
+            aliases: RefCell::default(),
+            new_aliases: Cell::default(),
+            released: RefCell::default(),
+            held_pools: RefCell::default(),
+            followed: Cell::new(0),
+            followed_done: Cell::new(u64::MAX),
+            pool_released_gen: Cell::new(0),
+            maps: RefCell::default(),
+            resources: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            bake_buffers: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            desc_resources: RefCell::default(),
+            own: RefCell::default(),
+            pending_own: RefCell::default(),
+            own_made: Cell::new(0),
+            own_seen: Cell::new(0),
+            resources_epoch: std::cell::Cell::new(0),
+            resources_removed_epoch: std::cell::Cell::new(0),
+            #[cfg(target_os = "macos")]
+            deferred_epoch: std::cell::Cell::new(0),
+            #[cfg(target_os = "macos")]
+            deferred_heaps: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            remirror_prepared: RefCell::default(),
+            known_resources: RefCell::default(),
+            scratch_res_deps: RefCell::default(),
+            scratch_raw_bufs: RefCell::default(),
+            scratch_raw_descs: RefCell::default(),
+            scratch_views: RefCell::default(),
+            resource_versions: RefCell::default(),
+            dropped: RefCell::default(),
+            heaps: RefCell::default(),
+            view_heap: Default::default(),
+            contract: RefCell::default(),
+            spans: RefCell::default(),
+            retired_spans: RefCell::default(),
+            // Not a generation the table has: the first submission checks.
+            span_generation: std::cell::Cell::new(u64::MAX),
+            spans_done: std::cell::Cell::new(u64::MAX),
+            spans_made: std::cell::Cell::new(0),
+            // Not a count the host has had: the first look goes through them.
+            spans_looked: std::cell::Cell::new(u64::MAX),
+            submissions: std::cell::Cell::new(0),
+            unset_roots: std::cell::Cell::new(0),
+            no_targets: std::cell::Cell::new(0),
+            folded_clears: std::cell::Cell::new(0),
+            unmapped: std::cell::Cell::new(0),
+            unmapped_kinds: RefCell::default(),
+            cleared: std::cell::Cell::new(0),
+            failed: std::cell::Cell::new(0),
+            passes: std::cell::Cell::new(0),
+            held_fills: RefCell::default(),
+            typed_views: std::cell::Cell::new(0),
+            written: Default::default(),
+            gpu_written: Default::default(),
+            evicted: Default::default(),
+            #[cfg(target_os = "macos")]
+            texture_give_ups: Default::default(),
+            covered: Default::default(),
+            wanted: Default::default(),
+            unordered: Default::default(),
+            depths: RefCell::default(),
+            twins: RefCell::default(),
+            twin_remirror: RefCell::default(),
+            twin_copies: std::cell::Cell::new(0),
+            clearable: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            fence_holds: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            held_memory: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            texture_gpu_writes: RefCell::default(),
+        }
+    }
+
+    /// Texture `key` was made a render target: an unordered access clear of it is a render
+    /// pass's load action ([`Self::unordered_clear_target`]).
+    pub fn register_attachable(&self, key: usize) {
+        self.clearable.borrow_mut().insert(key);
+    }
+
+    /// Copies between a depth texture and its writable twin so far ([`super::twin`]).
+    pub fn twin_copies(&self) -> u64 {
+        self.twin_copies.get()
+    }
+
+    /// Texture `key`, registered as `texture`, is a depth texture as `desc` says: an unordered
+    /// access view of it shows a plane of a writable twin instead ([`super::twin`]).
+    pub fn register_depth(&self, key: usize, texture: &Rc<B::Texture>, desc: &TextureDesc) {
+        if super::twin::plane_formats(desc.format).is_some() {
+            self.twins.borrow_mut().remove(&key);
+            self.depths.borrow_mut().insert(key, (texture.clone(), *desc));
+            self.resources_changed(key);
+        }
+    }
+
+    /// Plane `plane` of the twin of depth texture `key`, if it has one (tests read it back).
+    #[cfg(test)]
+    #[cfg(target_os = "macos")]
+    pub(crate) fn twin_plane_of(&self, key: usize, plane: usize) -> Option<Rc<B::Texture>> {
+        Some(self.twins.borrow().get(&key)?.as_ref()?.planes.get(plane)?.texture.clone())
+    }
+
+    /// What an unordered access clear of `view` clears: the level of a texture the view names
+    /// (the plane of its twin, for a depth texture), as an attachment, with its host format when
+    /// known and a description for traces; or a buffer view's range. A texture the host has not
+    /// realized gives `None`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn unordered_clear_target(&self, view: &crate::descriptor::View) -> Option<(ClearTarget<B>, String, (u32, u32))> {
+        let resources = self.resources.borrow();
+        match decode(view, &resources)? {
+            Decoded::Buffer { addr, size, .. } => Some((ClearTarget::Buffer(addr, size as usize), "buffer".into(), (size, 0))),
+            Decoded::Image { resource, mips, slices, .. } => {
+                let Some(Res::Texture(texture)) = resources.get(&resource) else { return None };
+                let texture = texture.clone();
+                let regions = baremetal_core::switch_on!(baremetal_core::switches::UAV_CLEAR_REGIONS);
+                let info = texture_info_of(resource).or_else(|| {
+                    let (address, desc) = regions.then(|| super::uav_clear_regions::placed_texture(view)).flatten()?;
+                    crate::resource::placed_info(address, desc)
+                });
+                let (format, size) = info.as_ref().map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
+                if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
+                    return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
+                }
+                if self.depths.borrow().contains_key(&resource) {
+                    return None;
+                }
+                let attachable = self.clearable.borrow().contains(&resource);
+                let mip = mips.map_or(0, |m| m.0 as usize);
+                if regions
+                    && let Some(desc) = info.and_then(|i| i.desc())
+                    && desc.dim != TexDim::D3
+                {
+                    let target = super::uav_clear_regions::target(&self.backend, texture, &desc, mip, slices, attachable)?;
+                    return Some((target, format!("texture of format {format} level {mip}"), size));
+                }
+                if !attachable {
+                    return None;
+                }
+                let own = info_format(resource);
+                let target = if mip == 0 {
+                    texture
+                } else {
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own?, dim: None, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY }).ok()?)
+                };
+                Some((ClearTarget::Texture(target, own), format!("texture of format {format} level {mip}"), size))
+            }
+            Decoded::Sampler { .. } => None,
+        }
+    }
+
+    /// The format an unordered access clear of `view` writes to twin `plane` of depth texture
+    /// `resource` in: the plane's own (`twin::plane_formats`), whatever the view's, as the plane
+    /// is a texture of that format; but R16_UNORM for a 16-bit unorm view of a float plane (the
+    /// console's 16-bit depth held as host float depth), so a uint clear's 16 bits are its value.
+    #[cfg(target_os = "macos")]
+    fn twin_clear_format(&self, resource: usize, plane: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<Format> {
+        use crate::descriptor::View;
+        let desc = self.depths.borrow().get(&resource)?.1;
+        let twins = self.twins.borrow();
+        let i = twins.get(&resource)?.as_ref()?.planes.iter().position(|p| Rc::ptr_eq(&p.texture, plane))?;
+        let physical = twin::plane_formats(desc.format)?.get(i)?.0;
+        let requested = match view {
+            View::Unordered(_, _, Some(d)) => super::descriptors::format(d[0]),
+            View::Placed(_, _, d) => super::descriptors::format(d[0]),
+            _ => None,
+        };
+        Some(match (physical, requested) {
+            (Format::R32Float, Some(Format::R16Unorm)) => Format::R16Unorm,
+            _ => physical,
+        })
+    }
+
+    /// The title texture the table bound at root `slot` shows at `entry` (debugging).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn table_texture(&self, root: &[Option<Root<B>>], slot: usize, entry: usize) -> Option<usize> {
+        let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
+        if h.kind != HeapKind::Resource || at + entry >= h.count {
+            return None;
+        }
+        match crate::descriptor::view(h.start + (at + entry) as u64 * Self::step(h.kind))? {
+            crate::descriptor::View::Shader(r, Some(d)) | crate::descriptor::View::Unordered(r, _, Some(d)) if d[1] != 1 => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Resolves the exact bound image at submission, including trimmed mips and typed views.
+    #[cfg(target_os = "macos")]
+    fn ambient_image(
+        &self, root: &[Option<Root<B>>], (slot, entry): (usize, usize), write: bool,
+    ) -> Option<Rc<B::Texture>> {
+        use crate::descriptor::View;
+        let Some(Some(Root::Table(heap, start))) = root.get(slot) else { return None };
+        let index = start.checked_add(entry)?;
+        if heap.kind != HeapKind::Resource || index >= heap.count {
+            return None;
+        }
+        let view = crate::descriptor::view(heap.start + index as u64 * Self::step(heap.kind))?;
+        match &view {
+            View::Unordered(..) | View::Placed(true, ..) if write => {}
+            View::Shader(..) | View::Placed(false, ..) if !write => {}
+            _ => return None,
+        }
+        let resources = self.resources.borrow();
+        let Decoded::Image { resource, mips, slices, dim, format, swizzle, .. } = decode(&view, &resources)? else {
+            return None;
+        };
+        let Res::Texture(texture) = resources.get(&resource)? else { return None };
+        if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
+            let desc = twin::plane_view(format, mips, swizzle);
+            return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
+        }
+        let (Some(format), Some((first, count))) = (format.or_else(|| info_format(resource)), mips) else {
+            return Some(texture.clone());
+        };
+        // The resolve can bind the stencil plane of a packed depth-stencil resource.
+        // Ambient shading reads the depth plane of that same resource and subresource.
+        let format = if !write && format == Format::X32Stencil8 {
+            Format::D32FloatS8
+        } else {
+            format
+        };
+        let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+        let desc = ViewDesc {
+            format,
+            dim,
+            mips: super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips),
+            slices: slices.map_or((0, usize::MAX), |(a, b)| (a as usize, b as usize)),
+            swizzle,
+        };
+        self.backend.create_texture_view(texture, &desc).ok().map(Rc::new)
+    }
+
+    /// Every twin plane there is: its depth texture's key, the plane's index, its texture, and
+    /// the texture's width, height and bytes a texel (for traces).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn twin_planes(&self) -> Vec<TwinPlane<B::Texture>> {
+        let depths = self.depths.borrow();
+        let mut out = Vec::new();
+        for (key, twin) in self.twins.borrow().iter() {
+            let (Some(twin), Some((_, desc))) = (twin, depths.get(key)) else { continue };
+            let formats = twin::plane_formats(desc.format).unwrap_or(&[]);
+            for (i, p) in twin.planes.iter().enumerate() {
+                out.push((*key, i, p.texture.clone(), [desc.width, desc.height, formats.get(i).map_or(0, |f| f.1)]));
+            }
+        }
+        out
+    }
+
+    /// Every twin's depth texture with its key, the twin's depth plane, and the width, height
+    /// and bytes a texel of that plane (for traces).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn twin_depths(&self) -> Vec<TwinDepth<B::Texture>> {
+        let depths = self.depths.borrow();
+        let mut out = Vec::new();
+        for (key, twin) in self.twins.borrow().iter() {
+            let (Some(twin), Some((_, desc))) = (twin, depths.get(key)) else { continue };
+            let bytes = twin::plane_formats(desc.format).and_then(|f| f.first()).map_or(0, |f| f.1);
+            if let Some(p) = twin.planes.first() {
+                out.push((*key, twin.depth.clone(), p.texture.clone(), [desc.width, desc.height, bytes]));
+            }
+        }
+        out
+    }
+
+    /// A view of a depth plane: unordered views create a writable twin, and later colour
+    /// reads share it. All resource keys backed by one host texture share one plane-aware twin.
+    /// Depth-format reads stay on the depth texture. `BAREMETAL_DEPTH_TWINS=0` disables twins.
+    fn twin_plane(&self, resource: usize, depth: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<(Rc<B::Texture>, Format)> {
+        use crate::descriptor::View;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("BAREMETAL_DEPTH_TWINS").is_none_or(|v| v != "0")) {
+            return None;
+        }
+        let (unordered, d): (bool, &[u32]) = match view {
+            View::Unordered(_, _, Some(d)) => (true, d),
+            View::Shader(_, Some(d)) => (false, d),
+            View::Placed(unordered, _, d) => (*unordered, d),
+            _ => return None,
+        };
+        let (mip, plane) = if unordered { (d[2], d[3]) } else { (d[4], d[6]) };
+        if d[1] != 4 || (mip != 0 && (unordered || !twin::preserve_view())) {
+            return None;
+        }
+        // Only these view formats can show a plane (the match below), and a view in a depth
+        // format still registers its texture as before; checked first, so a colour texture's
+        // view (most of a frame's image entries) does not read the title's resource description,
+        // which costs tens of microseconds, at every mirror (derz92, on pull request 437).
+        let requested = super::descriptors::format(d[0])?;
+        if !(requested.is_depth()
+            || matches!(
+                requested,
+                Format::R32Float | Format::R32Uint | Format::R16Unorm | Format::R16Uint | Format::R8Uint
+            ))
+        {
+            return None;
+        }
+        if !self.depths.borrow().contains_key(&resource) {
+            let desc = texture_info_of(resource)?.desc()?;
+            self.register_depth(resource, depth, &desc);
+        }
+        let desc = self.depths.borrow().get(&resource)?.1;
+        let physical = twin::plane_formats(desc.format)?.get(plane as usize)?.0;
+        let format = match (physical, requested) {
+            (Format::R32Float, Format::R32Float | Format::R32Uint)
+            | (Format::R16Unorm, Format::R16Unorm | Format::R16Uint)
+            | (Format::R8Uint, Format::R8Uint) => requested,
+            // The console's 16-bit depth with stencil is held as host float depth.
+            (Format::R32Float, Format::R16Unorm) => Format::R32Float,
+            _ => return None,
+        };
+        let known = self.twins.borrow().values().flatten().find(|t| Rc::ptr_eq(&t.depth, depth)).cloned();
+        let twin = if let Some(twin) = known {
+            twin
+        } else {
+            if !unordered || self.twins.borrow().contains_key(&resource) {
+                return None;
+            }
+            let made = match Twin::new(&self.backend, depth, &desc) {
+                Ok(t) => {
+                    tracing::info!(format = ?desc.format, width = desc.width, height = desc.height, planes = t.planes.len(), mips = desc.mips, layers = desc.depth_or_layers, "a writable twin for a depth texture");
+                    Rc::new(t)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ?desc, "no writable twin for a depth texture: its unordered writes are lost");
+                    self.twins.borrow_mut().insert(resource, None);
+                    return None;
+                }
+            };
+            // Colour reads mirrored before the first UAV must now follow the twin too,
+            // including resource aliases that share this host texture and bindless SRVs
+            // outside any bound table (#230).
+            for (&key, res) in self.resources.borrow().iter() {
+                if matches!(res, Res::Texture(t) if Rc::ptr_eq(t, depth)) {
+                    self.resources_changed(key);
+                    self.twin_remirror.borrow_mut().push(key);
+                }
+            }
+            made
+        };
+        let texture = twin.planes.get(plane as usize)?.texture.clone();
+        self.twins.borrow_mut().insert(resource, Some(twin));
+        Some((texture, format))
+    }
+
+    fn flush_twin_remirror(&self) {
+        if self.twin_remirror.borrow().is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut *self.twin_remirror.borrow_mut());
+        for key in keys {
+            if matches!(self.resources.borrow().get(&key), Some(Res::Texture(_))) {
+                self.remirror_shown(key);
+            }
+        }
+    }
+
+    /// Draws and clears dropped so far because none of their targets has a host texture.
+    pub fn no_targets(&self) -> u64 {
+        self.no_targets.get()
+    }
+
+    /// Whole-target clears folded into the next render pass's load action so far.
+    pub fn folded_clears(&self) -> u64 {
+        self.folded_clears.get()
+    }
+
+    /// Draws and dispatches dropped so far because they read a root parameter never set.
+    pub fn unset_roots(&self) -> u64 {
+        self.unset_roots.get()
+    }
+
+    /// Commands dropped so far because they name title memory outside every mapped pool.
+    pub fn unmapped(&self) -> u64 {
+        self.unmapped.get()
+    }
+
+    /// With `BAREMETAL_TRACE_TARGETS=1`: the `n` kinds of commands dropped most often at unmapped
+    /// title memory so far (kind and error text, with their counts), and how many kinds there are.
+    pub fn unmapped_kinds(&self, n: usize) -> (usize, Vec<(u64, String)>) {
+        let kinds = self.unmapped_kinds.borrow();
+        let mut top: Vec<(u64, String)> = kinds.iter().map(|(k, &c)| (c, k.clone())).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        top.truncate(n);
+        (kinds.len(), top)
+    }
+
+    /// Commands dropped so far because the host could not prepare them (not an unset root
+    /// parameter, not unmapped memory).
+    pub fn failed(&self) -> u64 {
+        self.failed.get()
+    }
+
+    /// Passes handed to the backend so far (compute, render and blit; a clear is a render pass).
+    pub fn passes(&self) -> u64 {
+        self.passes.get()
+    }
+
+    /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
+    pub fn typed_views(&self) -> u64 {
+        self.typed_views.get()
+    }
+
+    /// Resource heaps the title made (the host's own contract heap apart).
+    pub fn resource_heaps(&self) -> usize {
+        self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource).count()
+    }
+
+    /// Buffer heap entries across all resource heaps that currently hold a live `texture_buffer`
+    /// view (overwriting an entry with `write_buffer` / `write_texture` or `clear_entry` drops it).
+    pub fn live_typed_views(&self) -> usize {
+        self.heaps
+            .borrow()
+            .iter()
+            .map(|h| self.backend.heap_typed_views(&h.heap))
+            .sum()
+    }
+
+    /// The table the pool observer keeps current; register it as (or call it from) the observer.
+    pub fn memory(&self) -> Arc<PoolTable> {
+        self.memory.clone()
+    }
+
+    /// The buffer and pool-mapping address of `[addr, addr + len)` of title memory.
+    /// Outside every pool, a buffer in the host's own memory that holds the whole range.
+    pub fn resolve(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
+        crate::native::freed::check(addr, len, "resolve");
+        self.forget_released();
+        if self.fast_buffers && let Some((buf, ptr, _)) = self.resolve_pool_hit(addr, len, false)? {
+            return Ok((buf, ptr));
+        }
+        match self.memory.resolve(addr, len) {
+            Some((pool, ptr)) => Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr)),
+            None => self.own_buffer(addr, len)
+                .map_or_else(|| self.span(addr, len).map(|(buf, ptr, _)| (buf, ptr)), Ok),
+        }
+    }
+
+    /// [`Self::resolve`] for a heap entry: also the span the view is shown through, if it is
+    /// (its key and the buffer's version), for [`Self::refresh_spans`], and the host-memory buffer
+    /// key if it resolved through [`Self::own_buffer`].
+    fn resolve_view(&self, addr: u64, len: u64) -> Result<ResolvedView<B::Buffer>, String> {
+        self.resolve_view_pre(addr, len, None)
+    }
+
+    fn resolve_view_pre(
+        &self,
+        addr: u64,
+        len: u64,
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+    ) -> Result<ResolvedView<B::Buffer>, String> {
+        self.forget_released();
+        if self.fast_buffers && let Some((buf, ptr)) = self.resolve_pool_cached_pre(addr, len, pre_pool)? {
+            return Ok(ResolvedView { buf, ptr, span: None, own: None });
+        }
+        match self.memory.resolve(addr, len) {
+            Some((pool, ptr)) => Ok(ResolvedView {
+                buf: self.pool_buffer(pool.id, pool.base, pool.len)?,
+                ptr,
+                span: None,
+                own: None,
+            }),
+            None => match self.own_buffer_key(addr, len) {
+                Some((buf, ptr, key)) => Ok(ResolvedView { buf, ptr, span: None, own: Some(key) }),
+                None => self.span(addr, len).map(|(buf, ptr, at)| ResolvedView {
+                    buf,
+                    ptr,
+                    span: Some(at),
+                    own: None,
+                }),
+            },
+        }
+    }
+
+    /// The usual buffer view fits one mapping. Reuse its pool wrap without a mutex or hash
+    /// lookup; otherwise binary-search the existing immutable, generation-tagged snapshot.
+    fn resolve_pool_cached(&self, addr: u64, len: u64) -> Result<Option<ResolvedBuffer<B::Buffer>>, String> {
+        Ok(self.resolve_pool_followed(addr, len)?.map(|(buf, ptr, _)| (buf, ptr)))
+    }
+
+    fn resolve_pool_cached_pre(
+        &self,
+        addr: u64,
+        len: u64,
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+    ) -> Result<Option<ResolvedBuffer<B::Buffer>>, String> {
+        Ok(self.resolve_pool_followed_pre(addr, len, pre_pool)?.map(|(buf, ptr, _)| (buf, ptr)))
+    }
+
+    /// [`Self::resolve_pool_cached`], with the signature of the title's mappings under the view
+    /// ([`Self::alias_signature`]) for [`Self::follow_title_pages`]. `None` when the range crosses
+    /// mapping boundaries or is unmapped in `PoolTable`.
+    fn resolve_pool_followed(&self, addr: u64, len: u64) -> Result<Option<FollowedBuffer<B::Buffer>>, String> {
+        self.resolve_pool_followed_pre(addr, len, None)
+    }
+
+    fn resolve_pool_followed_pre(
+        &self,
+        addr: u64,
+        len: u64,
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+    ) -> Result<Option<FollowedBuffer<B::Buffer>>, String> {
+        let Some((buf, ptr, (m, of_mapping))) =
+            self.resolve_pool_hit_pre(addr, len, self.follow_pool_views, pre_pool)?
+        else {
+            return Ok(None);
+        };
+        let sig = if !self.follow_pool_views {
+            None
+        } else {
+            match Self::alias_range(addr, len) {
+                Some((base, end)) if m.at <= base && end <= m.at.saturating_add(m.len) => of_mapping,
+                _ => self.alias_signature(addr, len),
+            }
+        };
+        Ok(Some((buf, ptr, sig)))
+    }
+
+    /// Resolves `[addr, addr + len)` through `last_pool` when one mapping holds it completely,
+    /// populating `last_pool` on a miss so `resolve`, `resolve_span`, `root_view`, and descriptor
+    /// mirroring share the same generation-tagged MRU cache without re-locking `PoolTable`.
+    fn resolve_pool_hit(
+        &self,
+        addr: u64,
+        len: u64,
+        need_sig: bool,
+    ) -> Result<Option<(Rc<B::Buffer>, *const u8, (Mapping, Option<u64>))>, String> {
+        self.resolve_pool_hit_pre(addr, len, need_sig, None)
+    }
+
+    fn resolve_pool_hit_pre(
+        &self,
+        addr: u64,
+        len: u64,
+        need_sig: bool,
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+    ) -> Result<Option<(Rc<B::Buffer>, *const u8, (Mapping, Option<u64>))>, String> {
+        let Some(end) = addr.checked_add(len.max(1)) else { return Ok(None) };
+        let generation = self.memory.generation();
+        let fits = |m: &Mapping| m.at <= addr && end <= m.at.saturating_add(m.len);
+        let ways = if self.dense_entries { POOL_WAYS } else { 1 };
+        {
+            let mut last = self.last_pool.borrow_mut();
+            if last.generation == generation {
+                for i in 0..ways {
+                    let hit = match &mut last.hits[i] {
+                        Some((m, buf, sig)) if fits(m) => {
+                            if need_sig && self.follow_pool_views && sig.is_none() {
+                                *sig = self.pool_mapping_signature(m, generation);
+                            }
+                            Some((*m, buf.clone(), *sig))
+                        }
+                        _ => None,
+                    };
+                    if let Some((m, buf, sig)) = hit {
+                        let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
+                        if i != 0 { last.hits.swap(0, i); }
+                        #[cfg(target_os = "macos")]
+                        if self.trace_mirrors { frame_time::count(Metric::PoolLast, 1); }
+                        return Ok(Some((buf, ptr, (m, sig))));
+                    }
+                }
+            }
+        }
+        let pre = pre_pool
+            .filter(|&(ep, m)| ep == generation && fits(m))
+            .map(|(_, m)| *m);
+        let Some(m) = pre.or_else(|| self.memory.mapping_at(addr)) else { return Ok(None) };
+        if !fits(&m) { return Ok(None); }
+        let buf = self.pool_buffer(m.pool, m.base, m.pool_len as usize)?;
+        let ptr = (m.base as u64 + m.offset + addr - m.at) as *const u8;
+        let of_mapping = if need_sig { self.pool_mapping_signature(&m, generation) } else { None };
+        let mut last = self.last_pool.borrow_mut();
+        if last.generation != generation {
+            *last = PoolHits { generation, hits: Default::default() };
+        }
+        last.hits[..ways].rotate_right(1);
+        last.hits[0] = Some((m, buf.clone(), of_mapping));
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors { frame_time::count(Metric::PoolSearch, 1); }
+        Ok(Some((buf, ptr, (m, of_mapping))))
+    }
+
+    fn pool_mapping_cached(&self, addr: u64) -> Option<Mapping> {
+        let end = addr.checked_add(1)?;
+        let generation = self.memory.generation();
+        let ways = if self.dense_entries { POOL_WAYS } else { 1 };
+        let mut last = self.last_pool.borrow_mut();
+        if last.generation == generation {
+            for i in 0..ways {
+                if let Some((m, _, _)) = &last.hits[i]
+                    && m.at <= addr && end <= m.at.saturating_add(m.len)
+                {
+                    let found = *m;
+                    if i != 0 { last.hits.swap(0, i); }
+                    return Some(found);
+                }
+            }
+        }
+        drop(last);
+        self.memory.mapping_at(addr)
+    }
+
+    /// Brings what heap entries show of title memory up to the pool table, once per change of it
+    /// (every submission starts here; nothing changed is one comparison). A heap entry is written
+    /// when the title writes its record or a bound table is checked, but a shader also loads
+    /// entries no table binds (the culling shaders' scene buffer), and the title maps pages into
+    /// such a view's range long after it wrote the record. So when the table changed:
+    /// - each span's layout is compared with the range as it is mapped now, and the entries that
+    ///   show a span whose layout changed, or a buffer since replaced, are mirrored again (which
+    ///   makes the span again, [`Self::span`]);
+    /// - entries left with the null view because their memory was not mapped are tried again;
+    /// - a span no entry was written for again is dropped, and replaced buffers past
+    ///   [`SPAN_GRACE`] are let go.
+    pub(super) fn refresh_spans(&self) {
+        #[cfg(target_os = "macos")]
+        let _refresh = Timer::new(Metric::RefreshSpans);
+        let now = self.submissions.get();
+        {
+            let mut retired = self.retired_spans.borrow_mut();
+            // Marks only grow, so the oldest goes first.
+            while retired.front().is_some_and(|&(at, mark, _)| span_may_go(at, mark, now, |m| self.backend.work_done(m))) {
+                retired.pop_front();
+            }
+            // What the count alone would have let go here while work that may read it is queued.
+            if let Some(&(at, Some(_), _)) = retired.front()
+                && at + SPAN_GRACE <= now
+            {
+                static LATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 16 || n.is_power_of_two() {
+                    tracing::info!(
+                        submissions = now - at,
+                        kept = retired.len(),
+                        times = n,
+                        "a replaced span buffer outlives the 64-submission count: work submitted before it has not finished"
+                    );
+                }
+            }
+        }
+        let generation = self.memory.generation();
+        let since = self.span_generation.replace(generation);
+        if since == generation {
+            if self.prune_idle_spans(now) > 0 {
+                self.forget_stale_spans();
+            }
+            self.spans_done.set(generation);
+            return;
+        }
+        let mem_changed = (since < generation).then(|| self.memory.changed_since(since)).flatten();
+        self.drop_moved_snapshots(since, generation, mem_changed.as_deref());
+        let mem_touches = |addr: u64, len: u64| match &mem_changed {
+            None => true,
+            Some(c) => {
+                const PAGE: u64 = 1 << 16;
+                let a = (addr & !(PAGE - 1)) as usize;
+                let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b as usize)
+            }
+        };
+        // The spans whose range is mapped differently now (their buffers show the old pages).
+        let mut stale: Vec<(usize, usize)> = Vec::new();
+        for (&k, s) in self.spans.borrow_mut().iter_mut() {
+            if s.generation != generation {
+                if !mem_touches(k.0 as u64, k.1 as u64)
+                    || self.memory.covering(k.0, k.0 + k.1) == s.layout
+                {
+                    s.generation = generation;
+                } else {
+                    stale.push(k);
+                }
+            }
+        }
+        // The entries left with the null view are tried again only where the mappings over their
+        // range changed since the last look (the pool table's change log,
+        // `PoolTable::changed_since`), rounded out to the title's 64 KiB pages (what `span` and
+        // `title_alias` look at); all of them when the log does not reach back that far, or when
+        // the host registered buffers of its own since (`own_buffer` may reach the range now).
+        // Such an entry resolves through the mappings over its range alone, so the others fail
+        // again as they did. The world remaps some range before nearly every submission, and
+        // trying up to 4,096 such entries each time took ~10 ms a world frame under the lock.
+        let own = self.own_made.get();
+        let changed = (self.own_seen.replace(own) == own && since < generation)
+            .then_some(mem_changed)
+            .flatten();
+        let touched = |&(addr, len): &(u64, u64)| match &changed {
+            None => true,
+            Some(c) => {
+                const PAGE: u64 = 1 << 16;
+                let a = (addr & !(PAGE - 1)) as usize;
+                let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b as usize)
+            }
+        };
+        // An entry that shows a span names the buffer it was given, and is written again when that
+        // is no longer the span's buffer. That takes a span made again (`span`, which counts it in
+        // `spans_made`) or one whose layout went stale here; the last look wrote again every entry
+        // that named an older one. With neither since, no entry can name an old buffer, and the
+        // entries are not gone through: thousands of them in a world heap's pages, ~3 ms a world
+        // frame. The count is taken before the mirrors below, which may make spans again.
+        let made = self.spans_made.get();
+        let look = !stale.is_empty() || self.spans_looked.replace(made) != made;
+        #[cfg(test)]
+        if look { SPANNED_LOOKS.with(|n| n.set(n.get() + 1)); }
+        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+        let mut again = 0usize;
+        let check_unmapped = !changed.as_ref().is_some_and(|c| c.is_empty());
+        let changed_bounds = changed.as_deref().and_then(|c| {
+            (!c.is_empty()).then(|| (c[0].0, c.last().expect("non-empty").1))
+        });
+        for heap in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
+            let mut entries: Vec<(usize, bool)> = if look {
+                let spans = self.spans.borrow();
+                heap.spanned
+                    .borrow()
+                    .iter()
+                    .filter(|&(_, &(key, version))| {
+                        !spans
+                            .get(&key)
+                            .is_some_and(|s| s.generation == generation && s.version == version)
+                    })
+                    .map(|(i, _)| (i, true))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if check_unmapped {
+                let (umin, umax) = heap.unmapped_bounds.get();
+                let bounds_hit = umin < umax
+                    && match changed_bounds {
+                        None => true,
+                        Some((cmin, cmax)) => (umin as usize) < cmax && (umax as usize) > cmin,
+                    };
+                if bounds_hit {
+                    entries.extend(
+                        heap.unmapped
+                            .borrow()
+                            .iter()
+                            .filter(|(_, r)| touched(r))
+                            .map(|(&i, _)| (i, false)),
+                    );
+                }
+            }
+            #[cfg(test)]
+            SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
+            if entries.is_empty() {
+                continue;
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            entries.dedup_by_key(|e| e.0);
+
+            let readable = self.records_readable(heap);
+            let res_gen = self.resources_epoch.get();
+            let mut records: Vec<(usize, bool, [u8; 12])> = Vec::with_capacity(entries.len());
+            let mut unique_recs: Vec<[u8; 12]> = Vec::new();
+            let mut rec_to_unique: super::FxMap<[u8; 12], usize> = super::FxMap::default();
+            for &(index, from_spanned) in &entries {
+                let record = self.entry_record_with(heap, index, readable);
+                rec_to_unique.entry(record).or_insert_with(|| {
+                    let id = unique_recs.len();
+                    unique_recs.push(record);
+                    id
+                });
+                records.push((index, from_spanned, record));
+            }
+            struct DecodedUnique {
+                view: Option<crate::descriptor::View>,
+                buf: Option<(u64, u32)>,
+                mapping: Option<Mapping>,
+                overlaps: bool,
+            }
+            let mut decoded: Vec<DecodedUnique> = Vec::with_capacity(unique_recs.len());
+            {
+                let view_guard = crate::descriptor::view_records();
+                let res_guard = self.resources.borrow();
+                for &rec in &unique_recs {
+                    let view = view_guard.get(rec).ok().map(|v| v.into_owned());
+                    let buf = view.as_ref().and_then(|v| {
+                        match super::descriptors::decode(v, &res_guard)? {
+                            super::descriptors::Decoded::Buffer { addr, size }
+                                if addr != 0 && size != 0 =>
+                            {
+                                Some((addr, size))
+                            }
+                            _ => None,
+                        }
+                    });
+                    decoded.push(DecodedUnique {
+                        view,
+                        buf,
+                        mapping: None,
+                        overlaps: false,
+                    });
+                }
+            }
+            if decoded.iter().any(|d| d.buf.is_some()) {
+                self.memory.with_linear_reader(|reader| {
+                    for d in &mut decoded {
+                        let Some((addr, size)) = d.buf else { continue };
+                        let len = u64::from(size);
+                        d.mapping = reader.mapping_for(addr, len);
+                        d.overlaps = d.mapping.is_some() || reader.overlaps_any_mapping(addr, len);
+                    }
+                });
+            }
+            for (index, from_spanned, record) in records {
+                let d = &decoded[rec_to_unique[&record]];
+                if !from_spanned
+                    && !d.overlaps
+                    && let Some((addr, size)) = d.buf
+                    && !self.has_own_buffer(addr)
+                    && heap.unmapped.borrow().get(&index) == Some(&(addr, u64::from(size)))
+                    && !heap.mirrored.borrow().contains_key(&index)
+                {
+                    let mut pending = heap.pending_mirror.borrow_mut();
+                    if let Some(p) = pending.get(&index).copied()
+                        && same_record(&p.0, &record)
+                    {
+                        pending.insert(index, (p.0, generation, res_gen));
+                        continue;
+                    }
+                }
+                again += 1;
+                #[cfg(target_os = "macos")]
+                let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+                self.clean_tables.invalidate(heap.start, index, index + 1);
+                if !self.mirror_current(heap, index, record, generation, res_gen)
+                    && let Err(e) = self.mirror_record_pre(
+                        heap,
+                        index,
+                        record,
+                        generation,
+                        res_gen,
+                        d.view.as_ref(),
+                        d.mapping.as_ref().map(|m| (generation, m)),
+                    )
+                {
+                    tracing::debug!(error = %e, index, "a heap entry was not mirrored when title memory changed");
+                }
+            }
+        }
+        // What no entry asked for again shows nothing any more (its range starts unmapped now, or
+        // the title's records moved on).
+        let mut spans = self.spans.borrow_mut();
+        let mut dropped = 0usize;
+        for k in &stale {
+            if spans.get(k).is_some_and(|s| s.generation != generation && self.memory.covering(k.0, k.0 + k.1) != s.layout)
+                && let Some(old) = spans.remove(k)
+            {
+                dropped += 1;
+                self.retired_spans.borrow_mut().push_back((now, self.backend.work_mark(), old.buf));
+            }
+        }
+        if !stale.is_empty() {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 64 || n.is_power_of_two() {
+                tracing::info!(
+                    remapped = stale.len(),
+                    entries = again,
+                    dropped,
+                    spans = spans.len(),
+                    kept = self.retired_spans.borrow().len(),
+                    times = n,
+                    "title ranges shown through buffers of their own were mapped differently: their heap entries are written again"
+                );
+            }
+        }
+        drop(spans);
+        let pruned = self.prune_idle_spans(now);
+        if dropped > 0 || pruned > 0 {
+            self.forget_stale_spans();
+        }
+        self.spans_done.set(generation);
+    }
+
+    /// The buffer and address of `[addr, addr + len)` where no single run of one pool shows it:
+    /// a title maps 64 KiB physical pages into its reservations in any order and makes buffer
+    /// views across them (the scene buffer its culling shaders take from the resource heap is
+    /// one view of 174 MiB over a whole arena). The range's pages, as they are mapped now, are
+    /// shown side by side in an alias of their own, which one buffer wraps; pages the title has
+    /// not mapped read as zeros. The alias is made again when the title maps the range
+    /// differently. `addr` itself must be mapped: a view of nothing stays unmapped.
+    ///
+    /// A buffer whose range was remapped is replaced here; the heap entries that still show the
+    /// old one are found and written again by [`Self::refresh_spans`] before the next submission.
+    /// Also returns the span's key and the buffer's version.
+    fn span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8, SpanRef), String> {
+        const PAGE: usize = 1 << 16;
+        let unmapped = || format!("title address {addr:#x}+{len:#x} {NOT_MAPPED}");
+        let (Ok(a), Ok(n)) = (usize::try_from(addr), usize::try_from(len.max(1))) else {
+            return Err(unmapped());
+        };
+        let Some(last) = a.checked_add(n).and_then(|e| e.checked_add(PAGE - 1)) else {
+            return Err(unmapped());
+        };
+        let generation = self.memory.generation();
+        let mut spans = self.spans.borrow_mut();
+        // A span made for a longer view (the arena's) serves the views inside it.
+        let holder = spans
+            .iter()
+            .find(|(k, _)| k.0 <= a && a + n <= k.0 + k.1)
+            .map(|(&k, _)| k);
+        let (start, size) = holder.unwrap_or((a & !(PAGE - 1), (last & !(PAGE - 1)) - (a & !(PAGE - 1))));
+        if size > SPAN_LIMIT {
+            return Err(unmapped());
+        }
+        if let Some(s) = spans.get_mut(&(start, size))
+            && s.generation == generation
+        {
+            s.used = self.submissions.get();
+            return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
+        }
+        let layout = self.memory.covering(start, start + size);
+        // Spans implement the pool-offset contract's whole 64 KiB title pages. A smaller
+        // mapping is not one of those pages: heap views may still use a direct title wrap,
+        // but a gap in that wrap must leave the whole view null, not become a partial span.
+        // Pool bases need only be host-page aligned; their absolute addresses are not title VAs.
+        if layout.iter().any(|&(at, n, ..)| !(at - start).is_multiple_of(PAGE) || !n.is_multiple_of(PAGE)) {
+            return Err(unmapped());
+        }
+        if !layout.iter().any(|&(at, n, ..)| at <= a && a < at + n) {
+            return Err(unmapped());
+        }
+        if let Some(s) = spans.get_mut(&(start, size))
+            && s.layout == layout
+        {
+            s.generation = generation;
+            s.used = self.submissions.get();
+            return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
+        }
+        let pieces: Vec<(usize, *mut u8, usize)> =
+            layout.iter().map(|&(at, n, _, from)| (at - start, from as *mut u8, n)).collect();
+        // A backend without such buffers leaves the range as unreachable as it was (the command
+        // is dropped and counted with the unmapped ones).
+        let (buf, base) = self.backend.wrap_title_span(size, &pieces).map_err(|e| {
+            tracing::debug!(error = %e, "no buffer over a title range of several pool runs");
+            unmapped()
+        })?;
+        let buf = Rc::new(buf);
+        let mapped: usize = layout.iter().map(|p| p.1).sum();
+        let mut pools: Vec<usize> = layout.iter().map(|p| p.2).collect();
+        pools.sort_unstable();
+        pools.dedup();
+        let made = self.spans_made.get() + 1;
+        self.spans_made.set(made);
+        if made <= 64 || made.is_power_of_two() {
+            tracing::info!(
+                start = format!("{start:#x}"),
+                size = format!("{size:#x}"),
+                mapped = format!("{mapped:#x}"),
+                pieces = pieces.len(),
+                pools = pools.len(),
+                made,
+                "a title range over several pool runs is shown through a buffer of its own"
+            );
+        }
+        if let Some(old) = spans.insert((start, size), Span { buf: buf.clone(), base, layout, generation, version: made, used: self.submissions.get() }) {
+            self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
+        }
+        Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))
+    }
+
+
+
+    /// As [`Self::resolve`], falling back to [`Self::title_alias`] when `[addr, addr + len)` is
+    /// mapped without gaps across non-adjacent pool pages or multiple pools.
+    pub fn resolve_or_alias(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
+        self.resolve(addr, len).or_else(|e| {
+            self.title_alias(addr, len)
+                .map(|(b, p, _)| (b, p))
+                .ok_or(e)
+        })
+    }
+
+    /// Pays on the CPU the value writes of lists that will never reach the GPU (their queue has
+    /// no backend queue): as for a submission that never committed ([`Self::execute`]), no GPU
+    /// work of theirs is in flight, and a waiter on one has no other way to go on (#80, #532).
+    pub fn pay_fills_on_cpu(&self, lists: &[&NativeList<B>]) -> usize {
+        let mut paid = 0usize;
+        for c in lists.iter().flat_map(|l| &l.cmds) {
+            let Cmd::Fill { dst, len, value } = c else { continue };
+            match self.resolve_or_alias(*dst, *len as u64) {
+                Ok((_, ptr)) => {
+                    // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                    unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
+                    #[cfg(target_os = "macos")]
+                    super::note_texture_write(*dst as usize, *len);
+                    paid += 1;
+                }
+                Err(e) => lost_fill(c, &e),
+            }
+        }
+        if paid > 0 {
+            std::sync::atomic::fence(Ordering::Release);
+        }
+        paid
+    }
+
+    /// Resolves the mapped prefix of `[addr, addr + len)` for a hardware vertex or index buffer
+    /// view: uses the pool buffer directly when all mapped pages of the view follow linearly in one
+    /// pool, wraps the title's own virtual pages via [`Self::title_alias`] when the mapped prefix
+    /// spans descending or scattered pool pages (even if a reserved buffer's `SizeInBytes` extends
+    /// past its mapped tail), and falls back to [`Self::own_buffer`] outside every pool.
+    pub fn resolve_span(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), String> {
+        let len = len.max(1);
+        crate::native::freed::check(addr, len, "resolve");
+        self.forget_released();
+        if self.fast_buffers && let Some((buf, ptr, _)) = self.resolve_pool_hit(addr, len, false)? {
+            return Ok((buf, ptr));
+        }
+        match self.memory.resolve_prefix(addr, len) {
+            Some(super::memory::ResolvedPrefix::Linear(pool, ptr)) => {
+                Ok((self.pool_buffer(pool.id, pool.base, pool.len)?, ptr))
+            }
+            Some(super::memory::ResolvedPrefix::Scattered(covered)) => {
+                if let Some((buf, ptr, _)) = self.title_alias(addr, covered) {
+                    Ok((buf, ptr))
+                } else {
+                    self.resolve(addr, 1)
+                }
+            }
+            None => self
+                .own_buffer(addr, len)
+                .or_else(|| self.own_buffer(addr, 1))
+                .ok_or_else(|| format!("title address {addr:#x}+{len:#x} {NOT_MAPPED}")),
+        }
+    }
+
+    /// The wrap of the host-memory buffer ([`Self::register_own_buffer`]) holding all of
+    /// `[addr, addr + len)`, made at first use and dropped when the buffer is released. It is kept
+    /// out of the pool table, so the page table, the view pairs, the pool generation and the
+    /// texture placement that walk it never take host memory for title memory.
+    // shortcut: only the buffer starting nearest below `addr` is tried, so of buffers placed
+    // over one another in a heap an outer one is missed (the command stays refused); look
+    // further back if a title roots views in such a buffer.
+    fn own_buffer(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8)> {
+        self.own_buffer_key(addr, len).map(|(buf, ptr, _)| (buf, ptr))
+    }
+
+    fn own_buffer_key(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, usize)> {
+        let end = addr.checked_add(len.max(1))?;
+        let mut own = self.own.borrow_mut();
+        let (&(start, key), entry) = own.range_mut(..=(addr, usize::MAX)).next_back()?;
+        if end > entry.stop {
+            return None;
+        }
+        if entry.wrap.is_none() {
+            let (base, top) = Self::alias_range(start, entry.stop - start)?;
+            let released = Arc::new(AtomicBool::new(false));
+            let buf = Rc::new(
+                self.backend
+                    .wrap_title_memory_tracked(base as *mut u8, (top - base) as usize, released.clone())
+                    .ok()?,
+            );
+            entry.wrap = Some(OwnWrap { buf, released, guard: OwnWrapGuard::new() });
+        }
+        Some((entry.wrap.as_ref()?.buf.clone(), addr as *const u8, key))
+    }
+
+    /// Whether a host-memory buffer holds `addr`: [`Self::own_buffer`]'s lookup without making
+    /// or caching its wrap (`BAREMETAL_TRACE_SILENT` only asks).
+    fn has_own_buffer(&self, addr: u64) -> bool {
+        self.own.borrow().range(..=(addr, usize::MAX)).next_back().is_some_and(|(_, entry)| addr < entry.stop)
+    }
+
+    /// Drops what the host keeps of pools released since the last call: their buffers, invalidated
+    /// title aliases, cached descriptors, and reserved pair slots (free for other pools from now
+    /// on). [`Self::released_pools`] lists them.
+    fn forget_released(&self) {
+        let generation = self.memory.generation();
+        if self.release_generation.replace(generation) == generation { return; }
+        let gone = self.memory.take_released();
+        if gone.is_empty() {
+            return;
+        }
+        self.pool_released_gen.set(generation);
+        // Purge cached descriptor snapshots from earlier pool-table generations now so
+        // `mirror_cache` cannot pin a released pool's or stale alias's buffer across unmap.
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let keep = c.current_memory(generation);
+            self.note_cache_removal(*record, keep);
+            keep
+        });
+        {
+            self.dirty_cache_resources.borrow_mut().clear();
+            let mut idx = self.mirror_cache_index.borrow_mut();
+            idx.floor_gen = generation;
+            idx.kept_gen = generation;
+            idx.rebuild(&self.mirror_cache.borrow());
+        }
+        let mut kept = Vec::new();
+        // A wrap over pages of a released pool no longer matches the mappings there: later
+        // mirrors make new ones, while removed wraps stay in `held_pools` until GPU work finishes.
+        // The others stay, so a heap entry mirrored again reuses its wrap (dropping them all made
+        // a new 174 MB wrap at each release, while the old ones stayed alive in the heap entries
+        // and in-flight work: Metal's count rose by gigabytes).
+        {
+            let mut aliases = self.aliases.borrow_mut();
+            let mut stale = Vec::new();
+            for (&(base, end), (sig, g, _, _)) in aliases.iter_mut() {
+                if self.memory.signature(base, end - base) == Some(*sig) {
+                    *g = generation;
+                } else {
+                    stale.push((base, end));
+                }
+            }
+            for key in stale {
+                if let Some((_, _, _, buf)) = aliases.remove(&key) {
+                    kept.push(buf);
+                }
+            }
+        }
+        *self.last_pool.borrow_mut() = Default::default();
+        // Its buffers must not outlive the release (as `last_pool`'s).
+        self.args_memo.borrow_mut().revalidate(u64::MAX, 0);
+        let mut freed_pairs = Vec::new();
+        let contract_heap = {
+            let mut buffers = self.buffers.borrow_mut();
+            let mut c = self.contract.borrow_mut();
+            for &id in &gone {
+                kept.extend(buffers.remove(&id));
+                freed_pairs.extend(c.pairs.release(id));
+            }
+            c.heap.clone()
+        };
+        // Immediately overwrite released pair slots with the null view on every heap that already
+        // wrote pairs, so an idle heap (or one whose next shader lacks `memory`/`root_views`) does
+        // not retain the released pool's buffer in its residency set across `let_go_of_pool`.
+        if !freed_pairs.is_empty()
+            && let Ok(null) = self.null_view()
+        {
+            let clear_pairs = |heap: &NativeHeap<B>| {
+                let have = heap.pairs.get().1;
+                if have == 0 {
+                    return;
+                }
+                for &n in &freed_pairs {
+                    if (n as usize) < have {
+                        let index = addr::pair_index(heap.count as u32, n) as usize;
+                        for i in [index, index + 1] {
+                            self.backend.write_buffer(&heap.heap, i, &null.buf, null.ptr().cast_const(), 0);
+                        }
+                    }
+                }
+            };
+            for heap in self.heaps.borrow().iter() {
+                clear_pairs(heap);
+            }
+            if let Some(heap) = &contract_heap {
+                clear_pairs(heap);
+            }
+        }
+        self.held_pools.borrow_mut().push_back(HeldPools {
+            release_gen: generation,
+            mark: self.backend.work_mark(),
+            flushed: false,
+            buffers: kept,
+            ids: gone.clone(),
+        });
+        #[cfg(target_os = "macos")]
+        watch_pool_holds(gone.len(), false);
+        self.released.borrow_mut().extend(gone);
+        self.let_go_of_pools();
+    }
+
+    /// Lets go of released pools once heap entries have followed the release, dirty heap sets have
+    /// been reconciled into the backend's completion queue, and the work submitted before then has
+    /// finished: their buffers (and invalidated aliases), and the pools' own mappings
+    /// (`memory::let_go_of_pool`, which unmaps them). A buffer over a pool is reached by heap
+    /// entries and the residency set, which retain nothing, so unmapping a pool while a heap or
+    /// queued command buffer still references it faults the GPU ("MMU interrupt", docs/hang-notes.md).
+    fn let_go_of_pools(&self) {
+        let has_heaps = !self.heaps.borrow().is_empty();
+        let followed = self.followed.get();
+        let mut flushed_now = false;
+        loop {
+            let gone = {
+                let mut held = self.held_pools.borrow_mut();
+                let Some(front) = held.front_mut() else { break };
+                if has_heaps && followed < front.release_gen {
+                    break;
+                }
+                if !front.flushed {
+                    if !flushed_now {
+                        for heap in self.heaps.borrow().iter() {
+                            self.backend.flush_heap(&heap.heap);
+                        }
+                        if let Some(heap) = &self.contract.borrow().heap {
+                            self.backend.flush_heap(&heap.heap);
+                        }
+                        flushed_now = true;
+                    }
+                    front.mark = self.backend.work_mark();
+                    front.flushed = true;
+                }
+                if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                    held.pop_front()
+                } else {
+                    None
+                }
+            };
+            let Some(batch) = gone else { break };
+            self.backend.reclaim_completed();
+            drop(batch.buffers);
+            #[cfg(target_os = "macos")]
+            watch_pool_holds(batch.ids.len(), true);
+            for id in batch.ids {
+                super::memory::let_go_of_pool(id);
+            }
+        }
+    }
+
+    /// Pools released since the last call (for what the title side keeps of them).
+    pub(crate) fn released_pools(&self) -> Vec<usize> {
+        self.forget_released();
+        std::mem::take(&mut self.released.borrow_mut())
+    }
+
+    /// A buffer over the title's own addresses `[addr, addr + len)`, for a buffer view whose range
+    /// is not one linear run of a pool but which the title maps without a gap: title memory is
+    /// mapped at its own addresses in this process, so the view wraps those (whole 16 KiB host
+    /// pages, the alignment the no-copy wrap needs, also under Rosetta's 4 KiB pages; the title's
+    /// own pages are 64 KiB). The G-buffer's culling programs read
+    /// their instances through a heap view of 174 MB whose pages the title mapped from scattered
+    /// pool pages (#258); the null view gave them zeros. A wrap is reused while the mappings under
+    /// it are the same ([`PoolTable::signature`]), made again when they change; every wrap a heap
+    /// entry shows is kept, plus up to 1024 small wraps (`< 16 MiB`, e.g. multi-page vertex/index
+    /// buffers) and 64 large wraps (`>= 16 MiB`), and those over a released pool's pages are
+    /// dropped. A range with a gap stays the null view. A wrap keeps
+    /// the physical pages it was made over, so the heap entries that show one are mirrored again
+    /// when the title's mappings under them change ([`Self::follow_title_pages`]).
+    // shortcut: a range partly unmapped is the null view as a whole (zeros), where a reserved
+    // resource reads zeros only at its unmapped tiles (D3D12 tier 2); give such a range a wrap of
+    // its own with zero pages in the holes if a title reads a view it maps sparsely.
+    fn title_alias(&self, addr: u64, len: u64) -> Option<(Rc<B::Buffer>, *const u8, u64)> {
+        const LARGE_BYTES: u64 = 16 << 20;
+        static USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (base, end) = Self::alias_range(addr, len)?;
+        let generation = self.memory.generation();
+        let now = USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut aliases = self.aliases.borrow_mut();
+            if let Some((sig, g, used, b)) = aliases.get_mut(&(base, end))
+                && *g == generation
+            {
+                *used = now;
+                return Some((b.clone(), addr as *const u8, *sig));
+            }
+        }
+        let Some(sig) = self.alias_signature(base, end - base) else {
+            // A real gap: the title maps nothing at part of the view. It stays the null view.
+            static GAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if GAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view over title memory with a gap stays the null view");
+            }
+            return None;
+        };
+        {
+            let mut aliases = self.aliases.borrow_mut();
+            if let Some((s, g, used, b)) = aliases.get_mut(&(base, end))
+                && *s == sig
+            {
+                *g = generation;
+                *used = now;
+                return Some((b.clone(), addr as *const u8, sig));
+            }
+        }
+        // What a large wrap costs (#267 review): the process footprint and Metal's own count.
+        #[cfg(target_os = "macos")]
+        let footprint = baremetal_platform::mem::footprint;
+        #[cfg(not(target_os = "macos"))]
+        let footprint = || 0usize;
+        let measure = || (footprint(), self.backend.allocated_bytes());
+        let before = (len >= LARGE_BYTES).then(measure);
+        let buf = Rc::new(self.backend.wrap_title_alias(base as *mut u8, (end - base) as usize).ok()?);
+        if let Some(before) = before {
+            static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                let after = measure();
+                tracing::info!(addr = format!("{addr:#x}"), len, signature = format!("{sig:#x}"), footprint_before = before.0, footprint_after = after.0, metal_before = before.1, metal_after = after.1, "a large buffer view wraps the title's own pages");
+            }
+        }
+        let large = end - base >= LARGE_BYTES;
+        self.prune_aliases(large);
+        self.aliases.borrow_mut().insert((base, end), (sig, generation, now, buf.clone()));
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view not linear in its pool reads the title's own mapping (first time)");
+        });
+        Some((buf, addr as *const u8, sig))
+    }
+
+    fn prune_aliases(&self, large: bool) {
+        const LIMITS: [usize; 2] = [1024, 64];
+        const LARGE_BYTES: u64 = 16 << 20;
+        const BATCH: [usize; 2] = [128, 4];
+        let mut new = self.new_aliases.get();
+        new[usize::from(large)] += 1;
+        if new[0] < BATCH[0] && new[1] < BATCH[1] {
+            self.new_aliases.set(new);
+            return;
+        }
+        self.new_aliases.set([0; 2]);
+        let mut aliases = self.aliases.borrow_mut();
+        let mut counts = [0usize; 2];
+        for &(base, end) in aliases.keys() {
+            counts[usize::from(end - base >= LARGE_BYTES)] += 1;
+        }
+        if counts[0] < LIMITS[0] && counts[1] < LIMITS[1] {
+            return;
+        }
+        // Keep any wrap already named by a descriptor so other descriptors can reuse it.
+        let mut shown = std::collections::HashSet::new();
+        for heap in self.heaps.borrow().iter() {
+            shown.extend(heap.title_views.borrow().values().filter_map(|&(addr, len, sig)| {
+                Some((Self::alias_range(addr, len)?, sig?))
+            }));
+        }
+        let mut unused = [Vec::new(), Vec::new()];
+        for (&range, &(sig, _, used, _)) in aliases.iter() {
+            if !shown.contains(&(range, sig)) {
+                unused[usize::from(range.1 - range.0 >= LARGE_BYTES)].push((used, range));
+            }
+        }
+        for (class, unused) in unused.iter_mut().enumerate() {
+            unused.sort_unstable();
+            let excess = counts[class].saturating_sub(LIMITS[class] - 1);
+            for (_, range) in unused.iter().take(excess) {
+                aliases.remove(range);
+            }
+        }
+    }
+
+    /// The whole 16 KiB host pages a wrap of `[addr, addr + len)` covers (the alignment the
+    /// no-copy wrap needs, also under Rosetta's 4 KiB pages), as `(start, end)`.
+    fn alias_range(addr: u64, len: u64) -> Option<(u64, u64)> {
+        const PAGE: u64 = 1 << 14;
+        if addr == 0 || len == 0 {
+            return None;
+        }
+        let end = addr.checked_add(len)?.checked_add(PAGE - 1)? & !(PAGE - 1);
+        Some((addr & !(PAGE - 1), end))
+    }
+
+    /// The signature of the title's mappings under a wrap of `[addr, addr + len)`; `None` where
+    /// part of it is not mapped.
+    fn alias_signature(&self, addr: u64, len: u64) -> Option<u64> {
+        let (base, end) = Self::alias_range(addr, len)?;
+        #[cfg(test)]
+        SIGNATURES.with(|n| n.set(n.get() + 1));
+        self.memory.signature(base, end - base)
+    }
+
+    /// Mirrors again, once per pool-table change and before the work that reads them, the heap
+    /// buffer views over title memory whose pages changed since they were written: a view one
+    /// pool run holds or a wrap whose mappings the title changed or removed, and a null view whose
+    /// gap the title has mapped since. A shader can load such an entry from the heap itself (the
+    /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
+    /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
+    /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
+    fn follow_title_pages(&self) {
+        let generation = self.memory.generation();
+        let since = self.followed.replace(generation);
+        if since == generation {
+            self.followed_done.set(generation);
+            return;
+        }
+        // BAREMETAL_FOLLOW_CHANGED (on by default; `=0` walks every view as before): only the
+        // views over ranges whose mappings changed since the last look are walked (the pool
+        // table's change log, `PoolTable::changed_since`); every view when the log does not reach
+        // back that far. Measured before: this look ran about 5 times a world frame over ~800,000
+        // views, the bulk of ~65 ms a frame of submission bookkeeping under the lock. The views
+        // are found through the heap's address index (`TitleViews::near`), not by walking all.
+        let changed = if self.follow_changed { self.memory.changed_since(since) } else { None };
+        let touches = |range: (u64, u64)| match &changed {
+            None => true,
+            Some(c) => {
+                let (a, b) = (range.0 as usize, range.1 as usize);
+                // The first change ending after `a`; it touches when it starts before `b`.
+                let i = c.partition_point(|&(_, end)| end <= a);
+                c.get(i).is_some_and(|&(start, _)| start < b)
+            }
+        };
+        if changed.as_ref().is_some_and(|c| c.is_empty()) {
+            self.followed_done.set(generation);
+            return;
+        }
+        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+        // The 1st, 10th, 100th... look (or 1,000+ only when descriptor tracing is on so world
+        // frames never stall under the lock scanning and formatting tens of thousands of entries).
+        static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let looks = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if matches!(looks, 1 | 10 | 100)
+            || (super::descriptor_trace::on() && matches!(looks, 1_000 | 10_000 | 100_000 | 1_000_000))
+        {
+            let large: Vec<String> = heaps
+                .iter()
+                .flat_map(|h| h.title_views.borrow().iter().filter(|v| v.1.1 >= 16 << 20).map(|(i, &(a, l, _))| format!("{i}: {a:#x}+{l:#x} {:?}", self.alias_signature(a, l).map(|s| format!("{s:#x}")))).collect::<Vec<_>>())
+                .collect();
+            tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
+        }
+        // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
+        // range's walk is made once a look (about 3 ms a look before, the pool table locked).
+        let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let mut visited = 0u64;
+        for heap in heaps {
+            let mut views = heap.title_views.borrow_mut();
+            let mut check = |index: usize, &(addr, len, was): &TitleView| {
+                visited += 1;
+                let now = match Self::alias_range(addr, len) {
+                    Some(range) if !touches(range) => return None,
+                    Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
+                    None => None,
+                };
+                (now != was).then_some((index, addr, len, was, now))
+            };
+            let moved: Vec<_> = match &changed {
+                Some(c) => views.near(c).into_iter().filter_map(|i| check(i, views.get(&i)?)).collect(),
+                None => views.iter().filter_map(|(i, v)| check(i, v)).collect(),
+            };
+            drop(views);
+            for (index, addr, len, was, now) in moved {
+                #[cfg(test)]
+                FOLLOW_MIRRORED.with(|m| m.borrow_mut().push(index));
+                let handle = heap.start + index as u64 * Self::step(heap.kind);
+                let result = self.mirror(handle);
+                if let Ok(false) = result {
+                    // The old buffer view's title mappings changed or disappeared and the slot's
+                    // record is no longer a valid view (e.g. zeroed or overwritten with foreign
+                    // bytes): clear the stale backend entry so a released pool or alias buffer is
+                    // not left retained in the heap or its residency set.
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                    heap.shows(index, None);
+                    self.backend.clear_entry(&heap.heap, index);
+                    heap.title_views.borrow_mut().remove(&index);
+                }
+                // Large views apart, so the few that matter are not lost among small ones.
+                static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
+                if logged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    let sig = |s: Option<u64>| s.map(|s| format!("{s:#x}"));
+                    tracing::info!(index, addr = format!("{addr:#x}"), len, was = ?sig(was), now = ?sig(now), ?result, "a heap buffer view's title pages changed: mirrored again");
+                }
+            }
+        }
+        #[cfg(test)]
+        FOLLOW_VISITS.with(|n| n.set(n.get() + visited));
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors { frame_time::count(Metric::FollowVisited, visited); }
+        let _ = visited;
+        self.followed_done.set(generation);
+    }
+
+    /// What the host keeps besides texture copies, for `BAREMETAL_TRACE_MEMORY`: buffers over pools
+    /// (they wrap title memory: no memory of their own), span buffers and wraps of the title's
+    /// own pages (aliases of title pages: no memory of their own either), the host's own buffers
+    /// (committed and heap-placed resources: memory of their own), released pools still held for
+    /// work in flight, depth textures and twins, and Metal's whole count.
+    pub(crate) fn buffer_breakdown(&self) -> String {
+        let mib = |b: u64| b >> 20;
+        let pools = self.buffers.borrow().len();
+        let tables = self.memory.mappings().1;
+        let mut pool_lens: HashMap<usize, usize> = HashMap::new();
+        for (_, _, p, _) in &tables {
+            pool_lens.insert(p.id, p.len);
+        }
+        let pool_bytes: u64 = pool_lens.values().map(|&l| l as u64).sum();
+        let spans = self.spans.borrow();
+        let span_bytes: u64 = spans.keys().map(|&(_, size)| size as u64).sum();
+        let retired = self.retired_spans.borrow().len();
+        let aliases = self.aliases.borrow();
+        let alias_bytes: u64 = aliases.keys().map(|&(b, e)| e - b).sum();
+        let own = self.own.borrow();
+        let own_bytes: u64 = own.iter().map(|(&(start, _), entry)| entry.stop - start).sum();
+        let own_wrapped = own.values().filter(|entry| entry.wrap.is_some()).count();
+        let held = self.held_pools.borrow();
+        let held_pools: usize = held.iter().map(|b| b.ids.len()).sum();
+        let depths = self.depths.borrow();
+        let depth_bytes: u64 = depths.values().map(|(t, _)| self.backend.texture_bytes(t)).sum();
+        let twins = self.twins.borrow();
+        let twin_bytes: u64 = twins.values().flatten().map(|t| self.backend.texture_bytes(&t.depth)).sum();
+        format!(
+            "metal allocated {} MiB; title pools mapped {} ({} MiB), wrapped {pools}; span buffers {} ({} MiB of title pages), replaced and kept {retired}; wraps of title pages {} ({} MiB); host buffers {} ({} MiB, {own_wrapped} wrapped); released pools held for work in flight {held_pools} in {} batches; depth textures {} ({} MiB), twins {} ({} MiB)",
+            mib(self.backend.allocated_bytes()),
+            pool_lens.len(), mib(pool_bytes),
+            spans.len(), mib(span_bytes),
+            aliases.len(), mib(alias_bytes),
+            own.len(), mib(own_bytes),
+            held.len(),
+            depths.len(), mib(depth_bytes),
+            twins.values().flatten().count(), mib(twin_bytes),
+        )
+    }
+
+    /// Where title range `[addr, addr + len)` lies now, for diagnostics: its pool and offset, the
+    /// span buffer that shows it, or neither.
+    fn describe_title(&self, addr: u64, len: usize) -> String {
+        if let Some((pool, ptr)) = self.memory.resolve(addr, len as u64) {
+            return format!("title {addr:#x}+{len} pool {} (len {:#x}) off {:#x}", pool.id, pool.len, ptr as usize - pool.base);
+        }
+        let a = addr as usize;
+        let spans = self.spans.borrow();
+        if let Some((&(start, size), s)) = spans.iter().find(|&(&(start, size), _)| a >= start && a + len <= start + size) {
+            return format!("title {addr:#x}+{len} span {start:#x}+{size:#x} v{} off {:#x}", s.version, a - start);
+        }
+        format!("title {addr:#x}+{len} own or unknown memory")
+    }
+
+    /// The buffer over pool `id`, made the first time the GPU needs it.
+    pub(super) fn pool_buffer(&self, id: usize, base: usize, len: usize) -> Result<Rc<B::Buffer>, String> {
+        let mut buffers = self.buffers.borrow_mut();
+        Ok(match buffers.entry(id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::hash_map::Entry::Vacant(e) => e
+                .insert(Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?))
+                .clone(),
+        })
+    }
+
+    pub fn compute_pipeline(
+        &self,
+        dxil: &[u8],
+        threads: [usize; 3],
+    ) -> Result<Rc<ComputePso<B>>, String> {
+        Ok(Rc::new(ComputePso {
+            pso: self.backend.create_compute_pipeline(dxil)?,
+            threads,
+            binding: None,
+        }))
+    }
+
+    pub fn render_pipeline(
+        &self,
+        desc: &RenderPipelineDesc<'_>,
+    ) -> Result<Rc<B::RenderPipeline>, String> {
+        self.backend.create_render_pipeline(desc).map(Rc::new)
+    }
+
+    pub fn texture(&self, desc: &TextureDesc) -> Result<Rc<B::Texture>, String> {
+        self.backend.create_texture(desc).map(Rc::new)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn twin_of(&self, depth: &Rc<B::Texture>) -> Option<Rc<B::Texture>> {
+        self.twins.borrow().values().flatten().find(|t| Rc::ptr_eq(&t.depth, depth))
+            .and_then(|t| t.planes.first()).map(|p| p.texture.clone())
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn twin_test_use(&self, compute: bool, depth: &Rc<B::Texture>) -> Option<(Rc<Twin<B>>, bool)> {
+        let twin = self.twins.borrow().values().flatten().find(|t| Rc::ptr_eq(&t.depth, depth)).cloned()?;
+        let side = if compute { twin::TWIN } else { twin::DEPTH };
+        let copy = twin.need(side);
+        twin.newer.set(side);
+        copy.map(|to_depth| (twin, to_depth))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> Vec<bool> {
+        self.twin_test_use(compute, depth).into_iter().map(|(_, to_depth)| to_depth).collect()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn run_twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> usize {
+        let Some((twin, to_depth)) = self.twin_test_use(compute, depth) else { return 0 };
+        let q = self.backend.create_queue().unwrap();
+        let f = self.backend.create_fence(0).unwrap();
+        let passes = [Pass::Blit(twin.copy(to_depth))];
+        self.backend.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&f, 1)] }).unwrap();
+        assert!(self.backend.wait(&f, 1, 10_000), "GPU did not finish");
+        1
+    }
+
+    /// TEMP BUG_A PROBE: last root tables recorded for d68f draws (see `trace_draw`).
+    pub(crate) fn last_d68f_tables(&self) -> Vec<(u8, u64, u64)> {
+        last_d68f_tables_store().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// TEMP BUG_A PROBE: `(key, addr, len)` of every registered buffer, for raw buffer dumps.
+    pub(crate) fn buffer_ranges(&self) -> Vec<(usize, u64, u64)> {
+        self.resources
+            .borrow()
+            .iter()
+            .filter_map(|(k, r)| match r {
+                Res::Buffer(addr, len) => Some((*k, *addr, *len)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// TEMP BUG_A PROBE: `(heap_start, entry_index, resource_key)` for every mirrored
+    /// descriptor entry that names a resource, for offline slot-to-buffer mapping.
+    pub(crate) fn descriptor_map(&self) -> Vec<(u64, usize, usize, u64, [u8; 12])> {
+        let mut out = Vec::new();
+        for h in self.heaps.borrow().iter() {
+            let stamps = h.mirrored.borrow();
+            for i in 0..h.count {
+                if let Some(s) = stamps.get(&i) {
+                    out.push((h.start, i, s.resources.map_or(0, |(k, _)| k), s.memory, s.record));
+                }
+            }
+        }
+        out
+    }
+
+    /// Names a buffer resource object `key` (what `CreateShaderResourceView` is passed) at title memory.
+    pub fn register_buffer(&self, key: usize, addr: u64, len: u64) {
+        self.resources
+            .borrow_mut()
+            .insert(key, Res::Buffer(addr, len));
+        self.resources_changed(key);
+    }
+
+    /// Besides [`Self::register_buffer`]: the buffer's memory is the host's own, not a pool's, and
+    /// root views, copies and buffer views into it reach it ([`Self::resolve`]) until it is released.
+    pub fn register_own_buffer(&self, key: usize, addr: u64, len: u64) {
+        self.register_buffer(key, addr, len);
+        let old = self.own.borrow_mut().insert(
+            (addr, key),
+            OwnBuffer { stop: addr.saturating_add(len), wrap: None },
+        );
+        if let Some(OwnBuffer { stop, wrap: Some(OwnWrap { buf, released, guard }) }) = old {
+            #[cfg(not(target_os = "macos"))]
+            let _ = stop;
+            drop(buf);
+            self.pending_own.borrow_mut().push(PendingOwnWrap {
+                #[cfg(target_os = "macos")]
+                start: addr,
+                #[cfg(target_os = "macos")]
+                stop,
+                released,
+                mark: self.backend.work_mark(),
+                _guard: guard,
+            });
+        }
+        self.own_made.set(self.own_made.get() + 1);
+    }
+
+    /// Records that texture `key` was made without its top `dropped` levels, `host_mips` left,
+    /// so views of it map the title's levels onto the host's.
+    pub fn set_dropped_levels(&self, key: usize, dropped: usize, host_mips: usize) {
+        let mut map = self.dropped.borrow_mut();
+        let next = (dropped != 0).then_some((dropped, host_mips));
+        if map.get(&key).copied() == next { return; }
+        if dropped == 0 {
+            map.remove(&key);
+        } else {
+            map.insert(key, (dropped, host_mips));
+        }
+        drop(map);
+        self.resources_changed(key);
+    }
+
+    /// Top title levels left off `key`'s host texture (0: it has them all).
+    pub fn dropped_count(&self, key: usize) -> usize {
+        self.dropped.borrow().get(&key).map_or(0, |&(d, _)| d)
+    }
+
+    /// `key`'s host level 0 for a readback, the title's level 0 being `w` x `h`: the title level it
+    /// holds ([`Self::dropped_count`]) and that level's size. Reading the title's size from a
+    /// texture made without its top level filled only a quarter of the image.
+    ///
+    /// This and [`Self::host_level`] are the only places a readback maps the title's levels to
+    /// the host texture's. Pass the title's size (`Title::title_desc`), never a host size: halving
+    /// a host size again read a quarter of the level.
+    pub(crate) fn top_level(&self, key: usize, w: usize, h: usize) -> (usize, usize, usize) {
+        let top = self.dropped_count(key);
+        (top, (w >> top).max(1), (h >> top).max(1))
+    }
+
+    /// The host level of `key` that holds title level `mip`: `mip` less [`Self::dropped_count`],
+    /// `None` for a level the host texture lacks. Read by the title's index, a texture made without
+    /// its top level gave the next smaller level, and past its last level Metal asserted
+    /// ("Specified mipmap level OOB").
+    #[cfg(target_os = "macos")]
+    pub(crate) fn host_level(&self, key: usize, mip: usize) -> Option<usize> {
+        mip.checked_sub(self.dropped_count(key))
+    }
+
+    /// Writes again every heap entry that shows texture `key`, and every entry cleared when the
+    /// texture last at that key was given up, from the record the title has there now. Entries
+    /// are otherwise written only when the title writes their record or a bound table spans
+    /// them, while shaders also take views from the heap at indices they compute: without this
+    /// such an entry goes on showing the host texture `key` had before it was registered again
+    /// (or nothing, once cleared) for as long as the title leaves the record alone. Returns how
+    /// many entries were written.
+    pub(crate) fn remirror_shown(&self, key: usize) -> usize {
+        let mut handles = Vec::new();
+        for heap in self.heaps.borrow().iter() {
+            let step = Self::step(heap.kind);
+            let mut indices = heap.entries_of(key);
+            indices.extend(heap.take_gone(key));
+            indices.sort_unstable();
+            indices.dedup();
+            for index in indices {
+                // A cleared entry's stamp may be the one a covered key was given.
+                heap.remove_mirrored(index);
+                heap.pending_mirror.borrow_mut().remove(&index);
+                handles.push(heap.start + index as u64 * step);
+            }
+        }
+        handles.iter().filter(|&&h| self.mirror(h).is_ok_and(|done| done)).count()
+    }
+
+    /// The texture the title's record in entry `index` of `heap` names for sampling: its key,
+    /// and for a texture the title placed itself the address and description. `None` for any
+    /// other record (a buffer, an unordered access view, nothing).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_texture(&self, heap: &NativeHeap<B>, index: usize) -> Option<(usize, Option<(u64, [u32; 14])>)> {
+        use crate::descriptor::View;
+        if index >= heap.count {
+            return None;
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
+        let record = if self.records_readable(heap) {
+            // SAFETY: the heap's whole range is readable, and `index` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        };
+        if &record[..4] != b"vVIE" {
+            return None;
+        }
+        crate::descriptor::with_record(record, |res| match res.ok()? {
+            // What `texture_info_of` would answer, without building the layout each time (#345).
+            View::Shader(r, _) => {
+                let r_obj = *r as crate::object::This;
+                (crate::resource::is_resource(r_obj) && crate::resource::is_texture_described(r_obj)).then_some((*r, None))
+            }
+            View::Placed(false, res, d) if res[0] > 1 => {
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                Some((super::textures::placed_key(address, res), Some((address, *res))))
+            }
+            _ => None,
+        })
+    }
+
+    /// Reads `heap` slot `index` once and classifies it for bake sync: returns `(record, Some((key,
+    /// placed)), false)` for texture/placed-texture views, or `(record, None, memoize_none)` for
+    /// entries that cannot name a texture.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_bake_info(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        readable: bool,
+    ) -> ([u8; 12], Option<(usize, Option<(u64, [u32; 14])>)>, bool) {
+        use crate::descriptor::View;
+        if index >= heap.count {
+            return ([0; 12], None, false);
+        }
+        let record = self.entry_record_with(heap, index, readable);
+        if &record[..4] != b"vVIE" {
+            return (record, None, true);
+        }
+        if !crate::descriptor::might_name_resource(record) {
+            return (record, None, true);
+        }
+        let mut tex = None;
+        let mut memoize_none = false;
+        crate::descriptor::with_record(record, |res| match res {
+            Ok(View::Shader(r, _)) => {
+                let r_obj = *r as crate::object::This;
+                if crate::resource::is_resource(r_obj) && crate::resource::is_texture_described(r_obj) {
+                    tex = Some((*r, None));
+                }
+            }
+            Ok(View::Placed(false, res, d)) if res[0] > 1 => {
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                tex = Some((super::textures::placed_key(address, res), Some((address, *res))));
+            }
+            Ok(View::Placed(..) | View::Unordered(..)) => {}
+            _ => {
+                memoize_none = true;
+            }
+        });
+        (record, tex, memoize_none)
+    }
+
+    /// Returns whether `heap` entry `index` matches `record` and shows live texture `key`, together
+    /// with `key`'s current resource version when known.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_bake_shown(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: &[u8; 12],
+        key: usize,
+    ) -> (bool, u64) {
+        let version = self.resource_version(key);
+        let shown = heap.shows_at(index) == Some(key)
+            && self.has_texture(key)
+            && self.mirror_carries(heap, index, record, key, version);
+        (shown, version)
+    }
+
+    /// Writes entry `index` of `heap` again from the title's record there, whatever was mirrored
+    /// before (`bake.rs`: a texture made again for it). Whether it now shows something.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        heap.remove_mirrored(index);
+        heap.pending_mirror.borrow_mut().remove(&index);
+        self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
+    }
+
+    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or Past
+    /// the heap), and for `BAREMETAL_TRACE_HEAP_DRAWS` how its mirror stands against `key`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_mirror_status(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        key: Option<usize>,
+    ) -> ([u8; 12], &'static str) {
+        if index >= heap.count {
+            return ([0; 12], "out");
+        }
+        let rec = self.entry_record(heap, index);
+        let status = match heap.mirrored.borrow().get(&index) {
+            None if heap.pending_mirror.borrow().contains_key(&index) => "mir=pending",
+            None => "mir=none",
+            Some(st) if st.record != rec => "mir=rec_stale",
+            Some(st)
+                if key.is_some_and(|k| {
+                    st.resources.is_some_and(|(rk, rv)| rk != k || rv != self.resource_version(k))
+                }) =>
+            {
+                "mir=ver_stale"
+            }
+            Some(_) => "mir=ok",
+        };
+        (rec, status)
+    }
+
+    /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mirror_carries(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: &[u8; 12],
+        key: usize,
+        version: u64,
+    ) -> bool {
+        heap.mirrored
+            .borrow()
+            .get(&index)
+            .is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
+    }
+
+    /// Folds the records of entries `at..end` with `f`, each read as [`Self::entry_record`] reads
+    /// it, but with the choice between plain loads and kernel reads made once for the range.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn fold_entry_records<T>(
+        &self,
+        heap: &NativeHeap<B>,
+        at: usize,
+        end: usize,
+        init: T,
+        mut f: impl FnMut(T, &[u8; 12]) -> T,
+    ) -> T {
+        let step = Self::step(heap.kind);
+        let readable = self.records_readable(heap);
+        let mut acc = init;
+        for index in at..end {
+            let record = if index >= heap.count {
+                [0; 12]
+            } else {
+                let handle = heap.start + index as u64 * step;
+                // SAFETY: the heap's whole range is readable when `readable`, and `index` is inside it.
+                if readable { unsafe { record_loaded(handle) } } else { record_at(handle) }
+            };
+            acc = f(acc, &record);
+        }
+        acc
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn resources_epoch(&self) -> u64 {
+        self.resources_epoch.get()
+    }
+
+    /// Same check as [`Self::entry_memo_matches`] using already-borrowed per-heap/host maps across
+    /// a batch.
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn entry_memo_matches_borrowed(
+        images: &super::list::Shown,
+        mirrored: &super::list::MirrorStamps,
+        res_versions: &super::FxMap<usize, u64>,
+        index: usize,
+        record: &[u8; 12],
+        shown: Option<(usize, u64)>,
+    ) -> bool {
+        let Some((key, version)) = shown else {
+            return true;
+        };
+        images.of.get(&index).copied() == Some(key)
+            && res_versions.get(&key).copied().unwrap_or(0) == version
+            && mirrored
+                .get(&index)
+                .is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
+    }
+
+    /// Reads the title's 12-byte record in entry `index` using a prechecked `readable` flag.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_record_with(&self, heap: &NativeHeap<B>, index: usize, readable: bool) -> [u8; 12] {
+        if index >= heap.count {
+            return [0; 12];
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
+        if readable {
+            // SAFETY: the heap's whole range was verified readable, and `index` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        }
+    }
+
+    /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
+    /// the heap): what [`Self::entry_mirror_status`] reads, without looking up the mirror.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_record(&self, heap: &NativeHeap<B>, index: usize) -> [u8; 12] {
+        self.entry_record_with(heap, index, self.records_readable(heap))
+    }
+
+    /// Title address and byte length of a buffer view in entry `index` of `heap`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
+        let rec = self.entry_record(heap, index);
+        if &rec[..4] != b"vVIE" {
+            return None;
+        }
+        self.view_buffer(&crate::descriptor::view_record(rec)?)
+    }
+
+    /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
+    /// view already decoded from the entry's record).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn view_buffer(&self, view: &crate::descriptor::View) -> Option<(u64, u32)> {
+        match decode(view, &self.resources.borrow())? {
+            Decoded::Buffer { addr, size } if addr != 0 && size != 0 => Some((addr, size)),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn bake_buffer_snapshot(&self) -> (u64, BakeBuffers) {
+        self.bake_buffers
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let buffers = self
+                    .resources
+                    .borrow()
+                    .iter()
+                    .filter_map(|(&key, value)| match value {
+                        Res::Buffer(addr, len) => Some((key, Res::Buffer(*addr, *len))),
+                        Res::Texture(_) => None,
+                    })
+                    .collect();
+                (self.resources_epoch.get(), std::sync::Arc::new(buffers))
+            })
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn bake_buffer_epoch(&self) -> Option<u64> {
+        self.bake_buffers.borrow().as_ref().map(|(epoch, _)| *epoch)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::native) fn desc_resource_snapshot(&self) -> (u64, DescResources) {
+        self.desc_resources
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let map = self
+                    .resources
+                    .borrow()
+                    .iter()
+                    .map(|(&key, value)| {
+                        let res = match value {
+                            Res::Buffer(addr, len) => Res::Buffer(*addr, *len),
+                            Res::Texture(_) => Res::Texture(()),
+                        };
+                        (key, res)
+                    })
+                    .collect();
+                (self.resources_epoch.get(), std::sync::Arc::new(map))
+            })
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::native) fn remirror_snapshot(&self) -> super::packet_prep_remirror::Snapshot {
+        let (resource_epoch, resources) = self.desc_resource_snapshot();
+        let heaps_list = self.heaps.borrow();
+        let mut heaps = super::FxMap::default();
+        heaps.reserve(heaps_list.len());
+        for h in heaps_list.iter() {
+            let readable = self.records_readable(h);
+            let id = Rc::as_ptr(h) as usize;
+            let owned = matches!(h.records.get(), super::list::Records::Owned);
+            heaps.insert(
+                id,
+                super::packet_prep_remirror::HeapSnap {
+                    start: h.start,
+                    kind: h.kind,
+                    writes: h.writes.get(),
+                    owned,
+                    readable,
+                },
+            );
+        }
+        super::packet_prep_remirror::Snapshot {
+            memory: self.memory.clone(),
+            memory_epoch: self.memory.generation(),
+            resource_epoch,
+            removed_epoch: self.resources_removed_epoch.get(),
+            forget_epoch: crate::descriptor::forget_epoch(),
+            census_cache: self.census_cache,
+            resources,
+            deferred_epoch: self.deferred_epoch.get(),
+            desc_sites_armed: self.desc_sites.announce(),
+            heaps,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(in crate::native) fn desc_sites_skip_scans(&self) -> bool {
+        self.desc_sites.skip_scans()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(in crate::native) fn heap_deferred_epoch(&self, heap_start: u64) -> u64 {
+        self.deferred_heaps.borrow().get(&heap_start).copied().unwrap_or(0)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(in crate::native) fn note_deferred_heap(&self, heap_start: u64) {
+        let next = self.deferred_epoch.get().wrapping_add(1);
+        self.deferred_epoch.set(next);
+        self.deferred_heaps.borrow_mut().insert(heap_start, next);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(in crate::native) fn heap_deferred_touched(&self, heap_start: u64, since_epoch: u64) -> bool {
+        self.deferred_epoch.get() != since_epoch
+            && self
+                .deferred_heaps
+                .borrow()
+                .get(&heap_start)
+                .is_some_and(|&e| e > since_epoch)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::native) fn set_prepared_remirror(
+        &self,
+        prep: Option<super::packet_prep_remirror::Prepared>,
+    ) {
+        *self.remirror_prepared.borrow_mut() = prep.map(Rc::new);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::native) fn clear_prepared_remirror(&self) {
+        *self.remirror_prepared.borrow_mut() = None;
+    }
+
+    pub fn register_texture(&self, key: usize, texture: &Rc<B::Texture>) {
+        self.evicted.borrow_mut().remove(&key);
+        self.resources
+            .borrow_mut()
+            .insert(key, Res::Texture(texture.clone()));
+        self.resources_changed(key);
+        // A new texture at this key: the old one's twin goes ([`Self::register_depth`] follows
+        // for a depth texture).
+        self.depths.borrow_mut().remove(&key);
+        self.twins.borrow_mut().remove(&key);
+        self.twin_remirror.borrow_mut().retain(|&k| k != key);
+        self.clearable.borrow_mut().remove(&key);
+        // The entries cleared when the texture last at this address was released are checked
+        // again: the record the title writes for the new one may equal the old one's. Leave
+        // `gone` intact until `remirror_shown` runs after depth/mip metadata are set (#230).
+        for heap in self.heaps.borrow().iter() {
+            for index in heap.gone_of(key) {
+                heap.remove_mirrored(index);
+                heap.pending_mirror.borrow_mut().remove(&index);
+            }
+        }
+    }
+
+    /// A shader-visible heap over the title's descriptor memory at `start` (zeroed memory the title
+    /// writes views into; 32 bytes an entry, 16 for samplers).
+    pub fn heap(
+        &self,
+        kind: HeapKind,
+        start: u64,
+        count: usize,
+    ) -> Result<Rc<NativeHeap<B>>, String> {
+        // A resource heap is longer than the title made it by the entries that hold the pool-offset
+        // contract's view pairs.
+        let entries = if kind == HeapKind::Resource {
+            if !addr::fits(count) {
+                tracing::warn!(
+                    count,
+                    "a resource heap too long for title memory views: shaders that find memory by address will not run with it"
+                );
+            }
+            Self::resource_entries(count)
+        } else {
+            count
+        };
+        let heap = Rc::new(NativeHeap {
+            heap: self.backend.create_heap(kind, entries)?,
+            kind,
+            start,
+            count,
+            // The title's own stores announce their writes into this range
+            // (#536) once the loader's site patches are in; until then the
+            // generations would never move, so no table would be re-scanned.
+            writes: std::cell::Cell::new(
+                self.desc_sites
+                    .announce()
+                    .then(|| {
+                        baremetal_core::desc_writes::register(
+                            start,
+                            start + count as u64 * Self::step(kind),
+                        )
+                    })
+                    .flatten(),
+            ),
+            pairs: Default::default(),
+            table: Default::default(),
+            strides: Default::default(),
+            addresses: Default::default(),
+            mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
+            images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
+            own_buffers: RefCell::new(super::list::OwnShown::new(count, self.dense_entries)),
+            spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            unmapped: Default::default(),
+            unmapped_bounds: Cell::new((u64::MAX, 0)),
+            twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            used: Default::default(),
+            typed_pending: RefCell::new(super::list::PendingTyped::new(
+                self.descriptor_batch == descriptor_batch::Mode::Check,
+            )),
+            records: Cell::new(super::list::Records::Title(None)),
+            mirror_epoch: Cell::new(0),
+            aux_bits: Cell::new(0),
+            unread: Default::default(),
+        });
+        self.heaps.borrow_mut().push(heap.clone());
+        Ok(heap)
+    }
+
+    /// The entries of a resource heap of `count` title entries: the title's, the view pairs of
+    /// the pool-offset contract, and then up to the translator's clamp of heap indices
+    /// (`HEAP_VIEWS`: a translated shader reads no entry past it, and reads the host's null
+    /// buffer views just below it, see [`Self::write_null_buffers`]). A heap too long for the
+    /// pairs ([`addr::fits`]) stays as long as it is.
+    ///
+    /// shortcut: every such heap is `HEAP_VIEWS` long (48 MiB of Metal entries, and its stride
+    /// table 8 MiB, both resident from its first dispatch) because a translated shader's clamp
+    /// and its null view index are constants, not the heap's length: sizing heap and table to
+    /// `count` needs the shader to read a per-heap bound (a root constant, say) instead.
+    fn resource_entries(count: usize) -> usize {
+        let entries = count + addr::RESERVED;
+        if addr::fits(count) {
+            entries.max(baremetal_shader::emit::HEAP_VIEWS as usize)
+        } else {
+            entries
+        }
+    }
+
+    /// Writes the null raw buffer views a translated shader reads in place of a heap entry that
+    /// holds no buffer view (`baremetal_shader::emit`, "Buffer views at computed heap indices"):
+    /// the shader view at `NULL_BUFFER_VIEW` and the unordered one just below it. Written with
+    /// the heap's view-stride table ([`Self::view_strides`]), which is what sends a shader there.
+    fn write_null_buffers(&self, heap: &NativeHeap<B>) -> Result<(), String> {
+        if !addr::fits(heap.count) {
+            return Err(format!(
+                "a resource heap of {} entries has no room for the null buffer views",
+                heap.count
+            ));
+        }
+        let null = self.null_view()?;
+        let at = baremetal_shader::emit::NULL_BUFFER_VIEW as usize;
+        for index in [at - 1, at] {
+            self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
+        }
+        Ok(())
+    }
+
+    /// Each heap's descriptor records, `[start, end)` in the title's memory (its own view, which
+    /// the device's view calls and the title's stores write).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn heap_ranges(&self) -> Vec<(usize, usize)> {
+        self.heaps
+            .borrow()
+            .iter()
+            .map(|h| {
+                let end = h.start + h.count as u64 * Self::step(h.kind);
+                (h.start as usize, end as usize)
+            })
+            .collect()
+    }
+
+    /// The heap `handle` (a descriptor's address, a root table's) lies in, and the entry's index.
+    pub fn heap_at(&self, handle: u64) -> Option<(Rc<NativeHeap<B>>, usize)> {
+        self.heaps.borrow().iter().find_map(|h| {
+            let index = (handle.checked_sub(h.start)? / Self::step(h.kind)) as usize;
+            (index < h.count).then(|| (h.clone(), index))
+        })
+    }
+
+    /// The record the entry at `handle` was last mirrored from, if it was.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mirrored_record(&self, handle: u64) -> Option<[u8; 12]> {
+        let (heap, index) = self.heap_at(handle)?;
+        heap.mirrored.borrow().get(&index).map(|stamp| stamp.record)
+    }
+
+    /// The title released the heap whose descriptors start at `start`.
+    pub fn drop_heap(&self, start: u64) {
+        self.clean_tables.invalidate(start, 0, usize::MAX);
+        // Its announce range goes too (#536): no write of the title's can
+        // reach its records any more, and the memory is the title's again.
+        let heaps = self.heaps.borrow().clone();
+        for h in &heaps {
+            if h.start == start
+                && let Some(writes) = h.writes.get()
+            {
+                baremetal_core::desc_writes::unregister(writes, start);
+            }
+        }
+        // Lists recorded earlier may still bind it: its memory is the title's to free now.
+        self.heaps.borrow_mut().retain(|h| {
+            if h.start == start { h.records.set(super::list::Records::Released); }
+            h.start != start
+        });
+    }
+
+    /// The title released resource object `key`: later views naming it decode to nothing.
+    pub fn forget_resource(&self, key: usize) {
+        self.forget_cached_resource(key);
+        self.forget_marks(key);
+        self.resources.borrow_mut().remove(&key);
+        self.resources_changed(key);
+        self.depths.borrow_mut().remove(&key);
+        self.twins.borrow_mut().remove(&key);
+        self.clearable.borrow_mut().remove(&key);
+    }
+
+    fn resources_changed(&self, key: usize) {
+        self.known_resources.borrow_mut().remove(&key);
+        self.views_changed(key);
+        let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
+        self.resources_epoch.set(epoch);
+        let resources = self.resources.borrow();
+        #[cfg(target_os = "macos")]
+        if let Some((version, buffers)) = self.bake_buffers.borrow_mut().as_mut() {
+            if let Some(Res::Buffer(addr, len)) = resources.get(&key) {
+                std::sync::Arc::make_mut(buffers).insert(key, Res::Buffer(*addr, *len));
+                *version = epoch;
+            } else if buffers.contains_key(&key) {
+                std::sync::Arc::make_mut(buffers).remove(&key);
+                *version = epoch;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((version, res_map)) = self.desc_resources.borrow_mut().as_mut() {
+            match resources.get(&key) {
+                Some(Res::Buffer(addr, len)) => {
+                    std::sync::Arc::make_mut(res_map).insert(key, Res::Buffer(*addr, *len));
+                }
+                Some(Res::Texture(_)) => {
+                    std::sync::Arc::make_mut(res_map).insert(key, Res::Texture(()));
+                }
+                None => {
+                    std::sync::Arc::make_mut(res_map).remove(&key);
+                }
+            }
+            *version = epoch;
+        }
+        let mut versions = self.resource_versions.borrow_mut();
+        if resources.contains_key(&key) {
+            if versions.insert(key, epoch).is_some() {
+                self.dirty_cache_resources.borrow_mut().push(key);
+            }
+        } else {
+            versions.remove(&key);
+            self.resources_removed_epoch
+                .set(self.resources_removed_epoch.get().wrapping_add(1));
+        }
+    }
+
+    pub(crate) fn resource_version(&self, key: usize) -> u64 {
+        self.resource_versions.borrow().get(&key).copied().unwrap_or(0)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn resource_versions(&self) -> &RefCell<super::FxMap<usize, u64>> {
+        &self.resource_versions
+    }
+
+    /// Only decode dependencies when actually mirroring, never on an unchanged table scan.
+    fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, view: &crate::descriptor::View) -> MirrorStamp {
+        use crate::descriptor::View;
+        let key = match view {
+            View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
+            View::Placed(_, res, d) if res[0] > 1 => {
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                Some(super::textures::placed_key(address, res))
+            }
+            // A UAV counter is a second resource: descriptor::forget of either invalidates
+            // the record. Address-only views and samplers have no single resource key.
+            _ => None,
+        };
+        let no_resources = key.is_none()
+            && (matches!(view, View::Constant(..) | View::Sampler(..) | View::ConsoleSampler(..))
+                || matches!(view, View::Placed(_, res, _) if res[0] == super::descriptors::BUFFER));
+        MirrorStamp {
+            record,
+            memory,
+            fixed_null: false,
+            quick_buffer: false,
+            no_resources,
+            no_memory: false,
+            mem_followed: false,
+            meta: 0,
+            resources: key.map(|key| (key, self.resource_version(key))),
+            epoch: Cell::new(epoch),
+        }
+    }
+
+    #[inline]
+    pub(super) fn followed_memory(&self, memory: u64) -> Option<u64> {
+        (self.follow_pool_views
+            && self.followed_done.get() == memory
+            && self.spans_done.get() == memory)
+            .then(|| self.pool_released_gen.get())
+    }
+
+    /// Fast path shared by device writes and table checks. Keep the pool generation for every
+    /// kind except fixed null buffers, including placed images: glue resolves their backing
+    /// memory through the pool table.
+    fn mirror_current(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
+        let mirrored = heap.mirrored.borrow();
+        let Some(stamp) = mirrored.get(&index) else { return false };
+        if stamp.record != record {
+            return false;
+        }
+        self.stamp_current_with(stamp, memory, epoch, self.followed_memory(memory), |k| {
+            self.resource_version(k)
+        })
+    }
+
+    /// Validates a template [`CachedMirror`] stamp: `no_memory` entries stay valid across pool
+    /// changes once `refresh_spans` and `follow_title_pages` have completed for `memory`, while
+    /// `mem_followed` never skips here because template snapshots are not walked by title views.
+    #[inline]
+    pub(super) fn stamp_current_cached(
+        &self,
+        stamp: &MirrorStamp,
+        memory: u64,
+        epoch: u64,
+        mut version_of: impl FnMut(usize) -> u64,
+    ) -> bool {
+        let followed = stamp
+            .no_memory
+            .then(|| self.followed_memory(memory))
+            .flatten();
+        self.stamp_current_with(stamp, memory, epoch, followed, &mut version_of)
+    }
+
+    #[inline]
+    pub(super) fn stamp_current_with(
+        &self,
+        stamp: &MirrorStamp,
+        memory: u64,
+        epoch: u64,
+        followed_min: Option<u64>,
+        mut version_of: impl FnMut(usize) -> u64,
+    ) -> bool {
+        if stamp.fixed_null {
+            return true;
+        }
+        if stamp.memory != memory
+            && !followed_min
+                .is_some_and(|min| stamp.no_memory || (stamp.mem_followed && stamp.memory >= min))
+        {
+            return false;
+        }
+        if stamp.epoch.get() == epoch {
+            return true;
+        }
+        if stamp.no_resources {
+            stamp.epoch.set(epoch);
+            return true;
+        }
+        if let Some((key, version)) = stamp.resources
+            && version_of(key) == version
+        {
+            stamp.epoch.set(epoch);
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
+            return true;
+        }
+        false
+    }
+
+    /// The title released texture `key` for good (its object's last reference, or the pool it was
+    /// placed in). Clears retained heap views, but keeps
+    /// their old stamps until a record rewrite or registration names the replacement.
+    /// Left as they were, they kept the host texture alive and resident until the title happened
+    /// to write another view there, so the memory the GPU holds wired grew with play time.
+    /// A cleared entry is written again when the title writes another record there, or makes a
+    /// texture at this address again ([`Self::register_texture`]). Its old record is not: it may
+    /// name the next object at this address, of a format the view cannot be made over.
+    pub fn release_resource(&self, key: usize) {
+        self.release_resource_inner(key, false);
+    }
+
+    /// Eviction can revive an unchanged record; final release waits for a replacement.
+    fn release_resource_inner(&self, key: usize, remirror: bool) {
+        self.forget_cached_resource(key);
+        self.forget_marks(key);
+        let removed = self.resources.borrow_mut().remove(&key);
+        if removed.is_some() {
+            self.resources_changed(key);
+        }
+        let retired_own = if let Some(Res::Buffer(addr, _)) = removed {
+            self.own
+                .borrow_mut()
+                .remove(&(addr, key))
+                .and_then(|entry| entry.wrap.map(|wrap| (addr, entry.stop, wrap)))
+        } else {
+            None
+        };
+        let texture = matches!(removed, Some(Res::Texture(_)));
+        let buffer = matches!(removed, Some(Res::Buffer(..)));
+        self.depths.borrow_mut().remove(&key);
+        self.twins.borrow_mut().remove(&key);
+        self.twin_remirror.borrow_mut().retain(|&k| k != key);
+        self.clearable.borrow_mut().remove(&key);
+        if buffer {
+            for heap in self.heaps.borrow().iter() {
+                let entries = heap.take_own_entries(key);
+                if entries.is_empty() {
+                    continue;
+                }
+                for index in entries {
+                    heap.remove_mirrored(index);
+                    heap.pending_mirror.borrow_mut().remove(&index);
+                    heap.title_views.borrow_mut().remove(&index);
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                    self.clean_tables.invalidate(heap.start, index, index + 1);
+                    self.backend.clear_entry(&heap.heap, index);
+                    self.cleared.set(self.cleared.get() + 1);
+                }
+                // Reconcile the cleared slots into the backend's completion queue now so an idle
+                // heap cannot pin the buffer's backing memory after GPU work finishes.
+                self.backend.flush_heap(&heap.heap);
+            }
+            if let Some((start, stop, wrap)) = retired_own {
+                #[cfg(not(target_os = "macos"))]
+                let _ = (start, stop);
+                let OwnWrap { buf, released, guard } = wrap;
+                drop(buf);
+                self.pending_own.borrow_mut().push(PendingOwnWrap {
+                    #[cfg(target_os = "macos")]
+                    start,
+                    #[cfg(target_os = "macos")]
+                    stop,
+                    released,
+                    mark: self.backend.work_mark(),
+                    _guard: guard,
+                });
+                self.refresh_pending_own();
+            }
+            return;
+        }
+        if !texture {
+            return;
+        }
+        for heap in self.heaps.borrow().iter() {
+            for index in heap.take_entries(key) {
+                if remirror {
+                    heap.remove_mirrored(index);
+                    heap.pending_mirror.borrow_mut().remove(&index);
+                }
+                heap.typed_pending.borrow_mut().set(index, false, false);
+                self.backend.clear_entry(&heap.heap, index);
+                self.cleared.set(self.cleared.get() + 1);
+            }
+        }
+    }
+
+    /// Reclaims backend objects whose GPU work has completed and prunes released `own_buffer`
+    /// wraps once both their work mark has landed and the backend has dropped the buffer.
+    fn refresh_pending_own(&self) {
+        #[cfg(target_os = "macos")]
+        let any_held = !self.held_memory.borrow().0.is_empty();
+        #[cfg(not(target_os = "macos"))]
+        let any_held = false;
+        if self.pending_own.borrow().is_empty() && !any_held {
+            return;
+        }
+        self.backend.reclaim_completed();
+        let need_flush = self.pending_own.borrow().iter().any(|w| {
+            !w.released.load(Ordering::Acquire)
+                && pool_may_go(w.mark, |m| self.backend.work_done(m))
+        });
+        if need_flush {
+            for heap in self.heaps.borrow().iter() {
+                self.backend.flush_heap(&heap.heap);
+            }
+            self.backend.reclaim_completed();
+        }
+        self.pending_own.borrow_mut().retain(|w| {
+            !w.released.load(Ordering::Acquire)
+                || !pool_may_go(w.mark, |m| self.backend.work_done(m))
+        });
+    }
+
+    /// Keeps `raw` alive until every overlapping `own_buffer` wrap has been released by the
+    /// backend and its submitted GPU work has finished; returns `Some(raw)` immediately if no
+    /// wrap overlaps it (the caller drops `raw` outside any host lock).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn defer_or_return_memory(
+        &self,
+        raw: crate::resource::RawMemory,
+    ) -> Option<crate::resource::RawMemory> {
+        self.defer_or_return_memory_for(raw, false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn defer_or_return_memory_for(
+        &self,
+        raw: crate::resource::RawMemory,
+        hold_pool: bool,
+    ) -> Option<crate::resource::RawMemory> {
+        self.refresh_pending_own();
+        let mem_start = raw.address();
+        let mem_end = mem_start.saturating_add(raw.len());
+        let mut waits = Vec::new();
+        for (&(start, _), entry) in self.own.borrow().iter() {
+            if mem_start < entry.stop
+                && start < mem_end
+                && let Some(wrap) = &entry.wrap
+            {
+                waits.push((wrap.released.clone(), None));
+            }
+        }
+        for w in self.pending_own.borrow().iter() {
+            if mem_start < w.stop && w.start < mem_end {
+                waits.push((w.released.clone(), w.mark));
+            }
+        }
+        let pool_mark = if hold_pool && self.memory.any_mapped(mem_start, raw.len()) {
+            self.backend.work_mark()
+        } else {
+            None
+        };
+        if waits.is_empty() {
+            // #533: a pool-backed block with no wrap of its own waits in its own fence-ordered
+            // queue, where the front's fence decides for everything: the walk of every held
+            // block this queue used to join cost the first A/B of this change (PR #836) about
+            // 39% of a world frame. A block with overlapping wraps keeps the `HeldMemory` path,
+            // whose `pool_mark` makes the same fence part of its wait.
+            return match pool_mark {
+                Some(mark) if !self.backend.work_done(mark) => {
+                    self.fence_holds.borrow_mut().push(raw, mark);
+                    None
+                }
+                _ => Some(raw),
+            };
+        }
+        let entry = HeldMemory { memory: raw, waits, pool_mark };
+        if entry.is_ready(&self.backend) {
+            return Some(entry.memory);
+        }
+        watch_held(Held::Pushed, entry.memory.len());
+        self.held_memory.borrow_mut().0.push(entry);
+        None
+    }
+
+    /// Returns deferred host-memory allocations whose overlapping no-copy wraps have all been
+    /// released by the backend and whose GPU work has finished. Callers drop the returned
+    /// allocations on a title thread outside `TITLE`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_ready_memory(&self) -> Vec<crate::resource::RawMemory> {
+        self.refresh_pending_own();
+        // #533: the pool holds first, decided by the front's fence alone; only a wrap-carrying
+        // block remains for the per-entry scan below.
+        let mut ready = self
+            .fence_holds
+            .borrow_mut()
+            .take_ready(|mark| self.backend.work_done(mark));
+        let mut held = self.held_memory.borrow_mut();
+        if held.0.is_empty() {
+            return ready;
+        }
+        let mut keep = Vec::with_capacity(held.0.len());
+        for entry in held.0.drain(..) {
+            if entry.is_ready(&self.backend) {
+                watch_held(Held::Released, entry.memory.len());
+                ready.push(entry.memory);
+            } else {
+                keep.push(entry);
+            }
+        }
+        held.0 = keep;
+        ready
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn has_ready_memory_for_test(&self) -> bool {
+        self.refresh_pending_own();
+        self.held_memory.borrow().0.iter().any(|e| e.is_ready(&self.backend))
+    }
+
+    /// What the host noted of texture `key`, which is gone for good (the next object at its
+    /// address starts afresh).
+    fn forget_marks(&self, key: usize) {
+        self.evicted.borrow_mut().remove(&key);
+        self.covered.borrow_mut().remove(&key);
+        self.unordered.borrow_mut().remove(&key);
+    }
+
+    /// Gives up the host texture of `key` under the texture budget: as [`Self::release_resource`]
+    /// but cleared entries lose their stamps too, so an unchanged record asks for the texture
+    /// again ([`Self::take_wanted`]). Backend clears retire their allocations through the heap's
+    /// existing residency reconciliation; they do not edit a residency set directly.
+    pub(crate) fn evict_texture(&self, key: usize) {
+        self.release_resource_inner(key, true);
+        self.evicted.borrow_mut().insert(key);
+        #[cfg(target_os = "macos")]
+        self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
+    }
+
+    /// A later placement owns this copy's memory. Keep its records null, including copies of
+    /// them into other entries, until an explicit title placement authorizes another copy.
+    pub(crate) fn cover_texture(&self, key: usize) {
+        self.release_resource_inner(key, true);
+        self.covered.borrow_mut().insert(key);
+        #[cfg(target_os = "macos")]
+        self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn texture_give_ups(&self) -> u64 {
+        self.texture_give_ups.get()
+    }
+
+    pub(crate) fn is_covered(&self, key: usize) -> bool {
+        self.covered.borrow().contains(&key)
+    }
+
+    pub(crate) fn placed_again(&self, key: usize) {
+        self.covered.borrow_mut().remove(&key);
+    }
+
+    /// Whether `key` was given up under the texture budget and not made again since.
+    pub(crate) fn is_evicted(&self, key: usize) -> bool {
+        self.evicted.borrow().contains(&key)
+    }
+
+    /// The evicted textures entries named since the last call (`Title` makes them again).
+    pub(crate) fn take_wanted(&self) -> Vec<usize> {
+        std::mem::take(&mut self.wanted.borrow_mut())
+    }
+
+    /// Whether an entry ever showed texture `key` for unordered access.
+    pub(crate) fn ever_unordered(&self, key: usize) -> bool {
+        self.unordered.borrow().contains(&key)
+    }
+
+    /// Whether a heap entry shows texture `key` (shaders index heaps themselves, so a texture an
+    /// entry shows counts as used), or ever showed it for unordered access.
+    pub(crate) fn texture_in_use(&self, key: usize) -> bool {
+        self.unordered.borrow().contains(&key) || self.heaps.borrow().iter().any(|h| h.shows_texture(key))
+    }
+
+    /// For `BAREMETAL_TRACE_STALE`: how many heap entries show a texture, and of those the ones
+    /// written for another version of their key than the one registered now (the key was
+    /// forgotten, or its texture made again, and nothing wrote the entry since: it still shows
+    /// the old host texture), counted by key and the version their stamp names.
+    pub(crate) fn stale_entries(&self) -> (usize, HashMap<(usize, u64), u32>) {
+        let (mut shown, mut stale) = (0, HashMap::new());
+        for heap in self.heaps.borrow().iter() {
+            let mirrored = heap.mirrored.borrow();
+            for (index, key) in heap.shown_entries() {
+                shown += 1;
+                let version = match mirrored.get(&index).and_then(|s| s.resources) {
+                    Some((k, v)) if k == key => v,
+                    _ => continue,
+                };
+                if self.resource_version(key) != version {
+                    *stale.entry((key, version)).or_default() += 1;
+                }
+            }
+        }
+        (shown, stale)
+    }
+
+    /// The version of `key`'s registration (0: not registered), which entry stamps name.
+    pub(crate) fn version_of(&self, key: usize) -> u64 {
+        self.resource_version(key)
+    }
+
+    /// Heap entries cleared so far because the texture they showed was released.
+    pub fn cleared(&self) -> u64 {
+        self.cleared.get()
+    }
+
+    /// What the descriptor heaps keep resident, each allocation counted once over all of them,
+    /// split by whether a bound table named it within the last `idle_frames` frames
+    /// (`BAREMETAL_TRACE_HEAP_SET`): `[all, idle, never]`, each `(textures, texture bytes, buffers,
+    /// buffer bytes)`.
+    /// shortcut: entries a shader reaches by indexing the heap itself are never "named" here, so
+    /// `idle` and `never` are upper bounds.
+    pub fn heap_set_report(&self, idle_frames: u32) -> Option<[(usize, u64, usize, u64); 3]> {
+        let now = (crate::frame::current() as u32).saturating_add(1);
+        let before = now.saturating_sub(idle_frames).max(1);
+        let mut merged = std::collections::HashMap::<usize, HeapAllocation>::new();
+        let mut any = false;
+        for h in self.heaps.borrow().iter() {
+            let Some(all) = self.backend.heap_allocations(&h.heap, &h.used.borrow()) else { continue };
+            any = true;
+            for a in all {
+                merged.entry(a.id).and_modify(|m| m.latest = m.latest.max(a.latest)).or_insert(a);
+            }
+        }
+        any.then(|| {
+            let mut r = [(0, 0, 0, 0); 3];
+            for a in merged.values() {
+                let kinds = [true, a.latest != 0 && a.latest < before, a.latest == 0];
+                for (k, hit) in kinds.into_iter().enumerate() {
+                    if hit {
+                        let e = &mut r[k];
+                        if a.texture {
+                            e.0 += 1;
+                            e.1 += a.bytes;
+                        } else {
+                            e.2 += 1;
+                            e.3 += a.bytes;
+                        }
+                    }
+                }
+            }
+            r
+        })
+    }
+
+    /// Whether resource object `key` is registered (as a buffer or a texture).
+    pub fn knows(&self, key: usize) -> bool {
+        self.resources.borrow().contains_key(&key)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_texture(&self, key: usize) -> bool {
+        matches!(self.resources.borrow().get(&key), Some(Res::Texture(_)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn texture_at(&self, key: usize) -> Option<Rc<B::Texture>> {
+        match self.resources.borrow().get(&key) {
+            Some(Res::Texture(t)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    pub(in crate::native) fn step(kind: HeapKind) -> u64 {
+        super::recorded_root::table_step(kind)
+    }
+
+    /// The title wrote a view at descriptor `handle` (the call `descriptor::mirror` makes on
+    /// D3D12): decode its record and write the backend's entry, or reuse an already current
+    /// entry; returns whether either succeeded. A buffer view of memory in no pool gets the
+    /// null view (no bytes) and the error:
+    /// left as it was, the entry would still show the buffer an earlier view named there, which
+    /// the title may have given to something else since, and the shader would read and write it.
+    /// The entry is not marked mirrored, so the real view is written once the memory is mapped.
+    /// Undecodable records and image or sampler views the host cannot make still leave the entry
+    /// as it was: a buffer in a texture or sampler entry is not something to hand the GPU.
+    pub fn mirror(&self, handle: u64) -> Result<bool, String> {
+        self.mirror_expected(handle, None)
+    }
+
+    /// [`Self::mirror`], skipping the slot if `expected` is `Some` and the slot's current 12-byte
+    /// record no longer matches it (a deferred write superseded before drain).
+    pub(crate) fn mirror_expected(&self, handle: u64, expected: Option<[u8; 12]>) -> Result<bool, String> {
+        let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
+        let record = if self.records_readable(&heap) {
+            // SAFETY: the heap's whole range is readable, and `index` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            #[cfg(target_os = "macos")]
+            let _read = self.trace_mirrors.then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
+            record_at(handle)
+        };
+        if expected.is_some_and(|want| !same_record(&record, &want)) {
+            return Ok(false);
+        }
+        self.mirror_with_record(&heap, index, record)
+    }
+
+    /// Mirrors a slot whose live record has already been verified to match `record`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn mirror_verified(&self, handle: u64, record: [u8; 12]) -> Result<bool, String> {
+        let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
+        self.mirror_with_record(&heap, index, record)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn cached_heap_at(
+        &self,
+        handle: u64,
+        heaps: &mut Vec<(u64, u64, u64, Rc<NativeHeap<B>>, bool)>,
+        last: &mut Option<usize>,
+    ) -> Option<(usize, usize, bool)> {
+        if let Some(idx) = *last {
+            let (start, end, step, _, readable) = heaps[idx];
+            if handle >= start && handle < end {
+                return Some((idx, ((handle - start) / step) as usize, readable));
+            }
+        }
+        for (idx, &(start, end, step, _, readable)) in heaps.iter().enumerate() {
+            if handle >= start && handle < end {
+                *last = Some(idx);
+                return Some((idx, ((handle - start) / step) as usize, readable));
+            }
+        }
+        let (heap, index) = self.heap_at(handle)?;
+        let step = Self::step(heap.kind);
+        let end = heap.start + (heap.count as u64) * step;
+        let readable = self.records_readable(&heap);
+        let idx = heaps.len();
+        heaps.push((heap.start, end, step, heap, readable));
+        *last = Some(idx);
+        Some((idx, index, readable))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn read_live_record(handle: u64, readable: bool) -> [u8; 12] {
+        if readable {
+            // SAFETY: `records_readable` verified the heap's whole range is mapped readable.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mirror_deferred_one_pre(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+        pre_view: Option<&crate::descriptor::View>,
+    ) -> Result<bool, String> {
+        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+        if self.clean_tables.needs_invalidate(heap.start) {
+            self.clean_tables.invalidate(heap.start, index, index + 1);
+        }
+        if self.mirror_current(heap, index, record, memory, epoch) {
+            if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
+            return Ok(true);
+        }
+        let res = if self.quick_mirrors(heap) {
+            let quick = {
+                let resources = self.resources.borrow();
+                if let Some(view) = pre_view {
+                    Self::classify(Ok(std::borrow::Cow::Borrowed(view)), &resources)
+                } else {
+                    crate::descriptor::with_record(record, |view| {
+                        Self::classify(view.map(std::borrow::Cow::Borrowed), &resources)
+                    })
+                }
+            };
+            match self.mirror_quick(heap, index, record, quick, memory, epoch) {
+                Some(done) => done,
+                None => self.mirror_record_pre(heap, index, record, memory, epoch, pre_view, None),
+            }
+        } else {
+            self.mirror_record_pre(heap, index, record, memory, epoch, pre_view, None)
+        };
+        if !matches!(res, Ok(true)) {
+            self.clean_tables.invalidate(heap.start, index, index + 1);
+        }
+        res
+    }
+
+    /// Mirrors a slice of pre-validated `(index, record)` pairs for one heap from `apply_deferred`,
+    /// batching raw buffer writes and retaining `Across` clean marks whenever slots succeed.
+    #[cfg(target_os = "macos")]
+    pub(super) fn mirror_deferred_heap_run(
+        &self,
+        heap: &NativeHeap<B>,
+        entries: &[(usize, [u8; 12])],
+        pre_views: &mut super::FxMap<usize, crate::descriptor::View>,
+        views_buf: &mut quick_run::Views,
+        on_err: &mut impl FnMut(u64, &str),
+    ) {
+        let step = Self::step(heap.kind);
+        let memory = self.memory.generation();
+        if entries.len() == 1 || !self.quick_mirrors(heap) {
+            let epoch = self.resources_epoch.get();
+            for &(index, record) in entries {
+                if let Err(e) = self.mirror_deferred_one_pre(
+                    heap,
+                    index,
+                    record,
+                    memory,
+                    epoch,
+                    pre_views.get(&index),
+                ) {
+                    on_err(heap.start + (index as u64) * step, &e);
+                }
+            }
+            return;
+        }
+        if self.clean_tables.needs_invalidate(heap.start) {
+            for &(index, _) in entries {
+                self.clean_tables.invalidate(heap.start, index, index + 1);
+            }
+        }
+        let classified_epoch = self.resources_epoch.get();
+        let trace = super::descriptor_trace::on();
+        let mode = self.quick_run.mode(trace);
+        let mut quick = self.quick.take();
+        quick.clear();
+        views_buf.clear();
+        let want_saved = mode != mirror_cache::PrepMode::Off
+            && (heap.addresses.borrow().is_some() || heap.strides.borrow().is_some());
+        let followed_min = self.followed_memory(memory);
+        {
+            let mirrored = heap.mirrored.borrow();
+            let pending = heap.pending_mirror.borrow();
+            let resources = self.resources.borrow();
+            let mut views = None;
+            let mut stamps = mirrored.cursor();
+            for &(index, record) in entries {
+                let current = match stamps.get(index) {
+                    Some(stamp) => {
+                        same_record(&stamp.record, &record)
+                            && self.stamp_current_with(
+                                stamp,
+                                memory,
+                                classified_epoch,
+                                followed_min,
+                                |k| self.resource_version(k),
+                            )
+                    }
+                    None => same_record(&record, &[0; 12]),
+                };
+                if current {
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::Mirrors, 1);
+                        frame_time::count(Metric::MirrorSame, 1);
+                    }
+                    continue;
+                }
+                if pending.get(&index) == Some(&(record, memory, classified_epoch)) {
+                    continue;
+                }
+                let kind = if same_record(&record, &[0; 12]) {
+                    Quick::Nothing { kind: Nothing::Empty, words: Some(([0; 8], 0)) }
+                } else if &record[..4] != b"vVIE" {
+                    Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }
+                } else if let Some(view) = pre_views.get(&index) {
+                    Self::classify(Ok(std::borrow::Cow::Borrowed(view)), &resources)
+                } else {
+                    let (kind, save) = crate::descriptor::with_record_cached(&mut views, record, |view| {
+                        let kind = Self::classify(view.map(std::borrow::Cow::Borrowed), &resources);
+                        let save = (matches!(kind, Quick::General)
+                            || (want_saved && matches!(kind, Quick::Nothing { words: None, .. })))
+                            .then(|| view.ok().cloned())
+                            .flatten();
+                        (kind, save)
+                    });
+                    if let Some(view) = save {
+                        if matches!(kind, Quick::General) {
+                            pre_views.insert(index, view.clone());
+                        }
+                        if want_saved && matches!(kind, Quick::Nothing { words: None, .. }) {
+                            views_buf.push((index, view));
+                        }
+                    }
+                    kind
+                };
+                quick.push((index, record, kind));
+            }
+        }
+
+        if !quick.is_empty() {
+            // Pure buffer/nothing batches have distinct deduplicated indices and never create depth
+            // twins or touch resources_epoch, so sorting unlocks full `run_quick` + `write_raw_batch`
+            // even when API callers enqueued descriptors out of slot order.
+            if !quick.iter().any(|&(_, _, k)| matches!(k, Quick::General))
+                && quick.windows(2).any(|w| w[0].0 >= w[1].0)
+            {
+                quick.sort_unstable_by_key(|&(idx, ..)| idx);
+            }
+            let mut raw = descriptor_batch::RawWrites::with_scratch(
+                self,
+                trace,
+                None,
+                self.scratch_raw_bufs.take(),
+                self.scratch_raw_descs.take(),
+            );
+            let mut pos = 0usize;
+            while pos < quick.len() {
+                let mut stop = pos + 1;
+                while stop < quick.len() && quick[stop - 1].0 < quick[stop].0 {
+                    stop += 1;
+                }
+                let mut ordered_one = |&(index, record, kind): &(usize, [u8; 12], Quick), raw: &mut descriptor_batch::RawWrites<'_, B>| {
+                    let res_gen = self.resources_epoch.get();
+                    let quick_done = raw.mirror(self, heap, index, kind, (record, memory, res_gen));
+                    if quick_done.is_some() && self.trace_mirrors {
+                        frame_time::count(Metric::Mirrors, 1);
+                    }
+                    let result = if let Some(done) = quick_done {
+                        done
+                    } else {
+                        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+                        self.mirror_record_pre(heap, index, record, memory, res_gen, pre_views.get(&index), None)
+                    };
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.clean_tables.invalidate(heap.start, index, index + 1);
+                            heap.pending_mirror.borrow_mut().insert(index, (record, memory, res_gen));
+                        }
+                        Err(e) => {
+                            self.clean_tables.invalidate(heap.start, index, index + 1);
+                            on_err(heap.start + (index as u64) * step, &e);
+                        }
+                    }
+                };
+                let slice = &quick[pos..stop];
+                let exact_from_index = if stop - pos > 1 {
+                    self.run_quick(
+                        heap,
+                        slice,
+                        views_buf,
+                        None,
+                        &[],
+                        0,
+                        &mut raw,
+                        (memory, classified_epoch),
+                        mode,
+                        |entry, _hint, raw| ordered_one(&entry, raw),
+                    )
+                } else {
+                    Some(slice[0].0)
+                };
+                raw.flush(self, heap);
+                if let Some(resume_idx) = exact_from_index {
+                    let resume_at = slice.partition_point(|&(idx, ..)| idx < resume_idx);
+                    for &(index, record, _) in &slice[resume_at..] {
+                        if let Err(e) = self.mirror_deferred_one_pre(
+                            heap,
+                            index,
+                            record,
+                            memory,
+                            self.resources_epoch.get(),
+                            pre_views.get(&index),
+                        ) {
+                            on_err(heap.start + (index as u64) * step, &e);
+                        }
+                    }
+                }
+                pos = stop;
+            }
+            let (mut bufs, mut descs) = raw.take_scratch();
+            bufs.clear();
+            descs.clear();
+            self.scratch_raw_bufs.replace(bufs);
+            self.scratch_raw_descs.replace(descs);
+        }
+        self.quick.replace(quick);
+    }
+
+    fn mirror_with_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+        self.clean_tables.invalidate(heap.start, index, index + 1);
+        let memory = self.memory.generation();
+        let epoch = self.resources_epoch.get();
+        if self.mirror_current(heap, index, record, memory, epoch) {
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors { frame_time::count(Metric::MirrorSame, 1); }
+            return Ok(true);
+        }
+        if self.quick_mirrors(heap) {
+            let quick = {
+                let resources = self.resources.borrow();
+                // The view table's lock is held only when decoding table-backed records, never across a write.
+                crate::descriptor::with_record(record, |view| {
+                    Self::classify(view.map(std::borrow::Cow::Borrowed), &resources)
+                })
+            };
+            if let Some(done) = self.mirror_quick(heap, index, record, quick, memory, epoch) {
+                return done;
+            }
+        }
+        self.mirror_record(heap, index, record, memory, epoch)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn slot_matches(&self, handle: u64, want: [u8; 12]) -> bool {
+        let record = if let Some((heap, _)) = self.heap_at(handle)
+            && self.records_readable(&heap)
+        {
+            // SAFETY: the heap's whole range is readable, and `handle` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        };
+        same_record(&record, &want)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_mirror_scope(&self) {
+        self.prep_scope.set(self.prep_scope.get() + 1);
+    }
+
+    /// What the host noted of entry `index` beyond its backend entry, which a new record there
+    /// replaces: the first step of every mirror, quick or general. Returns the old slot metadata mask.
+    fn forget_entry(heap: &NativeHeap<B>, index: usize) -> u16 {
+        let old_meta = heap.remove_mirrored_meta(index);
+        Self::forget_views_meta(heap, index, old_meta);
+        old_meta
+    }
+
+    /// [`Self::forget_entry`] without the stamp, for the auxiliary side tables in `mask`.
+    pub(in crate::native) fn forget_views_meta(heap: &NativeHeap<B>, index: usize, mask: u16) {
+        let mask = mask & heap.aux_bits.get();
+        if mask == 0 {
+            return;
+        }
+        if mask & META_SPANNED != 0 {
+            let mut m = heap.spanned.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+        if mask & META_UNMAPPED != 0 {
+            let mut unmapped = heap.unmapped.borrow_mut();
+            if !unmapped.is_empty() && unmapped.remove(&index).is_some() && unmapped.is_empty() {
+                heap.clear_unmapped_bounds();
+            }
+        }
+        if mask & META_OWN != 0 {
+            heap.shows_own(index, None);
+        }
+        if mask & META_TWIN_UAV != 0 {
+            let mut m = heap.twin_uavs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+        if mask & META_TWIN_SRV != 0 {
+            let mut m = heap.twin_srvs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+        if mask & META_DEPTH_SRV != 0 {
+            let mut m = heap.depth_srvs.borrow_mut();
+            if !m.is_empty() { m.remove(&index); }
+        }
+    }
+
+    /// [`Self::forget_entry`] without the stamp.
+    #[allow(dead_code)]
+    fn forget_views(heap: &NativeHeap<B>, index: usize) {
+        Self::forget_views_meta(heap, index, META_AUX);
+    }
+
+    /// Whether `heap`'s descriptor records can be read with plain loads now: memory the heap
+    /// object owns while the title holds the heap, or title memory the kernel reported readable
+    /// over the heap's whole range in this preparation scope (one query a heap and scope instead
+    /// of a kernel read a table). Otherwise records are read through the kernel, which cannot
+    /// fault.
+    pub(crate) fn records_readable(&self, heap: &NativeHeap<B>) -> bool {
+        use super::list::Records;
+        if !self.record_loads || !self.dense_entries { return false; }
+        let scope = self.prep_scope.get();
+        match heap.records.get() {
+            Records::Owned => true,
+            Records::Released => false,
+            Records::Title(Some((asked, readable))) if asked == scope => readable,
+            Records::Title(_) => {
+                let readable = super::readable(heap.start, heap.count as u64 * Self::step(heap.kind));
+                heap.records.set(Records::Title(Some((scope, readable))));
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors { frame_time::count(Metric::RegionQueries, 1); }
+                readable
+            }
+        }
+    }
+
+    /// Whether entries of `heap` may take [`Self::mirror_quick`].
+    fn quick_mirrors(&self, heap: &NativeHeap<B>) -> bool {
+        self.dense_entries && self.fast_buffers && heap.kind == HeapKind::Resource
+    }
+
+    /// What a record is, from its view (`Err`: none) and the registered resources, with the
+    /// address and stride words the heap's tables take where they follow from those alone
+    /// (as [`Self::address_words`] and [`Self::stride_word`] give them). It writes nothing,
+    /// takes no lock and reads no title object, so a table's records are classified together
+    /// under one lock of the view table.
+    pub(in crate::native) fn classify<T, S: std::hash::BuildHasher>(
+        view: Result<std::borrow::Cow<'_, crate::descriptor::View>, crate::descriptor::RecordError>,
+        resources: &HashMap<usize, Res<T>, S>,
+    ) -> Quick {
+        let view = match view {
+            Ok(ref view) => view.as_ref(),
+            Err(e) => return Quick::Nothing { kind: Nothing::of(e), words: Some(([0; 8], 0)) },
+        };
+        match classify_view(view, resources) {
+            Classified::Undecoded => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
+            Classified::Buffer { addr, size, key, constant, words } => {
+                Quick::Buffer { addr, size, key, constant, words: Some(words) }
+            }
+            Classified::General => Quick::General,
+        }
+    }
+
+    /// Shared with the ordered path. Stamps, pending attempts, and view records use the
+    /// same comparison and classification in both modes.
+    fn classify_changes(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: impl IntoIterator<Item = usize>,
+        dependencies: table_clean::Dependencies,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        mut saved: Option<&mut quick_run::Views>,
+        record_of: impl Fn(usize) -> [u8; 12],
+    ) {
+        let followed_min = self.followed_memory(dependencies.memory);
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let resources = self.resources.borrow();
+        let mut views = None;
+        let mut stamps = mirrored.cursor();
+        for index in indices {
+            let record = record_of(index);
+            let current = match stamps.get(index) {
+                Some(stamp) => {
+                    same_record(&stamp.record, &record)
+                        && self.stamp_current_with(
+                            stamp,
+                            dependencies.memory,
+                            dependencies.resources,
+                            followed_min,
+                            |k| self.resource_version(k),
+                        )
+                }
+                None => same_record(&record, &[0; 12]),
+            };
+            if !current
+                && (pending.is_empty()
+                    || pending.get(&index)
+                        != Some(&(record, dependencies.memory, dependencies.resources)))
+            {
+                let kind = if same_record(&record, &[0; 12]) {
+                    Quick::Nothing { kind: Nothing::Empty, words: Some(([0; 8], 0)) }
+                } else if &record[..4] != b"vVIE" {
+                    Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }
+                } else {
+                    let (kind, save) = crate::descriptor::with_record_cached(&mut views, record, |view| {
+                        let kind = Self::classify(
+                            view.map(std::borrow::Cow::Borrowed),
+                            &resources,
+                        );
+                        let save = matches!(kind, Quick::Nothing { words: None, .. })
+                            .then(|| view.ok().cloned())
+                            .flatten();
+                        (kind, save)
+                    });
+                    if let (Some(saved), Some(view)) = (saved.as_deref_mut(), save) {
+                        saved.push((index, view));
+                    }
+                    kind
+                };
+                quick.push((index, record, kind));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn classify_changes_offlock(
+        &self,
+        heap: &NativeHeap<B>,
+        span: std::ops::Range<usize>,
+        dependencies: table_clean::Dependencies,
+        prep: &super::packet_prep_remirror::Prepared,
+        hp: &super::packet_prep_remirror::PreparedHeap,
+        pspan: &super::packet_prep_remirror::PreparedSpan,
+        mut saved: Option<&mut quick_run::Views>,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        hints: &mut Vec<quick_run::HintRef>,
+    ) {
+        let step = Self::step(heap.kind) as usize;
+        let mem_ok = dependencies.memory == prep.memory_epoch;
+        let res_all_ok = dependencies.resources == prep.resource_epoch;
+        let rem_ok = self.resources_removed_epoch.get() == prep.removed_epoch;
+        let desc_verified = self.desc_sites.announce()
+            && !self.heap_deferred_touched(heap.start, prep.deferred_epoch)
+            && pspan.gens.as_ref().is_some_and(|g| g.current());
+        let check_mode = prep.mode == super::packet_prep_remirror::Mode::Check;
+
+        let followed_min = self.followed_memory(dependencies.memory);
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let mut resources_guard = None;
+        let mut res_versions_guard = None;
+        let mut live_views = None;
+        let mut stamps = mirrored.cursor();
+        let base_off = pspan.offset + (span.start - pspan.start);
+
+        for (i, index) in span.enumerate() {
+            let pslot = hp.slots[base_off + i];
+            let record = if desc_verified {
+                pslot.record
+            } else {
+                // SAFETY: caller verified `records_readable(heap)` covers the full heap range.
+                unsafe { record_loaded(heap.start + (index * step) as u64) }
+            };
+            let current = match stamps.get(index) {
+                Some(stamp) => {
+                    same_record(&stamp.record, &record)
+                        && self.stamp_current_with(
+                            stamp,
+                            dependencies.memory,
+                            dependencies.resources,
+                            followed_min,
+                            |k| {
+                                res_versions_guard
+                                    .get_or_insert_with(|| self.resource_versions.borrow())
+                                    .get(&k)
+                                    .copied()
+                                    .unwrap_or(0)
+                            },
+                        )
+                }
+                None => same_record(&record, &[0; 12]),
+            };
+            if current
+                || (!pending.is_empty()
+                    && pending.get(&index)
+                        == Some(&(record, dependencies.memory, dependencies.resources)))
+            {
+                continue;
+            }
+            let (kind, hint) = if same_record(&record, &[0; 12]) {
+                (
+                    Quick::Nothing { kind: Nothing::Empty, words: Some(([0; 8], 0)) },
+                    quick_run::HintRef::NONE,
+                )
+            } else if &record[..4] != b"vVIE" {
+                (
+                    Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) },
+                    quick_run::HintRef::NONE,
+                )
+            } else if pslot.unique_idx < super::packet_prep_remirror::UNIQUE_FOREIGN
+                && same_record(&record, &pslot.record)
+                && {
+                    let u = &prep.unique[pslot.unique_idx as usize];
+                    res_all_ok
+                        || (rem_ok && {
+                            let versions = res_versions_guard
+                                .get_or_insert_with(|| self.resource_versions.borrow());
+                            !u.resources_moved_map(versions, prep.resource_epoch)
+                        })
+                }
+            {
+                let u = &prep.unique[pslot.unique_idx as usize];
+                if check_mode {
+                    let res = resources_guard.get_or_insert_with(|| self.resources.borrow());
+                    let live_kind = crate::descriptor::with_record_cached(&mut live_views, record, |view| {
+                        Self::classify(view.map(std::borrow::Cow::Borrowed), res)
+                    });
+                    if u.quick != live_kind {
+                        tracing::warn!(
+                            heap = heap.start,
+                            index,
+                            pre = ?u.quick,
+                            live = ?live_kind,
+                            "BAREMETAL_REMIRROR_OFFLOCK=check: classification mismatch"
+                        );
+                    }
+                    if mem_ok
+                        && let Quick::Buffer { addr, size, .. } = u.quick
+                        && let Some(end) = addr.checked_add(u64::from(size.max(1)))
+                    {
+                        let pre_key = u.pool.map(|m| (m.at, m.len, m.pool, m.base, m.offset));
+                        let live_key = self
+                            .memory
+                            .mapping_at(addr)
+                            .filter(|m| m.at <= addr && end <= m.at.saturating_add(m.len))
+                            .map(|m| (m.at, m.len, m.pool, m.base, m.offset));
+                        if pre_key != live_key {
+                            tracing::warn!(
+                                heap = heap.start,
+                                index,
+                                ?pre_key,
+                                ?live_key,
+                                "BAREMETAL_REMIRROR_OFFLOCK=check: pool mapping mismatch"
+                            );
+                        }
+                    }
+                }
+                (u.quick, quick_run::HintRef { unique_idx: pslot.unique_idx, pool_ok: mem_ok })
+            } else {
+                let res = resources_guard.get_or_insert_with(|| self.resources.borrow());
+                let (kind, save) = crate::descriptor::with_record_cached(&mut live_views, record, |view| {
+                    let kind = Self::classify(view.map(std::borrow::Cow::Borrowed), res);
+                    let save = matches!(kind, Quick::Nothing { words: None, .. })
+                        .then(|| view.ok().cloned())
+                        .flatten();
+                    (kind, save)
+                });
+                if let (Some(saved), Some(view)) = (saved.as_deref_mut(), save) {
+                    saved.push((index, view));
+                }
+                (kind, quick_run::HintRef::NONE)
+            };
+            quick.push((index, record, kind));
+            hints.push(hint);
+        }
+    }
+
+    /// [`Self::mirror_record`] for the two kinds a ring heap's fresh entries mostly are, with
+    /// nothing decoded twice, hashed or allocated: a plain buffer view that one pool mapping
+    /// holds, and a record that is no view. The same state as the general path leaves; `None`
+    /// when that path must run (a buffer no single mapping holds: spans, wraps, unmapped memory;
+    /// a record with a cached snapshot).
+    fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
+        self.mirror_quick_pre(heap, index, record, quick, memory, epoch, None)
+    }
+
+    fn mirror_quick_pre(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        quick: Quick,
+        memory: u64,
+        epoch: u64,
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+    ) -> Option<Result<bool, String>> {
+        self.mirror_quick_with_pre(heap, index, quick, (record, memory, epoch), pre_pool, |entry| {
+            self.backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
+        })
+    }
+
+    fn mirror_quick_with_pre(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        quick: Quick,
+        (record, memory, epoch): ([u8; 12], u64, u64),
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+        write: impl FnOnce(BufferEntry<Rc<B::Buffer>>),
+    ) -> Option<Result<bool, String>> {
+        // The heap's address and stride tables, if made, as the general path writes them.
+        let tables = |words: Option<([u32; 8], u32)>| {
+            let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
+            if addresses.is_none() && strides.is_none() { return; }
+            let (address, stride) = words.unwrap_or_else(|| {
+                let view = crate::descriptor::view_record(record);
+                (self.address_words(view.as_ref()), self.stride_word(view.as_ref()))
+            });
+            if let Some(pages) = &*addresses { pages.write_at(8 * index, &address); }
+            // No texture view takes this path: no minimum LOD clamp.
+            if let Some(pages) = &*strides { Self::write_stride_words(pages, index, stride, 0); }
+        };
+        match quick {
+            Quick::General => None,
+            Quick::Nothing { kind, words } => {
+                // A snapshot of the record replays in the general path (a view whose resource
+                // the title is still releasing). Empty and non-view records never live in cache.
+                if self.cache_mirrors
+                    && !matches!(kind, Nothing::Empty | Nothing::Foreign)
+                    && self.mirror_cache.borrow().contains_key(&record)
+                {
+                    return None;
+                }
+                Self::forget_entry(heap, index);
+                tables(words);
+                self.count_quick(record, Some(kind), false);
+                Some(Ok(false))
+            }
+            Quick::Buffer { addr, size, key, constant, words } => {
+                self.forget_released();
+                let (buf, ptr, sig) = self.resolve_pool_followed_pre(addr, u64::from(size), pre_pool).ok().flatten()?;
+                let new_meta = if sig.is_some() { META_TITLE } else { 0 };
+                let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                stamp.meta = new_meta;
+                stamp.mem_followed = self.follow_pool_views && sig.is_some();
+                let old_meta = if self.quick_buffer_cleanup == mirror_cache::PrepMode::Verify {
+                    let _ = self.skip_quick_buffer_cleanup(heap, index);
+                    heap.mark_mirrored(index, stamp);
+                    META_ALL
+                } else {
+                    let old = heap.swap_mirrored(index, stamp);
+                    if self.quick_buffer_cleanup == mirror_cache::PrepMode::On { old } else { META_ALL }
+                };
+                let clear = old_meta & !new_meta;
+                if clear & META_AUX != 0 {
+                    Self::forget_views_meta(heap, index, clear);
+                }
+                tables(words);
+                // Followed as the general path follows a view one pool run holds.
+                match sig {
+                    Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
+                    None if clear & META_TITLE != 0 => drop(heap.title_views.borrow_mut().remove(&index)),
+                    None => {}
+                }
+                write(BufferEntry { index, buffer: buf, address: ptr, size });
+                if clear & META_TYPED != 0 {
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                }
+                if clear & META_IMAGE != 0 {
+                    heap.shows(index, None);
+                }
+                self.count_quick(record, None, constant);
+                Some(Ok(true))
+            }
+        }
+    }
+
+    /// The decode-cache miss counters of one quick mirror, as the general path counts them.
+    fn count_quick(&self, record: [u8; 12], nothing: Option<Nothing>, constant: bool) {
+        #[cfg(test)]
+        self.quick_mirrored.set(self.quick_mirrored.get() + 1);
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            use mirror_cache::Miss;
+            let reason = if !self.cache_mirrors { Miss::Disabled } else {
+                match self.mirror_misses.borrow().get(&record) {
+                    None | Some(Miss::Cold) => Miss::Uncacheable,
+                    Some(reason) => *reason,
+                }
+            };
+            frame_time::count(reason.metric(), 1);
+            frame_time::count(match nothing {
+                Some(nothing) => nothing.metric(),
+                None if constant => Metric::MissConstant,
+                None => Metric::MissBuffer,
+            }, 1);
+            frame_time::count(Metric::MirrorQuick, 1);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (record, nothing, constant);
+    }
+
+    /// Keeps only a compatible, still-live SRV. Nulls, writes and incompatible views follow
+    /// ordinary invalidation. Leave both the descriptor and its side tables intact for the retry.
+    fn defer_placed_srv(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) -> bool {
+        use crate::descriptor::View;
+        let Some(old) = heap.shown(index) else { return false };
+        let mirrored = heap.mirrored.borrow();
+        let Some(stamp) = mirrored.get(&index) else { return false };
+        if stamp.resources != Some((old, self.resource_version(old))) || !self.knows(old) {
+            return false;
+        }
+        let views = crate::descriptor::view_records();
+        let (Ok(old_view), Ok(new_view)) = (views.get(stamp.record), views.get(record)) else {
+            return false;
+        };
+        let (View::Placed(false, old_res, old_desc), View::Placed(false, res, desc)) =
+            (old_view.as_ref(), new_view.as_ref())
+        else { return false };
+        // The placed key also ignores resource-description padding.
+        if res[0] <= 1 || res[0] != old_res[0] || res[2..13] != old_res[2..13] || desc[..10] != old_desc[..10] {
+            return false;
+        }
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let replacement = super::textures::placed_key(address, res);
+        if !self.is_evicted(replacement) || self.is_covered(replacement) {
+            return false;
+        }
+        self.wanted.borrow_mut().push(replacement);
+        true
+    }
+
+    /// Both callers have already checked the slot's stamp; table scans also supply its bytes.
+    fn mirror_record(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<bool, String> {
+        self.mirror_record_pre(heap, index, record, memory, epoch, None, None)
+    }
+
+    fn mirror_record_pre(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+        pre_view: Option<&crate::descriptor::View>,
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+    ) -> Result<bool, String> {
+        self.mirror_record_pre_raw(heap, index, record, memory, epoch, pre_view, pre_pool, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_record_pre_raw(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+        pre_view: Option<&crate::descriptor::View>,
+        pre_pool: Option<(u64, &super::addr::Mapping)>,
+        mut raw: Option<&mut descriptor_batch::RawWrites<'_, B>>,
+    ) -> Result<bool, String> {
+        if self.keep_placed_srv && self.defer_placed_srv(heap, index, record) {
+            return Ok(false);
+        }
+        let cached = match raw.as_deref_mut() {
+            Some(r) => self.cached_mirror_with(heap, index, record, memory, epoch, |entry| {
+                r.write_descriptor(self, heap, index, entry);
+            }),
+            None => self.cached_mirror(heap, index, record, memory, epoch),
+        };
+        let miss = match cached {
+            Ok(()) => return Ok(true),
+            Err(reason) => reason,
+        };
+        if let Some(r) = raw {
+            r.flush_before(self, heap, index);
+        }
+        let old_meta = Self::forget_entry(heap, index);
+        let (owned_view, nothing) = if pre_view.is_some() {
+            (None, Nothing::Unknown)
+        } else {
+            crate::descriptor::with_record(record, |res| match res {
+                Ok(view) => (Some(view.clone()), Nothing::Unknown),
+                Err(e) => (None, Nothing::of(e)),
+            })
+        };
+        let view_opt = pre_view.or(owned_view.as_ref());
+        if heap.kind == HeapKind::Resource
+            && let Some(addresses) = &*heap.addresses.borrow()
+        {
+            addresses.write_at(8 * index, &self.address_words(view_opt));
+        }
+        if heap.kind == HeapKind::Resource
+            && let Some(strides) = &*heap.strides.borrow()
+        {
+            self.write_strides(strides, index, view_opt);
+        }
+        let Some(view) = view_opt else {
+            let _miss = self.miss_counter(miss, None, None, nothing);
+            return Ok(false);
+        };
+        let mut stamp = self.stamp_of(record, memory, epoch, view);
+        let resources = self.resources.borrow();
+        let decoded = decode(view, &resources);
+        let nothing = Nothing::undecoded(view, &resources);
+        // Plain buffer views are just a pool lookup and entry words. Only views that may
+        // need an expensive texture-buffer promotion retain decoded backend snapshots.
+        let mut cacheable = !self.fast_buffers
+            || !matches!(&decoded, Some(Decoded::Buffer { addr, .. }) if *addr != 0)
+            || typed_buffer(view, &resources).is_some();
+        let miss = self.miss_counter(miss, decoded.as_ref(), Some(view), nothing);
+        let Some(decoded) = decoded else { return Ok(false); };
+        if !matches!(decoded, Decoded::Buffer { .. }) && (old_meta & META_TITLE != 0) {
+            heap.title_views.borrow_mut().remove(&index);
+        }
+        match decoded {
+            // A buffer view of address 0 (what D3D12 writes for a null view): the null view, and
+            // mirrored like any other entry, whatever its size. Nothing is ever mapped at 0 here
+            // (title addresses are this process's, and `apps/baremetal/build.rs` keeps page 0 as
+            // `__PAGEZERO`), and no buffer object is at 0 (a resource at address 0 is refused), so
+            // neither a pool nor a wrap of the title's pages can ever hold it. Taken for memory in
+            // no pool, it was tried again after every change to the pool table, which world
+            // streaming makes all the time. Not a view whose title pages are followed either.
+            Decoded::Buffer { addr: 0, .. } => {
+                stamp.fixed_null = matches!(view, crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..));
+                stamp.no_memory = true;
+                if old_meta & META_TITLE != 0 {
+                    heap.title_views.borrow_mut().remove(&index);
+                }
+                let null = self.null_view()?;
+                self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
+                // No typed view over the null view: one pending from the entry's last record goes.
+                if old_meta & META_TYPED != 0 {
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                }
+                if old_meta & META_IMAGE != 0 {
+                    heap.shows(index, None);
+                }
+            }
+            Decoded::Buffer { addr, size } => {
+                // Resolve through pool pointers (including stitched spans) first, as on the
+                // pre-merge host: a title VA in the pool table need not be mapped in this
+                // process. Only a range the span contract cannot serve tries a direct wrap.
+                // Keep the wrap's own signature instead of walking again to infer its origin.
+                let alias = || self.title_alias(addr, u64::from(size)).map(|(b, p, sig)| (b, p, None, None, Some(sig)));
+                let found = self.resolve_view_pre(addr, u64::from(size), pre_pool).map(|v| (v.buf, v.ptr, v.span, v.own, None));
+                let (buf, ptr, own_key) = match found.map_or_else(|e| alias().ok_or(e), Ok) {
+                    Ok((buf, ptr, span, own_key, wrapped)) => {
+                        if own_key.is_some() {
+                            // Short-lived host-memory wraps must never be retained in `mirror_cache`.
+                            cacheable = false;
+                            stamp.meta |= META_OWN;
+                        } else {
+                            // Cross-mapping views benefit from caching their expensive validation.
+                            cacheable |= span.is_some() || wrapped.is_some();
+                        }
+                        if let Some(span) = span {
+                            heap.spanned.borrow_mut().insert(index, span);
+                            heap.note_aux(META_SPANNED);
+                            stamp.meta |= META_SPANNED;
+                            if self.follow_pool_views {
+                                stamp.mem_followed = true;
+                            }
+                        }
+                        // A view one pool run holds is followed as a wrap is: the title maps
+                        // other pool pages under the same addresses (memory it frees and takes
+                        // again) and writes the same record, so nothing else mirrors it again
+                        // where no bound table shows it. Memory outside the pool table (the
+                        // host's own) has no signature; a span is followed by `refresh_spans`.
+                        let sig = wrapped.or_else(|| {
+                            (span.is_none() && own_key.is_none() && self.follow_pool_views)
+                                .then(|| self.alias_signature(addr, u64::from(size)))
+                                .flatten()
+                        });
+                        if let Some(sig) = sig {
+                            heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)));
+                            stamp.meta |= META_TITLE;
+                            if own_key.is_none() && self.follow_pool_views {
+                                stamp.mem_followed = true;
+                            }
+                        } else if old_meta & META_TITLE != 0 {
+                            heap.title_views.borrow_mut().remove(&index);
+                        }
+                        (buf, ptr, own_key)
+                    }
+                    Err(e) => {
+                        // Tried again when the title maps memory (a null record is not a view).
+                        let mut unmapped = heap.unmapped.borrow_mut();
+                        if addr != 0 && size != 0 && unmapped.len() < UNMAPPED_ENTRIES {
+                            unmapped.insert(index, (addr, u64::from(size)));
+                            heap.note_unmapped_range(addr, u64::from(size));
+                            heap.note_aux(META_UNMAPPED);
+                        }
+                        drop(unmapped);
+                        // Tried again once the pages under it change: a gap the title maps
+                        // later, say ([`Self::follow_title_pages`]).
+                        if addr != 0 && size != 0 {
+                            let sig = self.alias_signature(addr, u64::from(size));
+                            heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), sig));
+                        }
+                        let null = self.null_view()?;
+                        self.backend.write_buffer(
+                            &heap.heap,
+                            index,
+                            &null.buf,
+                            null.ptr().cast_const(),
+                            0,
+                        );
+                        if old_meta & META_TYPED != 0 {
+                            heap.typed_pending.borrow_mut().set(index, false, false);
+                        }
+                        // The null view has replaced whatever the cached record used to show.
+                        heap.remove_mirrored(index);
+                        heap.pending_mirror.borrow_mut().insert(
+                            index,
+                            (
+                                stamp.record,
+                                stamp.memory,
+                                stamp.epoch.get(),
+                            ),
+                        );
+                        if old_meta & META_IMAGE != 0 {
+                            heap.shows(index, None);
+                        }
+                        return Err(e);
+                    }
+                };
+                self.backend
+                    .write_buffer(&heap.heap, index, &buf, ptr, size);
+                let (is_typed, is_explicit) = match typed_buffer(view, &resources) {
+                    Some((_, _, explicit)) => (true, explicit),
+                    None => (false, false),
+                };
+                if super::descriptors::tracing_formats() {
+                    super::descriptors::note_untyped(heap.start, index, view, is_typed);
+                }
+                if is_typed {
+                    heap.typed_pending
+                        .borrow_mut()
+                        .set(index, true, is_explicit);
+                    stamp.meta |= META_TYPED;
+                } else if old_meta & META_TYPED != 0 {
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                }
+                if old_meta & META_IMAGE != 0 {
+                    heap.shows(index, None);
+                }
+                if own_key.is_some() {
+                    heap.shows_own(index, own_key);
+                }
+            }
+            Decoded::Image {
+                resource,
+                dim,
+                mips,
+                slices,
+                format,
+                min_lod,
+                swizzle,
+            } => {
+                stamp.no_memory = !matches!(view, crate::descriptor::View::Placed(..));
+                let Some(Res::Texture(tex)) = resources.get(&resource) else {
+                    if self.is_covered(resource) {
+                        self.backend.clear_entry(&heap.heap, index);
+                        if old_meta & META_IMAGE != 0 {
+                            heap.shows(index, None);
+                        }
+                        if old_meta & META_TYPED != 0 {
+                            heap.typed_pending.borrow_mut().set(index, false, false);
+                        }
+                        heap.pending_mirror.borrow_mut().remove(&index);
+                        heap.insert_mirrored(index, stamp);
+                        return Ok(true);
+                    }
+                    // An evicted texture: made again at the next submission, which writes this
+                    // entry then (registering bumps the epoch its retry waits for). Until then the
+                    // entry shows nothing rather than what it showed before.
+                    if self.evicted.borrow().contains(&resource) {
+                        self.wanted.borrow_mut().push(resource);
+                        self.backend.clear_entry(&heap.heap, index);
+                        if old_meta & META_IMAGE != 0 {
+                            heap.shows(index, None);
+                        }
+                    }
+                    // A view of no resource (D3D12's null descriptor): reads 0 and sizes 0, as the
+                    // zeroed entry does, not as the view shown there before.
+                    if resource == 0 {
+                        self.backend.clear_entry(&heap.heap, index);
+                        if old_meta & META_IMAGE != 0 {
+                            heap.shows(index, None);
+                        }
+                        if old_meta & META_TYPED != 0 {
+                            heap.typed_pending.borrow_mut().set(index, false, false);
+                        }
+                        heap.pending_mirror.borrow_mut().remove(&index);
+                        heap.insert_mirrored(index, stamp);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                };
+                // A depth texture: an unordered access view shows a plane of its writable twin
+                // (in the plane's own format, whatever the view's), any other view the texture.
+                let plane = self.twin_plane(resource, tex, view);
+                let unordered = matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..));
+                if plane.is_some() {
+                    let uses = if unordered { &heap.twin_uavs } else { &heap.twin_srvs };
+                    uses.borrow_mut().insert(index, resource);
+                    let bit = if unordered { META_TWIN_UAV } else { META_TWIN_SRV };
+                    heap.note_aux(bit);
+                    stamp.meta |= bit;
+                } else if self.depths.borrow().contains_key(&resource) {
+                    heap.depth_srvs.borrow_mut().insert(index, resource);
+                    heap.note_aux(META_DEPTH_SRV);
+                    stamp.meta |= META_DEPTH_SRV;
+                }
+                if unordered {
+                    self.unordered.borrow_mut().insert(resource);
+                }
+                let format = format.or_else(|| match self.known_resource(resource) {
+                    KnownResource::Resource(fmt) => fmt,
+                    KnownResource::NotResource => None,
+                });
+                // A view with an explicit dimension, slice range or component mapping but no mip
+                // range is the whole texture with that override.
+                let mips = mips.or((dim.is_some() || slices.is_some() || swizzle != ViewDesc::IDENTITY).then_some((0, u32::MAX)));
+                match (mips, format) {
+                    _ if plane.is_some() => {
+                        let (texture, format) = plane.as_ref().expect("a plane");
+                        let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
+                        self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
+                    }
+                    (Some((first, count)), Some(format)) if count > 0 => {
+                        let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
+                        let mips = super::textures::host_mip_range(first as usize, count as usize, dropped, host_mips);
+                        let v = self.backend.create_texture_view(
+                            tex,
+                            &ViewDesc {
+                                format,
+                                dim,
+                                mips,
+                                slices: slices.map_or((0, usize::MAX), |(first, count)| {
+                                    (first as usize, count as usize)
+                                }),
+                                swizzle,
+                            },
+                        )?;
+                        let min_lod = super::descriptors::host_min_lod(min_lod, first, dropped);
+                        self.backend.write_texture(&heap.heap, index, &v, min_lod);
+                    }
+                    _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
+                }
+                if old_meta & META_TYPED != 0 {
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                }
+                heap.shows(index, Some(resource));
+                stamp.meta |= META_IMAGE;
+            }
+            Decoded::Sampler { desc, lod_bias } => {
+                stamp.no_memory = true;
+                let s = self.backend.create_sampler(&desc)?;
+                self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
+                if old_meta & META_TYPED != 0 {
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                }
+                if old_meta & META_IMAGE != 0 {
+                    heap.shows(index, None);
+                }
+            }
+        }
+        if cacheable { self.cache_mirror(heap, index, &Rc::new(stamp.clone()), view); }
+        else if self.cache_mirrors && miss.reason.get() == mirror_cache::Miss::Cold {
+            miss.reason.set(mirror_cache::Miss::Uncacheable);
+        }
+        heap.mark_mirrored(index, stamp);
+        Ok(true)
+    }
+
+    /// Minimum entries of each bound table checked at submission when a shader has no
+    /// metadata for that table (or declares fewer entries).
+    const TABLE_CHECK: usize = 16;
+
+    /// Turns the collection of GPU-written texture keys on or off.
+    pub(super) fn collect_written(&self, on: bool) {
+        *self.written.borrow_mut() = on.then(Default::default);
+    }
+
+    pub(super) fn collecting_written(&self) -> bool {
+        self.written.borrow().is_some()
+    }
+
+    /// The keys collected since the last call.
+    pub(super) fn take_written(&self) -> Vec<usize> {
+        self.written.borrow_mut().as_mut().map_or_else(Vec::new, |w| w.drain().collect())
+    }
+
+    /// The textures dispatches prepared since the last call bound for unordered access, copy-back
+    /// or not ([`Self::note_written`]).
+    #[cfg(target_os = "macos")]
+    pub(super) fn take_gpu_written(&self) -> Vec<usize> {
+        self.gpu_written.borrow_mut().drain().collect()
+    }
+
+    /// Notes `key` as a prepared dispatch's [`Self::note_written`] does.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn note_written_key_for_test(&self, key: usize) {
+        self.gpu_written.borrow_mut().insert(key);
+    }
+
+    /// Notes the textures the tables `root` binds hold unordered access views of: what a prepared
+    /// dispatch may write. More than it does write (the shader may not use every entry).
+    ///
+    /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
+    /// not seen; add them when a title texture needs it.
+    fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        let mut written = Vec::new();
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            if h.kind != HeapKind::Resource {
+                continue;
+            }
+            // `BAREMETAL_UAV_DECLARED_ONLY=1`: only the entries the shader's metadata declares for
+            // this table, so a neighbour it never names keeps taking the title's uploads.
+            let declared = super::textures::uav_declared_only()
+                .then(|| table_declared_count(slot, binding))
+                .flatten();
+            let span = match declared {
+                Some(n) => *at..(*at + n).min(h.count),
+                None => Self::table_span(h, slot, *at, binding),
+            };
+            self.append_table_written(h, span, &mut written);
+        }
+        if let Some(back) = self.written.borrow_mut().as_mut() {
+            back.extend(written.iter().copied());
+        }
+        self.gpu_written.borrow_mut().extend(written);
+    }
+
+    /// The entries of the table bound at root `slot` from entry `at` that a submission checks
+    /// ([`Self::remirror_tables`]): as many as the shader's table ranges reach, at least
+    /// [`Self::TABLE_CHECK`], within the heap.
+    pub(in crate::native) fn table_span(
+        h: &NativeHeap<B>,
+        slot: usize,
+        at: usize,
+        binding: Option<&Binding>,
+    ) -> std::ops::Range<usize> {
+        at..(at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count)
+    }
+
+    /// The title's records of entries `span` of `h`: the whole span in one read (a system call),
+    /// entry by entry only if part of it cannot be read. Never plain loads: an unreadable record
+    /// reads as zeros.
+    fn table_records(h: &NativeHeap<B>, span: std::ops::Range<usize>) -> Vec<[u8; 12]> {
+        let step = Self::step(h.kind) as usize;
+        let mut bytes = vec![0u8; span.len() * step];
+        if super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut bytes) {
+            bytes.chunks(step).map(|r| r[..12].try_into().expect("12 bytes")).collect()
+        } else {
+            span.map(|index| record_at(h.start + (index * step) as u64)).collect()
+        }
+    }
+
+    pub(crate) fn push_table_range(
+        &self,
+        h: &Rc<NativeHeap<B>>,
+        slot: usize,
+        at: usize,
+        binding: Option<&Binding>,
+        heaps: &mut Vec<Rc<NativeHeap<B>>>,
+        tables: &mut Vec<(usize, usize, usize)>,
+    ) {
+        if h.kind != HeapKind::Resource {
+            return;
+        }
+        let span = Self::table_span(h, slot, at, binding);
+        if !span.is_empty() {
+            let hi = heaps
+                .iter()
+                .position(|other| Rc::ptr_eq(other, h))
+                .unwrap_or_else(|| {
+                    heaps.push(h.clone());
+                    heaps.len() - 1
+                });
+            tables.push((hi, span.start, span.end));
+        }
+    }
+
+    pub(crate) fn collect_list_tables(
+        &self,
+        list: &NativeList<B>,
+        heaps: &mut Vec<Rc<NativeHeap<B>>>,
+        tables: &mut Vec<(usize, usize, usize)>,
+    ) {
+        for cmd in &list.cmds {
+            let (root, binding) = match cmd {
+                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                _ => continue,
+            };
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                self.push_table_range(h, slot, *at, binding, heaps, tables);
+            }
+        }
+    }
+
+    /// The resources the records of the tables `lists`' draws and dispatches bind name now: the
+    /// entries [`Self::remirror_tables`] mirrors when the lists are encoded, so a texture named
+    /// there must be made before (the texture budget).
+    pub(crate) fn resources_named<'a>(
+        &self,
+        lists: impl Iterator<Item = &'a NativeList<B>>,
+    ) -> super::FxSet<usize>
+    where
+        B: 'a,
+    {
+        #[cfg(target_os = "macos")]
+        let _census = Timer::new(Metric::TextureCensus);
+        let mut heaps = Vec::new();
+        let mut tables = Vec::new();
+        for l in lists {
+            self.collect_list_tables(l, &mut heaps, &mut tables);
+        }
+        self.resources_named_from(&heaps, tables)
+    }
+
+    fn merge_table_spans(tables: &mut Vec<(usize, usize, usize)>) {
+        if tables.is_empty() {
+            return;
+        }
+        tables.sort_unstable();
+        let mut out = 0usize;
+        for i in 0..tables.len() {
+            let (hi, start, end) = tables[i];
+            if start >= end {
+                continue;
+            }
+            if out > 0 && tables[out - 1].0 == hi && start <= tables[out - 1].2 {
+                tables[out - 1].2 = tables[out - 1].2.max(end);
+            } else {
+                tables[out] = (hi, start, end);
+                out += 1;
+            }
+        }
+        tables.truncate(out);
+    }
+
+    pub(crate) fn resources_named_from(
+        &self,
+        heaps: &[Rc<NativeHeap<B>>],
+        mut tables: Vec<(usize, usize, usize)>,
+    ) -> super::FxSet<usize> {
+        #[cfg(target_os = "macos")]
+        let _census = Timer::new(Metric::TextureCensus);
+        Self::merge_table_spans(&mut tables);
+        if tables.is_empty() {
+            return super::FxSet::default();
+        }
+        let mut named = super::FxSet::default();
+        let mut records = Vec::new();
+        let mut views = None;
+        let mut cache = self.named_cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(NAMED_CACHE_SLOTS, NamedSlot::EMPTY);
+        }
+        let epoch = crate::descriptor::forget_epoch();
+        let step = Self::step(HeapKind::Resource) as usize;
+        let readable: Vec<bool> = heaps.iter().map(|h| self.records_readable(h)).collect();
+        #[cfg(target_os = "macos")]
+        let offlock_ref = self.remirror_prepared.borrow();
+        #[cfg(target_os = "macos")]
+        let prep_valid = offlock_ref.as_deref().filter(|p| p.forget_epoch == epoch);
+        let mut last: Option<([u8; 12], Option<usize>)> = None;
+        let mut resolve_view = |record: [u8; 12]| -> Option<usize> {
+            if !crate::descriptor::might_name_resource(record) {
+                return None;
+            }
+            if let Some((prev, key)) = last
+                && same_record(&prev, &record)
+            {
+                return key;
+            }
+            let pair = named_slot_index(record) & !1;
+            if cache[pair].state != 0 && cache[pair].record == record && cache[pair].epoch == epoch {
+                let key = (cache[pair].state == 2).then_some(cache[pair].key);
+                last = Some((record, key));
+                return key;
+            }
+            if cache[pair + 1].state != 0 && cache[pair + 1].record == record && cache[pair + 1].epoch == epoch {
+                cache.swap(pair, pair + 1);
+                let key = (cache[pair].state == 2).then_some(cache[pair].key);
+                last = Some((record, key));
+                return key;
+            }
+            let views = views.get_or_insert_with(crate::descriptor::view_records);
+            let key = views.census_key(record, self.census_cache);
+            cache[pair + 1] = cache[pair];
+            cache[pair] = match key {
+                Some(k) => NamedSlot { record, epoch, state: 2, key: k },
+                None => NamedSlot { record, epoch, state: 1, key: 0 },
+            };
+            last = Some((record, key));
+            key
+        };
+        let mut scan = |hi: usize, start: usize, end: usize| {
+            let heap = heaps[hi].start;
+            #[cfg(target_os = "macos")]
+            if let Some(prep) = prep_valid
+                && let Some(hp) = prep.heaps.get(&(Rc::as_ptr(&heaps[hi]) as usize))
+                && let Some(pspan) = hp.find_span(start, end)
+            {
+                let slots =
+                    &hp.slots[pspan.offset + (start - pspan.start)..pspan.offset + (end - pspan.start)];
+                let desc_verified = self.desc_sites.announce()
+                    && !self.heap_deferred_touched(heap, prep.deferred_epoch)
+                    && pspan.gens.as_ref().is_some_and(|g| g.current());
+                if desc_verified {
+                    if start == pspan.start && end == pspan.end {
+                        named.extend(pspan.census_keys.iter().copied());
+                        return true;
+                    }
+                    let mut last_u = u32::MAX;
+                    for pslot in slots {
+                        if pslot.unique_idx < super::packet_prep_remirror::UNIQUE_FOREIGN
+                            && pslot.unique_idx != last_u
+                        {
+                            last_u = pslot.unique_idx;
+                            if let Some(k) = prep.unique[pslot.unique_idx as usize].census_key {
+                                named.insert(k);
+                            }
+                        }
+                    }
+                    return true;
+                }
+                if readable[hi] {
+                    #[cfg(target_os = "macos")]
+                    let def_before = self.deferred_heaps.borrow().get(&heap).copied().unwrap_or(0);
+                    #[cfg(not(target_os = "macos"))]
+                    let def_before = 0u64;
+                    if self.census_cache && self.desc_sites.announce() {
+                        if let Some(hit) = self
+                            .span_census
+                            .borrow()
+                            .get(&(heap, start, end))
+                            .filter(|sc| {
+                                sc.deferred_epoch == def_before
+                                    && sc.forget_epoch == epoch
+                                    && sc.writes.current()
+                            })
+                        {
+                            named.extend(hit.keys.iter().copied());
+                            return true;
+                        }
+                    }
+                    let writes_snap = (self.census_cache && self.desc_sites.announce())
+                        .then(|| {
+                            desc_sites::SpanGens::new(
+                                heaps[hi].writes.get(),
+                                start,
+                                end,
+                                Self::step(heaps[hi].kind) as u64,
+                            )
+                        })
+                        .flatten();
+                    let mut last_u = u32::MAX;
+                    let mut last_raw = [0u8; 12];
+                    let mut span_keys = Vec::new();
+                    for (rel, pslot) in slots.iter().enumerate() {
+                        let index = start + rel;
+                        // SAFETY: `records_readable` verified the heap's entire descriptor range.
+                        let record = unsafe { record_loaded(heap + (index * step) as u64) };
+                        if same_record(&record, &pslot.record) {
+                            if pslot.unique_idx < super::packet_prep_remirror::UNIQUE_FOREIGN
+                                && pslot.unique_idx != last_u
+                            {
+                                last_u = pslot.unique_idx;
+                                if let Some(k) = prep.unique[pslot.unique_idx as usize].census_key {
+                                    named.insert(k);
+                                    if writes_snap.is_some() {
+                                        span_keys.push(k);
+                                    }
+                                }
+                            }
+                        } else {
+                            last_u = u32::MAX;
+                            if !same_record(&record, &last_raw) {
+                                last_raw = record;
+                                if crate::descriptor::might_be_placed_or_table(record)
+                                    && let Some(k) = resolve_view(record)
+                                {
+                                    named.insert(k);
+                                    if writes_snap.is_some() {
+                                        span_keys.push(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    let def_after = self.deferred_heaps.borrow().get(&heap).copied().unwrap_or(0);
+                    #[cfg(not(target_os = "macos"))]
+                    let def_after = 0u64;
+                    if let Some(writes) = writes_snap
+                        && def_after == def_before
+                    {
+                        if span_keys.len() > 1 {
+                            span_keys.sort_unstable();
+                            span_keys.dedup();
+                        }
+                        let mut cache = self.span_census.borrow_mut();
+                        if cache.len() >= SPAN_CENSUS_CAP {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            (heap, start, end),
+                            SpanCensus {
+                                writes,
+                                deferred_epoch: def_before,
+                                forget_epoch: epoch,
+                                keys: span_keys.into_boxed_slice(),
+                            },
+                        );
+                    }
+                    return true;
+                }
+            }
+            if readable[hi] {
+                #[cfg(target_os = "macos")]
+                let def_before = self.deferred_heaps.borrow().get(&heap).copied().unwrap_or(0);
+                #[cfg(not(target_os = "macos"))]
+                let def_before = 0u64;
+                if self.census_cache && self.desc_sites.announce() {
+                    if let Some(hit) = self
+                        .span_census
+                        .borrow()
+                        .get(&(heap, start, end))
+                        .filter(|sc| {
+                            sc.deferred_epoch == def_before
+                                && sc.forget_epoch == epoch
+                                && sc.writes.current()
+                        })
+                    {
+                        named.extend(hit.keys.iter().copied());
+                        return true;
+                    }
+                }
+                let writes_snap = (self.census_cache && self.desc_sites.announce())
+                    .then(|| {
+                        desc_sites::SpanGens::new(
+                            heaps[hi].writes.get(),
+                            start,
+                            end,
+                            Self::step(heaps[hi].kind) as u64,
+                        )
+                    })
+                    .flatten();
+                let mut last_raw = [0u8; 12];
+                let mut span_keys = Vec::new();
+                for index in start..end {
+                    // SAFETY: `records_readable` verified the heap's entire descriptor range.
+                    let record = unsafe { record_loaded(heap + (index * step) as u64) };
+                    if same_record(&record, &last_raw) {
+                        continue;
+                    }
+                    last_raw = record;
+                    if crate::descriptor::might_be_placed_or_table(record)
+                        && let Some(k) = resolve_view(record)
+                    {
+                        named.insert(k);
+                        if writes_snap.is_some() {
+                            span_keys.push(k);
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                let def_after = self.deferred_heaps.borrow().get(&heap).copied().unwrap_or(0);
+                #[cfg(not(target_os = "macos"))]
+                let def_after = 0u64;
+                if let Some(writes) = writes_snap
+                    && def_after == def_before
+                {
+                    if span_keys.len() > 1 {
+                        span_keys.sort_unstable();
+                        span_keys.dedup();
+                    }
+                    let mut cache = self.span_census.borrow_mut();
+                    if cache.len() >= SPAN_CENSUS_CAP {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        (heap, start, end),
+                        SpanCensus {
+                            writes,
+                            deferred_epoch: def_before,
+                            forget_epoch: epoch,
+                            keys: span_keys.into_boxed_slice(),
+                        },
+                    );
+                }
+                return true;
+            }
+            records.resize((end - start) * step, 0);
+            if !super::safe_read((heap + (start * step) as u64) as *const u8, &mut records) {
+                return false;
+            }
+            for chunk in records.chunks_exact(step) {
+                let record: [u8; 12] = chunk[..12].try_into().expect("12 bytes");
+                if let Some(k) = resolve_view(record) {
+                    named.insert(k);
+                }
+            }
+            true
+        };
+        for &(hi, start, end) in &tables {
+            scan(hi, start, end);
+        }
+        named
+    }
+
+    /// Whether any texture is given up under the texture budget and not made again.
+    pub(crate) fn any_evicted(&self) -> bool {
+        !self.evicted.borrow().is_empty()
+    }
+
+    /// Mirrors again entries whose record, mapping or resource identity changed since
+    /// they were last mirrored. The title copies records into its shader-visible heaps with plain
+    /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
+    /// so their host entries stayed empty and the shaders read zeros.
+    fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        self.remirror_tables_with_proof(root, binding, None);
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn remirror_tables_for_test(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        self.remirror_tables(root, binding);
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn begin_clean_for_test(&self, enabled: bool, skips_scans: bool) -> impl Drop + '_ {
+        self.clean_tables.begin(enabled, skips_scans)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn invalidate_clean_for_test(&self, heap: u64, first: usize, end: usize) {
+        self.clean_tables.invalidate(heap, first, end);
+    }
+
+    fn remirror_tables_with_proof(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        proof: Option<&mut descriptor_batch::RawProof>,
+    ) {
+        // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
+        #[cfg(target_os = "macos")]
+        let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
+        let pool_gen = self.memory.generation();
+        let followed_min = self.followed_memory(pool_gen);
+        // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
+        let trace = super::descriptor_trace::on();
+        let program = binding.map_or("no binding", |b| &*b.name);
+        let mut raw = descriptor_batch::RawWrites::with_scratch(
+            self,
+            trace,
+            proof,
+            self.scratch_raw_bufs.take(),
+            self.scratch_raw_descs.take(),
+        );
+        let mut views = self.scratch_views.take();
+        views.clear();
+        #[cfg(target_os = "macos")]
+        let offlock_ref = self.remirror_prepared.borrow();
+        #[cfg(target_os = "macos")]
+        let offlock = offlock_ref.as_deref();
+        #[cfg(target_os = "macos")]
+        let pre_mem_epoch = offlock.map_or(0, |p| p.memory_epoch);
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            let mut checked = 0;
+            let mut causes = super::descriptor_trace::Causes::default();
+            let step = Self::step(h.kind) as usize;
+            let end = Self::table_span(h, slot, *at, binding).end;
+            // The trace (#15): how far the shaders can read this table when they are all known,
+            // what the draw needs of it (as far as they read, even past what is checked), and the
+            // attempts past that bound.
+            let reach = if trace {
+                super::descriptor_trace::known_reach(h.kind == HeapKind::Resource, binding, slot)
+            } else {
+                None
+            };
+            let past_from = reach.map(|n| at.saturating_add(n).min(end));
+            if trace {
+                let needed_end = reach.map_or(end, |n| at.saturating_add(n).min(h.count));
+                super::descriptor_trace::needed(h.start, (*at, needed_end));
+            }
+            let mut past = Vec::new();
+            if heap_set_trace().is_some() {
+                let frame = (crate::frame::current() as u32).saturating_add(1);
+                let mut used = h.used.borrow_mut();
+                if used.len() < end {
+                    used.resize(h.count.max(end), 0);
+                }
+                used[*at..end].fill(frame);
+            }
+            let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
+            let dependencies = table_clean::Dependencies {
+                memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
+            };
+            let live = !matches!(h.records.get(), super::list::Records::Released);
+            let gaps = if live {
+                let mut res_versions_guard = None;
+                let mut gaps = self.clean_tables.gaps_with_step(table, dependencies, followed_min, step, |k| {
+                    res_versions_guard
+                        .get_or_insert_with(|| self.resource_versions.borrow())
+                        .get(&k)
+                        .copied()
+                        .unwrap_or(0)
+                });
+                drop(res_versions_guard);
+                // Off (or under descriptor check mode, which audits overlapping tables):
+                // a table not wholly clean is read whole, as before ranges were kept.
+                if (!self.table_ranges || self.descriptor_batch == descriptor_batch::Mode::Check)
+                    && !gaps.is_empty()
+                {
+                    gaps.clear();
+                    gaps.push((*at, end));
+                }
+                gaps
+            } else {
+                vec![(*at, end)]
+            };
+            if live && gaps.is_empty() {
+                self.clean_tables.recycle(gaps);
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors {
+                    frame_time::count(Metric::TableClean, 1);
+                    frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                }
+                super::descriptor_trace::clean(h.start, slot, (*at, end));
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            let scanned_whole = gaps.as_slice() == [(*at, end)];
+            let check_sites = self.desc_sites == desc_sites::Mode::Check;
+            // Read the chunk write generations *before* scanning any record, only for tables that
+            // actually enter a scan and need either a whole-span clean mark, incremental `Across`
+            // repair, or `check` verification.
+            let repair_across = live && !scanned_whole && self.desc_sites.skip_scans() && self.clean_tables.has_across(table);
+            let (snapshot, previous) = if self.desc_sites.announce() && ((live && (scanned_whole || repair_across)) || check_sites) {
+                (
+                    desc_sites::SpanGens::new(h.writes.get(), *at, end, step as u64),
+                    if check_sites { self.clean_tables.across_gens(table) } else { None },
+                )
+            } else {
+                (None, None)
+            };
+            // `check` (#536): what this scan finds against what the announces
+            // would have done with the table.
+            if check_sites
+                && let (Some(scan), Some(previous)) = (&snapshot, &previous)
+            {
+                desc_sites::note_announced_chunks(scan.announced_since(previous));
+                if previous.current() {
+                    desc_sites::note_would_skip();
+                }
+            }
+            let mut complete = true;
+            let mut whole_all = true;
+            let mut reads_failed = 0;
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors {
+                let scanned: usize = gaps.iter().map(|g| g.1 - g.0).sum();
+                frame_time::count(Metric::TableEntriesScanned, scanned as u64);
+                frame_time::count(Metric::TableEntriesSkipped, (end - *at - scanned) as u64);
+            }
+            // Each part of the table not known clean is read on its own.
+            for &(gap_at, gap_end) in &gaps {
+            let (at, end) = (&gap_at, gap_end);
+            // Plain loads where the heap's memory is known readable; otherwise the whole span in
+            // one read (a system call each), entry by entry only if part of it cannot be read.
+            let loads = self.records_readable(h);
+            let mut span = Vec::new();
+            let whole = loads || {
+                span.resize(end.saturating_sub(*at) * step, 0u8);
+                #[cfg(target_os = "macos")]
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
+            };
+            #[cfg(target_os = "macos")]
+            if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
+            // The record, and whether it could be read (zeros when not).
+            let record_of = |index: usize| -> ([u8; 12], bool) {
+                let handle = h.start + (index * step) as u64;
+                if loads {
+                    // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
+                    (unsafe { record_loaded(handle) }, true)
+                } else if whole {
+                    (span[(index - *at) * step..][..12].try_into().expect("12 bytes"), true)
+                } else {
+                    #[cfg(target_os = "macos")]
+                    let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                    record_read(handle)
+                }
+            };
+            // One entry that needs it, mirrored: the quick path if it was classified for it.
+            let mut mirror_entry = |index: usize,
+                                    record: [u8; 12],
+                                    read: bool,
+                                    kind: Quick,
+                                    res_gen: u64,
+                                    raw: &mut descriptor_batch::RawWrites<'_, B>,
+                                    pre_view: Option<&crate::descriptor::View>,
+                                    pre_pool: Option<(u64, &super::addr::Mapping)>| {
+                let handle = h.start + (index * step) as u64;
+                // `check` (#536): this entry changed although no write
+                // announced itself in its chunk since the last scan of the
+                // table — what the site map missed, the count a check run
+                // must bring to 0.
+                if let (Some(scan), Some(previous)) = (&snapshot, &previous)
+                    && !scan.wrote_entry_since(previous, index, step)
+                {
+                    desc_sites::note_changed_without_announce();
+                }
+                // Asked before the mirror below replaces the stamp or the pending attempt.
+                if trace {
+                    causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
+                    if past_from.is_some_and(|from| index >= from) {
+                        past.push(index);
+                    }
+                }
+                if super::silent::on() {
+                    super::silent::used("table-view", program, slot as u32);
+                }
+                let quick_done = raw.mirror_pre(self, h, index, kind, (record, pool_gen, res_gen), pre_pool);
+                #[cfg(target_os = "macos")]
+                if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
+                // shortcut: views of resources the host has not realized yet are not made here
+                // (`glue::mirror` does that for device writes); such an entry stays as it was.
+                let result = if let Some(done) = quick_done {
+                    done
+                } else if self.cache_mirrors {
+                    #[cfg(target_os = "macos")]
+                    let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+                    self.mirror_record_pre_raw(h, index, record, pool_gen, res_gen, pre_view, pre_pool, Some(raw))
+                } else {
+                    raw.flush(self, h);
+                    self.mirror(handle)
+                };
+                match result {
+                    Ok(true) => {
+                        if trace { causes.made += 1; }
+                    }
+                    Ok(false) => {
+                        if trace { causes.put_off += 1; }
+                        h.pending_mirror
+                            .borrow_mut()
+                            .insert(index, (record, pool_gen, res_gen));
+                    }
+                    Err(e) => {
+                        if trace { causes.failed += 1; }
+                        complete = false;
+                        tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
+                        // The entry keeps its old view for this submission (`BAREMETAL_TRACE_SILENT`).
+                        if super::silent::on() {
+                            super::silent::note("table-view", program, slot as u32, handle, "entry");
+                        }
+                    }
+                }
+                // Only mirror() records success. In particular a null view
+                // after an unmapped-buffer failure must be retried once mapped.
+                // The trace: what this attempt left holds the zeros of a failed read.
+                if trace && !read {
+                    super::descriptor_trace::attempted_unread(&h.unread, index, Self::trace_reference(h, index));
+                }
+            };
+            // Every record of the table checked and, if changed, classified in one pass: the
+            // stamps, the pending retries and the resources borrowed once, and one lock of the
+            // view table, released before anything is written. Only the changed entries are
+            // kept, each with the bytes read: the bytes classified are the bytes mirrored and
+            // stamped. What the pass decided holds while the resource epoch is the one it was
+            // decided under (a UAV mirrored here can create a twin and invalidate later SRVs of
+            // the table): from the first entry after a change, the exact loop below takes over.
+            #[cfg(target_os = "macos")]
+            let offlock_span = if loads {
+                offlock.and_then(|p| {
+                    p.heaps
+                        .get(&(Rc::as_ptr(h) as usize))
+                        .and_then(|hp| hp.find_span(*at, end).map(|sp| (p, hp, sp)))
+                })
+            } else {
+                None
+            };
+            let mut exact_from = *at;
+            if whole && self.quick_mirrors(h) {
+                let mut quick = self.quick.take();
+                quick.clear();
+                let classified = self.resources_epoch.get();
+                let mode = self.quick_run.mode(trace);
+                views.clear();
+                let saved = (mode != mirror_cache::PrepMode::Off
+                    && (h.addresses.borrow().is_some() || h.strides.borrow().is_some()))
+                .then_some(&mut views);
+                #[cfg(target_os = "macos")]
+                let mut hints = self.quick_hints.take();
+                #[cfg(target_os = "macos")]
+                hints.clear();
+                #[cfg(target_os = "macos")]
+                if let Some((prep, hp, pspan)) = offlock_span {
+                    self.classify_changes_offlock(
+                        h,
+                        *at..end,
+                        dependencies,
+                        prep,
+                        hp,
+                        pspan,
+                        saved,
+                        &mut quick,
+                        &mut hints,
+                    );
+                } else {
+                    self.classify_changes(h, *at..end, dependencies, &mut quick, saved, |i| record_of(i).0);
+                }
+                #[cfg(not(target_os = "macos"))]
+                let hints: &[quick_run::HintRef] = &[];
+                #[cfg(not(target_os = "macos"))]
+                self.classify_changes(h, *at..end, dependencies, &mut quick, saved, |i| record_of(i).0);
+                #[cfg(not(target_os = "macos"))]
+                let pre_mem_epoch = 0;
+                #[cfg(not(target_os = "macos"))]
+                let offlock: Option<&()> = None;
+                exact_from = self
+                    .run_quick(
+                        h,
+                        &quick,
+                        &views,
+                        offlock,
+                        &hints,
+                        pre_mem_epoch,
+                        &mut raw,
+                        (pool_gen, classified),
+                        mode,
+                        |(index, record, kind), hint, raw| {
+                            mirror_entry(
+                                index,
+                                record,
+                                true,
+                                kind,
+                                classified,
+                                raw,
+                                hint.view,
+                                hint.pool.map(|m| (pre_mem_epoch, m)),
+                            );
+                        },
+                    )
+                    .unwrap_or(end);
+                checked += (exact_from - *at) as u64;
+                self.quick.replace(quick);
+                #[cfg(target_os = "macos")]
+                self.quick_hints.replace(hints);
+            }
+            if exact_from < end {
+                for index in exact_from..end {
+                    #[cfg(target_os = "macos")]
+                    let (record, read, pre_view, pre_pool) = if let Some((prep, hp, pspan)) = offlock_span {
+                        let pslot = hp.slots[pspan.offset + (index - pspan.start)];
+                        let desc_verified = self.desc_sites.announce()
+                            && !self.heap_deferred_touched(h.start, prep.deferred_epoch)
+                            && pspan.gens.as_ref().is_some_and(|g| g.current());
+                        let record = if desc_verified {
+                            pslot.record
+                        } else {
+                            // SAFETY: `offlock_span` requires `loads == true` (`records_readable`).
+                            unsafe { record_loaded(h.start + (index * step) as u64) }
+                        };
+                        let u_valid = (pslot.unique_idx < super::packet_prep_remirror::UNIQUE_FOREIGN)
+                            && same_record(&record, &pslot.record);
+                        let u = u_valid.then(|| &prep.unique[pslot.unique_idx as usize]);
+                        (
+                            record,
+                            true,
+                            u.and_then(|u| u.view.as_ref()),
+                            u.filter(|_| pool_gen == prep.memory_epoch)
+                                .and_then(|u| u.pool.as_ref().map(|m| (prep.memory_epoch, m))),
+                        )
+                    } else {
+                        let (record, read) = record_of(index);
+                        (record, read, None, None)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let ((record, read), pre_view, pre_pool) = (record_of(index), None, None);
+                    checked += 1;
+                    reads_failed += u64::from(!read);
+                    // A preceding UAV can create a twin and invalidate later SRVs in this table.
+                    let res_gen = self.resources_epoch.get();
+                    if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                        || self.mirror_current(h, index, record, pool_gen, res_gen)
+                        || (!h.pending_mirror.borrow().is_empty()
+                            && h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen)))
+                    {
+                        continue;
+                    }
+                    mirror_entry(index, record, read, Quick::General, res_gen, &mut raw, pre_view, pre_pool);
+                }
+            }
+            raw.flush(self, h);
+            whole_all &= whole;
+            }
+            // A UAV can create a twin during this scan; never certify earlier entries against
+            // an epoch they were not checked against. Mapping changes likewise force a retry.
+            let deps_hold = live && complete && whole_all && dependencies == (table_clean::Dependencies {
+                memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
+            });
+            if deps_hold {
+                let whole_slice = [(*at, end)];
+                let collect_deps = |ranges: &[(usize, usize)]| -> (Option<table_clean::ResDeps>, Option<u64>) {
+                    let pending = h.pending_mirror.borrow();
+                    if !pending.is_empty()
+                        && ranges.iter().any(|&(ga, gb)| (ga..gb).any(|i| pending.contains_key(&i)))
+                    {
+                        return (None, None);
+                    }
+                    let mirrored = h.mirrored.borrow();
+                    let mut stamps = mirrored.cursor();
+                    let mut deps = self.scratch_res_deps.borrow_mut();
+                    deps.clear();
+                    let mut floor: Option<u64> = followed_min.map(|_| u64::MAX);
+                    let mut res_ok = true;
+                    for &(ga, gb) in ranges {
+                        for i in ga..gb {
+                            let Some(stamp) = stamps.get(i) else { continue };
+                            if let Some(ref mut min_mem) = floor {
+                                if stamp.fixed_null || stamp.no_memory {
+                                    // no PoolTable dependency
+                                } else if stamp.mem_followed && followed_min.is_some_and(|m| stamp.memory >= m) {
+                                    *min_mem = (*min_mem).min(stamp.memory);
+                                } else {
+                                    floor = None;
+                                }
+                            }
+                            if res_ok && !stamp.fixed_null && !stamp.no_resources {
+                                match stamp.resources {
+                                    Some((k, v)) if v != 0 => deps.push((k, v)),
+                                    _ => res_ok = false,
+                                }
+                            }
+                            if !res_ok && floor.is_none() {
+                                return (None, None);
+                            }
+                        }
+                    }
+                    let res_deps = res_ok.then(|| {
+                        if deps.len() > 1 {
+                            deps.sort_unstable_by_key(|&(k, _)| k);
+                            deps.dedup_by_key(|&mut (k, _)| k);
+                        }
+                        table_clean::ResDeps::from_slice(&deps)
+                    });
+                    (res_deps, floor)
+                };
+                if scanned_whole {
+                    let (res_deps, mem_floor) = if snapshot.is_some() {
+                        collect_deps(&whole_slice)
+                    } else {
+                        (None, None)
+                    };
+                    self.clean_tables.mark_with_resources(table, dependencies, snapshot, res_deps, mem_floor);
+                } else {
+                    if repair_across && let Some(new_writes) = snapshot {
+                        let (extra_res, extra_floor) = collect_deps(&gaps);
+                        let mut res_versions_guard = None;
+                        self.clean_tables.refresh_across(
+                            table,
+                            dependencies,
+                            followed_min,
+                            new_writes,
+                            extra_res,
+                            extra_floor,
+                            |k| {
+                                res_versions_guard
+                                    .get_or_insert_with(|| self.resource_versions.borrow())
+                                    .get(&k)
+                                    .copied()
+                                    .unwrap_or(0)
+                            },
+                        );
+                    }
+                    self.clean_tables.mark_with_resources(table, dependencies, None, None, None);
+                }
+            }
+            self.clean_tables.recycle(gaps);
+            causes.reads_failed = reads_failed;
+            super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
+            if let Some(from) = past_from {
+                super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
+            }
+        }
+        let (mut bufs, mut descs) = raw.take_scratch();
+        bufs.clear();
+        descs.clear();
+        self.scratch_raw_bufs.replace(bufs);
+        self.scratch_raw_descs.replace(descs);
+        views.clear();
+        self.scratch_views.replace(views);
+    }
+
+    /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,
+    /// #15): its bytes (`None`: unreadable) against its pending attempt or its stamp, unless an
+    /// unreadable attempt left those, then what made the stamp stale (`stamp_current`, at mappings
+    /// `memory` and resource epoch `epoch`). Asked only about entries found changed, before they
+    /// are mirrored.
+    fn remirror_cause(&self, h: &NativeHeap<B>, index: usize, record: Option<[u8; 12]>, memory: u64, epoch: u64) -> super::descriptor_trace::Why {
+        use super::descriptor_trace::{Stamp, left_unread, why};
+        let after_unreadable = left_unread(&h.unread, index, Self::trace_reference(h, index));
+        let pending = h.pending_mirror.borrow().get(&index).map(|p| p.0);
+        let mirrored = h.mirrored.borrow();
+        let stamp = mirrored.get(&index).map(|s| Stamp {
+            record: &s.record,
+            memory_moved: !s.fixed_null && s.memory != memory,
+            resource_moved: s.resources.map(|(key, version)| self.resource_version(key) != version),
+            epoch_moved: s.epoch.get() != epoch,
+        });
+        why(record.as_ref(), pending.as_ref(), stamp, after_unreadable)
+    }
+
+    /// What the next check of entry `index` of `h` compares its record with (the trace, #15).
+    fn trace_reference(h: &NativeHeap<B>, index: usize) -> super::descriptor_trace::Reference {
+        super::descriptor_trace::Reference {
+            pending: h.pending_mirror.borrow().get(&index).copied(),
+            stamp: h.mirrored.borrow().get(&index).map(|s| s.record),
+        }
+    }
+
+    /// Promotes unmaterialized buffer entries to `texture_buffer` views lazily when the bound
+    /// shader uses DXIL `TypedBuffer` operations: only the bound `Root::Table` spans, plus
+    /// explicit (`stride == 0`) typed buffer views in `heap` when the shader also indexes
+    /// `ResourceDescriptorHeap` directly.
+    fn materialize_typed_buffers(
+        &self,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+        heap: Option<&Rc<NativeHeap<B>>>,
+    ) {
+        let any_typed = binding
+            .is_none_or(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
+        if !any_typed {
+            return;
+        }
+        let heap_typed = binding.is_some_and(|b| {
+            b.heap_typed_buffers || b.ps.as_ref().is_some_and(|p| p.heap_typed_buffers)
+        });
+        let any_table_pending = root.iter().any(|r| {
+            matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource && h.typed_pending.borrow().has_any())
+        });
+        let any_heap_pending = heap_typed
+            && heap.is_some_and(|h| h.typed_pending.borrow().has_explicit());
+        if !any_table_pending && !any_heap_pending {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let _typed_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepTyped));
+        let memory = self.memory.generation();
+        let promote = |h: &NativeHeap<B>, index: usize, explicit: bool| {
+            let handle = h.start + index as u64 * Self::step(h.kind);
+            // Same descriptor-write exclusion as descriptor::view: the title supplied this
+            // live slot, and must not rewrite it while its command is being prepared.
+            let (record, read) = if self.records_readable(h) {
+                // SAFETY: the heap's whole range is readable, and `index` is inside it.
+                (unsafe { record_loaded(handle) }, true)
+            } else {
+                record_read(handle)
+            };
+            if !read {
+                // Unreadable title memory: not promoted, and pending again for a later draw.
+                h.typed_pending.borrow_mut().set(index, true, explicit);
+                return;
+            }
+            if self.cached_typed(h, index, record, memory, self.resources_epoch.get()) { return; }
+            let Some(view) = crate::descriptor::view_record(record) else { return };
+            let resources = self.resources.borrow();
+            let (Some(Decoded::Buffer { addr, size }), Some((format, writable, _))) =
+                (decode(&view, &resources), typed_buffer(&view, &resources))
+            else {
+                return;
+            };
+            drop(resources);
+            let resolved = self
+                .resolve_view(addr, u64::from(size))
+                .ok()
+                .map(|v| (v.buf, v.ptr, v.own))
+                .or_else(|| self.title_alias(addr, u64::from(size)).map(|(b, p, _)| (b, p, None)));
+            if let Some((buf, ptr, own_key)) = resolved {
+                let typed = self.backend.write_typed_buffer(
+                    &h.heap,
+                    index,
+                    &buf,
+                    ptr,
+                    size,
+                    format,
+                    writable,
+                );
+                h.shows_own(index, own_key);
+                self.typed_views.set(self.typed_views.get() + u64::from(typed));
+                if own_key.is_none() {
+                    self.cache_typed(h, index, record, typed);
+                }
+            }
+        };
+        let mut indices = Vec::new();
+        if any_table_pending {
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                if h.kind != HeapKind::Resource || !h.typed_pending.borrow().has_any() {
+                    continue;
+                }
+                let check = table_check_count(slot, binding, Self::TABLE_CHECK);
+                let end = (*at + check).min(h.count);
+                if super::descriptors::tracing_formats() {
+                    super::descriptors::note_typed_use(h.start, *at, end, binding.map_or("?", |b| &b.name));
+                }
+                indices.clear();
+                h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
+                for &index in &indices {
+                    promote(h, index, false);
+                }
+            }
+        }
+        if any_heap_pending
+            && let Some(h) = heap
+        {
+            indices.clear();
+            h.typed_pending.borrow_mut().drain_explicit(&mut indices);
+            for &index in &indices {
+                promote(h, index, true);
+            }
+        }
+    }
+
+    /// The arguments of a translated title shader: its user-data block, then its root views.
+    /// `threads`: the dispatch's thread counts, for a shader that reads them.
+    fn translated_args(
+        &self,
+        root: &[Option<Root<B>>],
+        b: &Binding,
+        heap: Option<&Rc<NativeHeap<B>>>,
+        threads: [u32; 3],
+        quad_sample_mask: Option<u8>,
+        p: &mut Prep<B>,
+        replay: super::recorded_root::Replay<'_>,
+    ) -> Result<(), String> {
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        use baremetal_shader::RootType;
+        #[cfg(target_os = "macos")]
+        let _args_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepArgs));
+        let set = |slot: u8| {
+            root.get(usize::from(slot))
+                .and_then(|r| r.as_ref())
+                .ok_or_else(|| format!("root parameter {slot} {NEVER_SET}"))
+        };
+        if self.args_memo_on {
+            self.forget_released();
+        }
+        let mut args = std::mem::take(&mut p.root);
+        // Every draw and dispatch comes here (a draw twice, with its pixel stage): the user data is
+        // written in place in one reservation, with no scratch vector, second copy or regrowth
+        // for the view addresses after it (about 6.5 ms a world frame went to this loop, #23).
+        args.0.reserve(b.dwords * 4 + b.views.len() * 8 + 8);
+        if b.dwords > 0 {
+            let block = args.0.len();
+            let words = replay.start(&mut args, b.dwords, &b.user_data);
+            // A root view's SRV, UAV and offset dwords name one address: one pair lookup for them.
+            // Keyed on the heap too, since the pair index depends on it (`heap.count`).
+            let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
+            for u in words {
+                if u.slot == DISPATCH_THREADS {
+                    args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
+                    continue;
+                }
+                if u.slot == baremetal_shader::emit::FRAME_SECONDS {
+                    args.set_dword(block, u.index as usize, super::exposure::step_bits());
+                    continue;
+                }
+                if u.slot == QUAD_SAMPLE_MASK {
+                    args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
+                    continue;
+                }
+                let value = match (u.root, set(u.slot)?) {
+                    (RootType::Constants, Root::Constants(c)) => {
+                        c.get(u.dword as usize).copied().unwrap_or(0)
+                    }
+                    // The byte offset of the table's first entry in its heap.
+                    (RootType::Table, Root::Table(h, at)) => (*at as u64 * Self::step(h.kind)) as u32,
+                    (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
+                        // The shader computes addresses from these dwords through the page table:
+                        // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword == 0 && super::silent::on() {
+                            super::silent::used("root-address", &b.name, u32::from(u.slot));
+                            if self.memory.mapping_at(*a).is_none() {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-address", &b.name, u32::from(u.slot), *a, class);
+                            }
+                        }
+                        (a >> (32 * u.dword)) as u32
+                    }
+                    // A view of the pool holding the root view, and the address's offset in it.
+                    (RootType::Descriptor, Root::View(a))
+                        if matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW | ROOT_VIEW_OFFSET) =>
+                    {
+                        let heap = match &p.heap {
+                            Some(h) => h.clone(),
+                            None => match heap {
+                                Some(h) => h.clone(),
+                                None => self.host_heap()?,
+                            },
+                        };
+                        p.heap = Some(heap.clone());
+                        let (view, offset) = match last_view {
+                            Some((h, at, found)) if std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
+                            _ => {
+                                let found = self.root_view_memo(&heap, *a);
+                                last_view = Some((Rc::as_ptr(&heap), *a, found));
+                                found
+                            }
+                        };
+                        // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
+                        if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
+                            super::silent::used("root-view", &b.name, u32::from(u.slot));
+                            if view == addr::pair_index(heap.count as u32, 0) {
+                                let class = super::silent::class(*a, self.has_own_buffer(*a));
+                                super::silent::note("root-view", &b.name, u32::from(u.slot), *a, class);
+                            }
+                        }
+                        match u.dword {
+                            ROOT_SRV_VIEW => view,
+                            ROOT_UAV_VIEW => view + 1,
+                            _ => offset,
+                        }
+                    }
+                    (kind, _) => {
+                        return Err(format!(
+                            "root parameter {} is not what the shader reads it as ({kind:?}, dword {})",
+                            u.slot, u.dword
+                        ));
+                    }
+                };
+                args.set_dword(block, u.index as usize, value);
+            }
+            replay.compare(&b.user_data, &args.0[block..]);
+        }
+        for &(slot, _) in &b.views {
+            // The translator's own table, not a title root parameter: the strides of the views
+            // in the heap the shader indexes.
+            if slot == baremetal_shader::emit::VIEW_STRIDES {
+                let heap = match (&p.heap, heap) {
+                    (Some(h), _) | (None, Some(h)) => h.clone(),
+                    (None, None) => {
+                        let h = self.host_heap()?;
+                        p.heap = Some(h.clone());
+                        h
+                    }
+                };
+                let pages = self.view_strides(&heap)?;
+                let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
+                p.bufs.push(pages.buf.clone());
+                args = args.address(gpu);
+                continue;
+            }
+            let Root::View(a) = set(slot)? else {
+                return Err(format!("root parameter {slot} is not a root view"));
+            };
+            let (buf, gpu) = self.root_buffer(*a)?;
+            p.bufs.push(buf);
+            args = args.address(gpu);
+        }
+        p.root = args;
+        Ok(())
+    }
+
+    /// The pool buffer and GPU address of root view `a` ([`Self::resolve`] and `gpu_address`), kept
+    /// with `BAREMETAL_ARGS_MEMO` for the next command that binds the same address.
+    fn root_buffer(&self, a: u64) -> Result<(Rc<B::Buffer>, u64), String> {
+        let gpu = |buf: &Rc<B::Buffer>, ptr| self.backend.gpu_address(buf, ptr);
+        if !self.args_memo_on {
+            let (buf, ptr) = self.resolve(a, 1)?;
+            let at = gpu(&buf, ptr);
+            return Ok((buf, at));
+        }
+        let generation = self.memory.generation();
+        let pairs_epoch = self.contract.borrow().pairs.epoch;
+        let mut memo = self.args_memo.borrow_mut();
+        memo.revalidate(generation, pairs_epoch);
+        if let Some(hit) = memo.bufs.get(&a) {
+            return Ok(hit.clone());
+        }
+        crate::native::freed::check(a, 1, "resolve");
+        // Only a pool mapping is kept: a host-memory buffer or a span can change without the pool table.
+        let Some((pool, ptr)) = self.memory.resolve(a, 1) else {
+            drop(memo);
+            let (buf, ptr) = self.resolve(a, 1)?;
+            let at = gpu(&buf, ptr);
+            return Ok((buf, at));
+        };
+        let buf = self.pool_buffer(pool.id, pool.base, pool.len)?;
+        let made = (buf.clone(), gpu(&buf, ptr));
+        memo.bufs.insert(a, made.clone());
+        Ok(made)
+    }
+
+    /// [`Self::root_view`], kept with `BAREMETAL_ARGS_MEMO`.
+    fn root_view_memo(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+        if !self.args_memo_on {
+            return self.root_view(heap, a);
+        }
+        let key = (a, heap.count);
+        {
+            let mut memo = self.args_memo.borrow_mut();
+            memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+            if let Some(&hit) = memo.views.get(&key) {
+                return hit;
+            }
+        }
+        let found = self.root_view(heap, a);
+        let mut memo = self.args_memo.borrow_mut();
+        memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+        memo.views.insert(key, found);
+        found
+    }
+
+    /// A heap entry's dword of the view-stride table ([`super::descriptors::stride_word`]).
+    fn stride_word(&self, view: Option<&crate::descriptor::View>) -> u32 {
+        view.map_or(0, |v| super::descriptors::stride_word(v, &self.resources.borrow()))
+    }
+
+    /// Writes entry `index`'s dwords of the view-stride table: its stride, and past the first
+    /// `HEAP_VIEWS` its image metadata ([`super::descriptors::image_word`]).
+    fn write_strides(&self, pages: &Pages<B>, index: usize, view: Option<&crate::descriptor::View>) {
+        let image = view.map_or(0, |v| self.image_word(v));
+        Self::write_stride_words(pages, index, self.stride_word(view), image);
+    }
+
+    fn image_word(&self, view: &crate::descriptor::View) -> u32 {
+        super::descriptors::image_word(view, &self.resources.borrow(), |key| self.dropped_count(key))
+    }
+
+    /// [`Self::write_strides`] with the two dwords given.
+    pub(super) fn write_stride_words(pages: &Pages<B>, index: usize, stride: u32, image: u32) {
+        // Shaders read no view index past `HEAP_VIEWS`; the image words follow there.
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        if index < views {
+            pages.write_at(index, &[stride]);
+            pages.write_at(views + index, &[image]);
+        }
+    }
+
+    /// The view-stride table of `heap` (the translator's root SRV `t255`, which a shader that
+    /// takes a buffer view from the resource heap itself looks up before it reads the entry).
+    /// One dword for every index a shader can compute (`HEAP_VIEWS`): the buffer view's element
+    /// size at the title's entries, 0 elsewhere (the shader then reads the null buffer view); then
+    /// as many for the image view metadata (minimum LOD clamps and 3D UAV ranges).
+    /// Made at first use from the heap as the title's memory has it now and kept current by
+    /// [`Self::mirror`] (also for a bound table's record the title zeroed with stores,
+    /// [`Self::remirror_tables`]). shortcut: an entry the title copied or zeroed as bytes outside
+    /// a bound table keeps its old dword until it is mirrored.
+    fn view_strides(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+        if let Some(made) = &*heap.strides.borrow() {
+            return Ok(made.clone());
+        }
+        self.write_null_buffers(heap)?;
+        // A stride, then image metadata, for every index a shader can compute.
+        let pages = Rc::new(Pages::new(&self.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8)?);
+        let step = Self::step(heap.kind);
+        for index in 0..heap.count {
+            let view = crate::descriptor::view(heap.start + index as u64 * step);
+            if view.is_some() {
+                self.write_strides(&pages, index, view.as_ref());
+            }
+        }
+        *heap.strides.borrow_mut() = Some(pages.clone());
+        Ok(pages)
+    }
+
+    /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
+    /// incrementally patched across changed address ranges (or rebuilt into a recycled GPU-idle
+    /// buffer) when mappings change.
+    pub(super) fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+        #[cfg(target_os = "macos")]
+        let _timer = Timer::new(Metric::PageMap);
+        if !addr::fits(heap.count) {
+            return Err(format!(
+                "a resource heap of {} entries has no room for title memory views",
+                heap.count
+            ));
+        }
+        let cur_gen = self.memory.generation();
+        let pairs_epoch = self.contract.borrow().pairs.epoch;
+        if let Some(ht) = &*heap.table.borrow()
+            && ht.generation == cur_gen
+            && ht.pairs_epoch == pairs_epoch
+        {
+            return Ok(ht.current.clone());
+        }
+        let mut slot = heap.table.borrow_mut();
+        if let Some(ht) = slot.as_mut() {
+            if ht.pairs_epoch == pairs_epoch {
+                match self.memory.table_changes(ht.generation) {
+                    super::memory::TableChanges::Unchanged(generation) => {
+                        ht.generation = generation;
+                        return Ok(ht.current.clone());
+                    }
+                    super::memory::TableChanges::Patch(generation, ranges, maps) => {
+                        let mut c = self.contract.borrow_mut();
+                        addr::patch(
+                            &mut ht.words,
+                            &ranges,
+                            &maps,
+                            &mut c.pairs,
+                            heap.count as u32,
+                        );
+                        ht.generation = generation;
+                        ht.pairs_epoch = c.pairs.epoch;
+                        return ht.publish(&self.backend);
+                    }
+                    super::memory::TableChanges::Full(generation, maps) => {
+                        let mut c = self.contract.borrow_mut();
+                        addr::build_into(&maps, &mut c.pairs, heap.count as u32, &mut ht.words);
+                        ht.generation = generation;
+                        ht.pairs_epoch = c.pairs.epoch;
+                        return ht.publish(&self.backend);
+                    }
+                }
+            } else {
+                let (generation, maps) = self.memory.table_mappings();
+                let mut c = self.contract.borrow_mut();
+                addr::build_into(&maps, &mut c.pairs, heap.count as u32, &mut ht.words);
+                ht.generation = generation;
+                ht.pairs_epoch = c.pairs.epoch;
+                return ht.publish(&self.backend);
+            }
+        }
+        let (generation, maps) = self.memory.table_mappings();
+        let mut words = Vec::new();
+        let new_epoch = {
+            let mut c = self.contract.borrow_mut();
+            addr::build_into(&maps, &mut c.pairs, heap.count as u32, &mut words);
+            c.pairs.epoch
+        };
+        let cache = addr::TableCache::new(&self.backend, generation, new_epoch, words)?;
+        let current = cache.current.clone();
+        *slot = Some(cache);
+        Ok(current)
+    }
+
+    /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the
+    /// contract only for the call.
+    pub(super) fn null_view(&self) -> Result<Rc<Pages<B>>, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.null.is_none() {
+            c.null = Some(Rc::new(Pages::new(&self.backend, 1)?));
+        }
+        Ok(c.null.clone().expect("made above"))
+    }
+
+    /// The buffer of a shader whose 64-bit image atomics take lock words (`emit`, "Atomic
+    /// locks"): `VIEW_WRITES_BYTES`, zeroed, made at first use and shared by every such shader.
+    /// The translation frees each lock before its shader ends, so the words are all 0 again
+    /// between uses; two shaders running at once only wait for each other on a shared word.
+    pub(super) fn lock_words(&self) -> Result<Rc<Pages<B>>, String> {
+        let mut c = self.contract.borrow_mut();
+        if c.locks.is_none() {
+            let bytes = baremetal_shader::emit::VIEW_WRITES_BYTES as usize;
+            c.locks = Some(Rc::new(Pages::new(&self.backend, bytes)?));
+        }
+        Ok(c.locks.clone().expect("made above"))
+    }
+
+    /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
+    fn lock_word_args(&self, p: &mut Prep<B>) -> Result<(), String> {
+        let locks = self.lock_words()?;
+        let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
+        p.bufs.push(locks.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        Ok(())
+    }
+
+    /// Writes the view pairs the table names into `heap`'s reserved entries (those it lacks).
+    pub(super) fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
+        {
+            let c = self.contract.borrow();
+            let (cur_epoch, have) = heap.pairs.get();
+            let want = c.pairs.keys.len() + 1;
+            if cur_epoch == c.pairs.epoch && have >= want {
+                return Ok(());
+            }
+        }
+        let null = self.null_view()?;
+        let c = self.contract.borrow();
+        let (cur_epoch, have) = heap.pairs.get();
+        let have = if cur_epoch == c.pairs.epoch { have } else { 0 };
+        let want = c.pairs.keys.len() + 1;
+        for n in have..want {
+            let index = addr::pair_index(heap.count as u32, n as u32) as usize;
+            // Pair 0, and a pair whose pool was released: the null view.
+            let (buffer, ptr, size) = match n.checked_sub(1).and_then(|k| c.pairs.keys[k]) {
+                None => (null.buf.clone(), null.ptr().cast_const(), 0),
+                Some(key) => {
+                    let buffer = self.pool_buffer(key.pool, key.base, key.len as usize)?;
+                    let (from, size) = Pairs::span(&key);
+                    (buffer, (key.base + from as usize) as *const u8, size)
+                }
+            };
+            // Both of the pair name the same bytes (the converter's descriptors are the same).
+            for i in [index, index + 1] {
+                self.backend.write_buffer(&heap.heap, i, &buffer, ptr, size);
+            }
+        }
+        heap.pairs.set((c.pairs.epoch, want));
+        Ok(())
+    }
+
+    /// The pair view and the offset in it of root view address `a` (see [`addr::root_view`]).
+    fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+        #[cfg(test)]
+        ROOT_VIEWS.with(|n| n.set(n.get() + 1));
+        let mapping = if self.fast_buffers {
+            self.pool_mapping_cached(a)
+        } else {
+            self.memory.mapping_at(a)
+        };
+        addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
+    }
+
+    /// The pool table in title-address order, and its generation: made again only
+    /// when the pool table changed.
+    fn mapping_list(&self) -> (u64, Rc<[Mapping]>) {
+        if let Some((g, maps)) = &*self.maps.borrow()
+            && *g == self.memory.generation()
+        {
+            return (*g, maps.clone());
+        }
+        let (generation, mappings) = self.memory.mappings();
+        let maps: Rc<[Mapping]> = mappings
+            .iter()
+            .map(|(at, len, pool, offset)| Mapping {
+                at: *at as u64,
+                len: *len as u64,
+                pool: pool.id,
+                base: pool.base,
+                pool_len: pool.len as u64,
+                offset: *offset as u64,
+            })
+            .collect();
+        *self.maps.borrow_mut() = Some((generation, maps.clone()));
+        (generation, maps)
+    }
+
+    /// What a shader that finds title memory through the page table is given besides its user data:
+    /// the table (the last root parameter) and, in the heap it reads, the view pairs.
+    fn memory_args(
+        &self,
+        heap: Option<&Rc<NativeHeap<B>>>,
+        p: &mut Prep<B>,
+    ) -> Result<(), String> {
+        let heap = match heap {
+            Some(h) => h.clone(),
+            None => self.host_heap()?,
+        };
+        let table = self.memory_table(&heap)?;
+        self.write_pairs(&heap)?;
+        let gpu = self.backend.gpu_address(&table.buf, table.ptr());
+        p.bufs.push(table.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        p.heap = Some(heap);
+        Ok(())
+    }
+
+    /// What a shader that reads views' title addresses or texture sizes from descriptors is given
+    /// after the page table: the view addresses of the heap it reads.
+    fn view_address_args(&self, heap: Option<&Rc<NativeHeap<B>>>, p: &mut Prep<B>) -> Result<(), String> {
+        let heap = match (&p.heap, heap) {
+            (Some(h), _) | (None, Some(h)) => h.clone(),
+            (None, None) => self.host_heap()?,
+        };
+        let table = self.view_addresses(&heap)?;
+        let gpu = self.backend.gpu_address(&table.buf, table.ptr());
+        p.bufs.push(table.buf.clone());
+        p.root = std::mem::take(&mut p.root).address(gpu);
+        p.heap = Some(heap);
+        Ok(())
+    }
+
+    /// The eight dwords of a heap entry in the view addresses (32 bytes, as a heap record): a
+    /// view's title address in dword 0, then a texture view's size and array fields
+    /// ([`crate::descriptor::texture_words`], with its texture bit in dword 1 bit 0) or a buffer
+    /// view's address high (dword 1 bits 0-15), stride (bits 16-29), record count (dword 2) and a
+    /// nominal format and type word (dword 3) ([`super::descriptors::buffer_words`]); zeros for a
+    /// null view (address 0) and anything else.
+    fn known_resource(&self, r: usize) -> KnownResource {
+        if let Some(&known) = self.known_resources.borrow().get(&r) {
+            return known;
+        }
+        let known = if crate::resource::is_resource(r as crate::object::This) {
+            #[cfg(target_os = "macos")]
+            let fmt = crate::resource::native_format(r as crate::object::This);
+            #[cfg(not(target_os = "macos"))]
+            let fmt = None;
+            KnownResource::Resource(fmt)
+        } else {
+            KnownResource::NotResource
+        };
+        self.known_resources.borrow_mut().insert(r, known);
+        known
+    }
+
+    fn address_words(&self, view: Option<&crate::descriptor::View>) -> [u32; 8] {
+        use crate::descriptor::View;
+        let Some(view) = view else { return [0; 8] };
+        let resources = self.resources.borrow();
+        // Native keys can be opaque (including placed hashes), and records can outlive
+        // registrations. texture_words dereferences object views: only pass real Resources.
+        let texture = match view {
+            View::Shader(r, _) | View::Unordered(r, _, _) => match resources.get(r) {
+                Some(Res::Buffer(..)) => false,
+                Some(Res::Texture(..)) => {
+                    !matches!(self.known_resource(*r), KnownResource::NotResource)
+                }
+                None => crate::resource::is_resource(*r as crate::object::This),
+            },
+            _ => true, // Placed views carry their own description, not an object pointer.
+        };
+        if texture && let Some(words) = crate::descriptor::texture_words(view) {
+            return words;
+        }
+        // A buffer's dword 3 keeps its type field (bits 28-31) below 8, an image's 8 and up: the
+        // translator tells the two apart there. A null view reads all 0 (#545).
+        match super::descriptors::buffer_words(view, &resources) {
+            Some(w) if w[0] != 0 || w[1] & 0xFFFF != 0 => [w[0], w[1], w[2], w[3], 0, 0, 0, 0],
+            _ => [0; 8],
+        }
+    }
+
+    /// The view addresses of `heap` (the translator's root SRV `t1` of the memory space,
+    /// `baremetal_shader::emit`, "View addresses"): per title entry, the eight dwords of the console
+    /// descriptor as far as the host knows them ([`Self::address_words`]), so a shader that walks
+    /// a BVH from its SRV's address, or sizes a texture from its descriptor, reads them. 32 bytes
+    /// an entry. Made at first use from the heap as the title's memory has it now and kept
+    /// current by [`Self::mirror`]. shortcut: an entry the title copied as bytes outside a bound
+    /// table keeps its old words until it is mirrored.
+    fn view_addresses(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+        if let Some(made) = &*heap.addresses.borrow() {
+            return Ok(made.clone());
+        }
+        let pages = Rc::new(Pages::new(&self.backend, heap.count.max(1) * 32)?);
+        let step = Self::step(heap.kind);
+        for index in 0..heap.count {
+            let view = crate::descriptor::view(heap.start + index as u64 * step);
+            if view.is_some() {
+                pages.write_at(8 * index, &self.address_words(view.as_ref()));
+            }
+        }
+        *heap.addresses.borrow_mut() = Some(pages.clone());
+        Ok(pages)
+    }
+
+    /// A resource heap of the host's own, for work that needs the view pairs and has no heap.
+    fn host_heap(&self) -> Result<Rc<NativeHeap<B>>, String> {
+        if let Some(h) = &self.contract.borrow().heap {
+            return Ok(h.clone());
+        }
+        let heap = Rc::new(NativeHeap {
+            heap: self.backend.create_heap(HeapKind::Resource, Self::resource_entries(0))?,
+            kind: HeapKind::Resource,
+            start: 0,
+            count: 0,
+            writes: Default::default(),
+            pairs: Default::default(),
+            table: Default::default(),
+            strides: Default::default(),
+            addresses: Default::default(),
+            mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
+            images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
+            own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
+            spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            unmapped: Default::default(),
+            unmapped_bounds: Cell::new((u64::MAX, 0)),
+            twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            used: Default::default(),
+            typed_pending: Default::default(),
+            records: Cell::new(super::list::Records::Title(None)),
+            mirror_epoch: Cell::new(0),
+            aux_bits: Cell::new(0),
+            unread: Default::default(),
+        });
+        self.contract.borrow_mut().heap = Some(heap.clone());
+        Ok(heap)
+    }
+
+    fn root_args(&self, root: &[Option<Root<B>>], p: &mut Prep<B>) -> Result<(), String> {
+        for (i, r) in root.iter().enumerate() {
+            let args = std::mem::take(&mut p.root);
+            p.root = match r
+                .as_ref()
+                .ok_or_else(|| format!("root parameter {i} {NEVER_SET}"))?
+            {
+                Root::Constants(w) => args.constants(w),
+                Root::View(a) => {
+                    let (buf, gpu) = self.root_buffer(*a)?;
+                    p.bufs.push(buf);
+                    args.address(gpu)
+                }
+                Root::Table(h, at) => args.address(self.backend.heap_address(&h.heap, *at)),
+            };
+        }
+        Ok(())
+    }
+
+    /// `BAREMETAL_TRACE_TARGETS=1`: the root parameters of the first draws that have vertex buffers,
+    /// and the title memory they name (descriptor words, then the first 64 bytes at the address a
+    /// constant buffer descriptor holds).
+    fn trace_draw(&self, root: &[Option<Root<B>>], binding: Option<&Binding>, dispatch: bool) {
+        // TEMP BUG_A PROBE: remember the last root tables of d68f draws for the
+        // buffer dump in glue.rs (slot, heap_start, index; views as addr with 0 heap).
+        if std::env::var_os("BAREMETAL_DUMP_BUFFERS").is_some()
+            && binding.is_some_and(|b| b.name.contains("d68f20375c91c971"))
+        {
+            let mut last = last_d68f_tables_store().lock().unwrap_or_else(|e| e.into_inner());
+            last.clear();
+            for (i, r) in root.iter().enumerate() {
+                match r {
+                    Some(Root::Table(h, at)) => last.push((i as u8, h.start, *at as u64)),
+                    Some(Root::View(a)) => last.push((i as u8, 0, *a)),
+                    _ => {}
+                }
+            }
+        }
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        if !env_set!("BAREMETAL_TRACE_TARGETS") || N[usize::from(dispatch)].fetch_add(1, Ordering::Relaxed) >= 6 {
+            return;
+        }
+        self.trace_args(root, binding);
+    }
+
+    /// `BAREMETAL_TRACE_ROOT_SPAN[=<bytes>]`: each root SRV or UAV a translated shader binds whose
+    /// title range stays linear in its pool for less than `<bytes>` (default 1 MiB) from its address:
+    /// what the shader reaches past that is not what the title has there when it reads the root
+    /// view through a pair view (`through = "pair"`), linear in the pool. Once per pipeline, root
+    /// parameter and mapping; at most 2000 lines of each kind.
+    /// Programs reading title memory (`through = "table"`) look each access up in the page table.
+    fn trace_root_span(&self, root: &[Option<Root<B>>], binding: Option<&Binding>, groups: &[usize; 3]) {
+        use baremetal_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW};
+        static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let Some(limit) = *LIMIT.get_or_init(|| {
+            let v = std::env::var("BAREMETAL_TRACE_ROOT_SPAN").ok()?;
+            Some(v.parse().ok().filter(|&n| n > 1).unwrap_or(1 << 20))
+        }) else {
+            return;
+        };
+        type Seen = [std::collections::HashSet<(std::sync::Arc<str>, u8, u64)>; 2];
+        thread_local! {
+            static SORTED: RefCell<(u64, Vec<usize>)> = RefCell::default();
+            static SEEN: RefCell<Seen> = RefCell::default();
+        }
+        let (generation, maps) = self.mapping_list();
+        for b in binding.into_iter().chain(binding.and_then(|b| b.ps.as_deref())) {
+            for u in &b.user_data {
+                let (through, k) = match u.dword {
+                    ROOT_SRV_VIEW | ROOT_UAV_VIEW => ("pair", 0),
+                    0 if b.memory && u.root == baremetal_shader::RootType::Descriptor => ("table", 1),
+                    _ => continue,
+                };
+                let Some(Some(Root::View(a))) = root.get(usize::from(u.slot)) else { continue };
+                let run = SORTED.with_borrow_mut(|(g, sorted)| {
+                    if *g != generation || sorted.len() != maps.len() {
+                        *sorted = (0..maps.len()).collect();
+                        sorted.sort_by_key(|&i| maps[i].at);
+                        *g = generation;
+                    }
+                    addr::linear_run(&maps, sorted, *a, limit)
+                });
+                let Some((run, m, next)) = run.filter(|r| r.0 < limit) else { continue };
+                if !SEEN.with_borrow_mut(|s| s[k].len() < 2000 && s[k].insert((b.name.clone(), u.slot, m.at))) {
+                    continue;
+                }
+                // Whose bytes the pool offsets past the run are: what a pair view reaches there.
+                let pool_end = m.offset + (a + run - m.at);
+                let linear = maps.iter().find(|n| n.pool == m.pool && pool_end >= n.offset && pool_end - n.offset < n.len);
+                tracing::info!(
+                    pipeline = &*b.name,
+                    slot = u.slot,
+                    uav = u.dword == ROOT_UAV_VIEW,
+                    through,
+                    ?groups,
+                    address = format!("{a:#x}"),
+                    run = format!("{run:#x}"),
+                    mapping = format!("{:#x}+{:#x} pool {} at {:#x}", m.at, m.len, m.pool, m.offset),
+                    title_next = ?next.map(|n| format!("pool {} at {:#x}", n.pool, n.offset)),
+                    pool_next_is = ?linear.map(|n| format!("{:#x}", n.at + (pool_end - n.offset))),
+                    "a root view's range leaves its pool's linear run"
+                );
+            }
+        }
+    }
+
+    /// The root parameters and binding [`Self::trace_draw`] logs, for any one draw.
+    pub(super) fn trace_args(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        let read = |at: u64, n: usize| {
+            let mut b = vec![0u8; n];
+            let ok = super::safe_read(at as *const u8, &mut b);
+            let words: Vec<String> = b.chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect();
+            format!("{}{}", if ok { "" } else { "UNREADABLE " }, words.join(" "))
+        };
+        for (i, r) in root.iter().enumerate() {
+            match r {
+                Some(Root::Constants(w)) => tracing::info!(slot = i, ?w, "draw root constants"),
+                Some(Root::View(a)) => tracing::info!(slot = i, addr = format!("{a:#x}"), mem = read(*a, 64), "draw root view"),
+                Some(Root::Table(h, at)) => {
+                    let base = h.start + *at as u64 * Self::step(h.kind);
+                    let d = read(base, 32 * 4);
+                    tracing::info!(slot = i, heap_start = format!("{:#x}", h.start), index = at, kind = ?h.kind, descriptors = d, "draw root table");
+                    for k in 0..4u64 {
+                        let handle = base + k * Self::step(h.kind);
+                        match crate::descriptor::view(handle) {
+                            Some(crate::descriptor::View::Constant(a, n)) => tracing::info!(entry = k, addr = format!("{a:#x}"), size = n, mem = read(a, 64), "table constant buffer"),
+                            Some(crate::descriptor::View::Shader(r, d)) => {
+                                #[cfg(target_os = "macos")]
+                                let info = crate::resource::texture_info(r as crate::object::This);
+                                #[cfg(not(target_os = "macos"))]
+                                let info: Option<super::textures::TextureInfo> = None;
+                                let (nz, total) = info.as_ref().map_or((0, 0), |i| {
+                                    let m = super::textures::read_memory(i.memory, i.size.min(1 << 22));
+                                    (m.iter().filter(|&&b| b != 0).count(), m.len())
+                                });
+                                tracing::info!(entry = k, resource = format!("{r:#x}"), desc = ?d, texture = ?info.as_ref().map(|i| (i.format, i.width, i.height, i.memory as usize, i.size)), nonzero_bytes = nz, of = total, "table texture");
+                            }
+                            Some(crate::descriptor::View::Unordered(r, counter, d)) => {
+                                let info = texture_info_of(r);
+                                let buffer = self.resources.borrow().get(&r).map(|b| match b {
+                                    Res::Buffer(a, n) => (*a, *n),
+                                    _ => (0, 0),
+                                });
+                                tracing::info!(entry = k, resource = format!("{r:#x}"), counter, desc = ?d, texture = ?info.as_ref().map(|i| (i.format, i.width, i.height, i.memory as usize, i.size)), buffer = ?buffer, "table unordered view");
+                            }
+                            Some(crate::descriptor::View::Placed(_, res, d)) => {
+                                let at = u64::from(d[10]) | u64::from(d[11]) << 32;
+                                let mem = if res[0] == 1 { read(at, 128) } else { String::new() };
+                                tracing::info!(entry = k, ?res, ?d, mem, "table placed view")
+                            }
+                            Some(v) => tracing::info!(entry = k, ?v, "table view"),
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(b) = binding {
+            tracing::info!(dwords = b.dwords, user_data = ?b.user_data, views = ?b.views, ps = ?b.ps.as_ref().map(|p| p.user_data.clone()), "draw binding");
+        }
+    }
+
+    /// The textures the first 32 entries from each of `root`'s tables name as unordered-access
+    /// views (for traces of work whose program is not known: a table may be shorter).
+    #[cfg(target_os = "macos")]
+    pub(super) fn table_uav_textures(&self, root: &[Option<Root<B>>]) -> Vec<usize> {
+        let handles = root.iter().flatten().filter_map(|r| match r {
+            Root::Table(h, at) if h.kind == HeapKind::Resource => Some((h.start, *at as u64)),
+            _ => None,
+        });
+        let mut out: Vec<usize> = handles
+            .flat_map(|(start, at)| (0..32).map(move |k| start + (at + k) * Self::step(HeapKind::Resource)))
+            .filter_map(|handle| match crate::descriptor::view(handle) {
+                Some(crate::descriptor::View::Unordered(r, _, _)) if texture_info_of(r).is_some() => Some(r),
+                _ => None,
+            })
+            .collect();
+        out.dedup();
+        out
+    }
+
+    /// What `root` names, for `BAREMETAL_TRACE_FLOW`: its root views (`r<slot> <address>`) and, for
+    /// each resource table, the entries the shader takes (`entries`: `(slot, count)` from its
+    /// translation; 8 where that is not known): `<kind><slot>.<entry>` with kind `u` (unordered
+    /// access), `s` (shader resource) or `c` (constants), then a buffer's title address and size
+    /// or a texture's object, format and size.
+    #[cfg(target_os = "macos")]
+    pub(super) fn root_views(&self, root: &[Option<Root<B>>], entries: Option<&[(u8, usize)]>) -> Vec<String> {
+        let resources = self.resources.borrow();
+        let mut out = Vec::new();
+        for (slot, r) in root.iter().enumerate() {
+            match r {
+                Some(Root::View(a)) => out.push(format!("r{slot} {a:#x}")),
+                Some(Root::Constants(c)) => out.push(format!("k{slot} {:08x?}", &c[..c.len().min(16)])),
+                Some(Root::Table(h, at)) if h.kind == HeapKind::Resource => {
+                    let count = match entries {
+                        Some(e) => e.iter().filter(|e| usize::from(e.0) == slot).map(|e| e.1).max().unwrap_or(0),
+                        None => 8,
+                    };
+                    for k in 0..count {
+                        if at + k >= h.count {
+                            break;
+                        }
+                        let handle = h.start + (*at + k) as u64 * Self::step(HeapKind::Resource);
+                        let Some(view) = crate::descriptor::view(handle) else { continue };
+                        let kind = match &view {
+                            crate::descriptor::View::Constant(..) => 'c',
+                            crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..) => 'u',
+                            _ => 's',
+                        };
+                        match decode(&view, &resources) {
+                            Some(Decoded::Buffer { addr, size, .. }) => out.push(format!("{kind}{slot}.{k} {addr:#x}+{size:#x}")),
+                            Some(Decoded::Image { resource, mips, .. }) => {
+                                let mip = mips.map_or(0, |m| m.0);
+                                match &view {
+                                    // A texture the title placed itself: its key is no object.
+                                    crate::descriptor::View::Placed(_, res, d) => {
+                                        let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+                                        let key = super::textures::placed_key(base, res);
+                                        out.push(format!("{kind}{slot}.{k} placed tex {key:#x} at {base:#x} fmt {} {}x{} mip {mip}", d[0], res[4], res[6]));
+                                    }
+                                    _ => {
+                                        let i = crate::resource::is_resource(resource as crate::object::This)
+                                            .then(|| texture_info_of(resource))
+                                            .flatten();
+                                        let (f, w, h2, a) = i.map_or((0, 0, 0, 0), |i| (i.format, i.width, i.height, i.memory as usize));
+                                        out.push(format!("{kind}{slot}.{k} tex {resource:#x} at {a:#x} fmt {f} {w}x{h2} mip {mip}"));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Pass trace: the textures `root`'s tables name: shader-resource ones, unordered-access ones, and
+    /// how many of the entries hold no view at all. `limits`: entries per table slot (else 24).
+    /// `binding`: the shader's, for which entries a submission mirrors ([`Self::table_span`]).
+    #[cfg(target_os = "macos")]
+    /// The views of each resource table at `root`: as many entries as `limits` gives its slot (24 when
+    /// `limits` is empty). Past entry `reads_past`, only views the shader can write are listed.
+    pub(super) fn pass_views(&self, root: &[Option<Root<B>>], limits: &[(u8, usize)], binding: Option<&Binding>, reads_past: usize) -> (Vec<String>, Vec<String>, usize, Vec<usize>) {
+        use crate::descriptor::View;
+        let (mut reads, mut writes, mut none, mut keys) = (Vec::new(), Vec::new(), 0usize, Vec::new());
+        let d = |r: usize, i: Option<super::textures::TextureInfo>| match i {
+            Some(i) => format!("{r:#x}:f{}:{}x{}@{:#x}", i.format, i.width, i.height, i.memory as usize),
+            None => format!("{r:#x}:buf"),
+        };
+        // A shader-resource view's minimum LOD clamp (in the resource's mips), and its component
+        // mapping when not the default.
+        let clamp = |v: &[u32; 10]| {
+            let map = if v[2] == 0x1688 { String::new() } else { format!(":map{:#x}", v[2]) };
+            match super::descriptors::min_lod(v, 0) {
+                0.0 => map,
+                c => format!(":clamp{c}{map}"),
+            }
+        };
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            if h.kind != HeapKind::Resource {
+                continue;
+            }
+            let n = listed_entries(limits, slot);
+            // Not past the heap's end; entries the shader names beyond it are counted.
+            let past = n.saturating_sub(h.count.saturating_sub(*at));
+            if past > 0 {
+                reads.push(format!("{slot}.past-heap={past}@{at}/{}", h.count));
+            }
+            for k in 0..n.min(h.count.saturating_sub(*at)) as u64 {
+                let handle = h.start + (*at as u64 + k) * Self::step(HeapKind::Resource);
+                let (r0, w0, k0) = (reads.len(), writes.len(), keys.len());
+                match crate::descriptor::view(handle) {
+                    Some(View::Shader(r, desc)) => match texture_info_of(r) {
+                        Some(i) => { keys.push(r); reads.push(format!("{slot}.{k}={}{}", d(r, Some(i)), desc.as_ref().map(clamp).unwrap_or_default())); }
+                        // Named too, so a table entry the host cannot draw from shows in the trace.
+                        None => {
+                            let buffer = matches!(self.resources.borrow().get(&r), Some(Res::Buffer(..)));
+                            reads.push(format!("{slot}.{k}={}", untextured_srv(r, buffer, desc)));
+                        }
+                    },
+                    Some(View::Unordered(r, _, _)) => {
+                        if texture_info_of(r).is_some() { keys.push(r); }
+                        writes.push(format!("{slot}.{k}={}", d(r, texture_info_of(r))));
+                    }
+                    Some(View::Placed(u, res, v)) if res[0] > 1 => {
+                        let address = u64::from(v[10]) | u64::from(v[11]) << 32;
+                        let info = placed_info_of(address, &res);
+                        // Named for `PASSTEX` (per-mip contents of formats it does not decode).
+                        if info.is_some() && !u {
+                            keys.push(super::textures::placed_key(address, &res));
+                        }
+                        let s = format!("{slot}.{k}=placed:{}{}", d(address as usize, info), if u { String::new() } else { clamp(v[..10].try_into().unwrap()) });
+                        if u { writes.push(s) } else { reads.push(s) }
+                    }
+                    // A constant buffer view: its address, size and first dwords now (up to 512 bytes).
+                    Some(View::Constant(a, size)) => {
+                        let mut w = vec![0u8; (size as usize).clamp(4, 512) & !3];
+                        let ok = a != 0 && super::safe_read(a as *const u8, &mut w);
+                        let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                        reads.push(format!("{slot}.{k}=cbv:{a:#x}+{size}:{}", if ok { words.join(",") } else { "unreadable".into() }));
+                    }
+                    Some(v @ View::Placed(u, res, _)) => {
+                        // Dimension 1 is a buffer, which the host reads as memory: its range and first dwords (up to 512 bytes).
+                        let s = match res[0] {
+                            1 => match super::descriptors::decode(&v, &self.resources.borrow()) {
+                                Some(super::descriptors::Decoded::Buffer { addr, size }) => {
+                                    let mut w = vec![0u8; (size as usize).clamp(4, 512) & !3];
+                                    let ok = addr != 0 && super::safe_read(addr as *const u8, &mut w);
+                                    let words: Vec<String> = w.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
+                                    format!("{slot}.{k}=placed:buf:{addr:#x}+{size}:desc{:?}:{}", if let View::Placed(_, _, d) = &v { &d[..10] } else { &[][..] }, if ok { words.join(",") } else { "unreadable".into() })
+                                }
+                                _ => format!("{slot}.{k}=placed:buf"),
+                            },
+                            n => format!("{slot}.{k}=placed-dim{n}"),
+                        };
+                        if u { writes.push(s) } else { reads.push(s) }
+                    }
+                    Some(_) => {}
+                    None => none += 1,
+                }
+                if !listed_read(k, reads_past) && reads.len() > r0 {
+                    reads.truncate(r0);
+                    keys.truncate(k0);
+                    continue;
+                }
+                // Whether the host's mirror of the entry (what the GPU reads) was made from the
+                // record title memory holds now (#43: the title copies records with plain stores).
+                // A null view reads zeros whatever the mirror holds, so it gets no note; nor does an
+                // entry past those a submission mirrors (the shader does not reach it).
+                if !mirror_noted(k, slot, binding, Self::TABLE_CHECK) {
+                    continue;
+                }
+                let entry = match reads.get_mut(r0..).and_then(|e| e.first_mut()) {
+                    Some(e) => Some(e),
+                    None => writes.get_mut(w0..).and_then(|e| e.first_mut()),
+                };
+                if let Some(e) = entry.filter(|e| !e.contains("=null"))
+                    && let Some(m) = mirror_note(self.mirrored_record(handle), Some(record_read(handle)).filter(|r| r.1).map(|r| r.0))
+                {
+                    e.push_str(m)
+                }
+            }
+        }
+        (reads, writes, none, keys)
+    }
+
+    /// Pass trace: the table entries of a noted draw or dispatch as they are when it is submitted,
+    /// against its `PASS` line (made when it was recorded). A `PASSSUB` line lists the entries that
+    /// read differently now: the title rewrote them between recording and submitting.
+    #[cfg(target_os = "macos")]
+    fn pass_at_submit(&self, exec: u64, note: &str, li: usize, ci: usize, c: &Cmd<B>) {
+        let (root, limits, binding) = match c {
+            Cmd::Draw { root, binding, .. } => {
+                let mut limits: Vec<(u8, usize)> = Vec::new();
+                // As the `PASS` note read them (`glue::pass_note`).
+                if let Some(b) = binding {
+                    limits.extend(b.table_entries.iter().copied());
+                    if let Some(ps) = &b.ps {
+                        limits.extend(ps.table_entries.iter().copied());
+                    }
+                    if limits.is_empty() {
+                        limits.push((255, 0));
+                    }
+                }
+                (root, limits, binding.as_deref())
+            }
+            Cmd::Dispatch { root, pso, .. } => (root, Vec::new(), pso.binding.as_ref()),
+            _ => return,
+        };
+        let (reads, writes, _, _) = self.pass_views(root, &limits, binding, usize::MAX);
+        let changed = super::pass_trace::changed_entries(note, reads.iter().chain(&writes));
+        if !changed.is_empty() {
+            eprintln!("{}", super::pass_trace::passsub_line(exec, li, ci, &changed));
+        }
+    }
+
+    /// `BAREMETAL_TRACE_IC` ([`super::ic_trace`]): what entry `entry` of the resource table at root
+    /// parameter `slot` names: a buffer view's title range, element size and typed format, or a
+    /// texture view's resource.
+    #[cfg(target_os = "macos")]
+    pub(super) fn entry_view(&self, root: &[Option<Root<B>>], slot: usize, entry: u64) -> Option<EntryView> {
+        let Some(Some(Root::Table(h, at))) = root.get(slot) else { return None };
+        if h.kind != HeapKind::Resource || *at as u64 + entry >= h.count as u64 {
+            return None;
+        }
+        let view = crate::descriptor::view(h.start + (*at as u64 + entry) * Self::step(HeapKind::Resource))?;
+        let resources = self.resources.borrow();
+        match decode(&view, &resources)? {
+            Decoded::Buffer { addr, size } => {
+                let format = typed_buffer(&view, &resources).map(|(f, ..)| f);
+                let element = match format {
+                    Some(f) => f.block().1 as u32,
+                    None => super::descriptors::stride_word(&view, &resources) & baremetal_shader::emit::VIEW_STRIDE_BITS,
+                };
+                Some(EntryView::Buffer { addr, size, element: element.max(1), format })
+            }
+            Decoded::Image { resource, .. } => Some(EntryView::Image(resource)),
+            Decoded::Sampler { .. } => None,
+        }
+    }
+
+    /// For `BAREMETAL_TRACE_RECORD_WRITERS`: what the first 64 entries from each of `root`'s tables
+    /// name: the title memory (start, size) of buffers viewed for unordered access, the textures
+    /// viewed as shader resources, and the textures viewed for unordered access. A table may be
+    /// shorter, so a neighbour's views can be counted in; views of memory without a resource
+    /// object are left out.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn table_views(&self, root: &[Option<Root<B>>]) -> (Vec<(u64, u64)>, Vec<usize>, Vec<usize>) {
+        use crate::descriptor::View;
+        let (mut buffers, mut reads, mut writes) = (Vec::new(), Vec::new(), Vec::new());
+        for r in root.iter().flatten() {
+            let Root::Table(h, at) = r else { continue };
+            if h.kind != HeapKind::Resource {
+                continue;
+            }
+            for k in 0..64u64 {
+                match crate::descriptor::view(h.start + (*at as u64 + k) * Self::step(HeapKind::Resource)) {
+                    Some(View::Shader(r, _)) if texture_info_of(r).is_some() => reads.push(r),
+                    Some(View::Unordered(r, _, _)) if texture_info_of(r).is_some() => writes.push(r),
+                    Some(View::Unordered(r, _, _)) => {
+                        if let Some((p, n)) = crate::resource::buffer_bytes(r as crate::object::This) {
+                            buffers.push((p as u64, n));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (buffers, reads, writes)
+    }
+
+    /// `BAREMETAL_TRACE_CONTENT=<dir>`: for the first draws into a depth target, every texture and
+    /// constant buffer their descriptor tables hold: its view, the fraction of its title memory
+    /// that is non-zero, and (8-bit colour textures) the title memory detiled and the host
+    /// texture, written as `<dir>/c<n>_<entry>_{title,host}.ppm`.
+    #[inline(never)]
+    fn trace_content(&self, root: &[Option<Root<B>>], vertex: &[(usize, u64, u32)], call: &baremetal_backend::resources::DrawCall, binding: Option<&Binding>, targets: &Targets<B>) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        // `<dir>[,<seconds>[,<format>]]`: from that many seconds after the first draw on; with a
+        // format, only the draws into render targets of that title format, boot passes included.
+        static OPTIONS: std::sync::OnceLock<Option<(std::path::PathBuf, u64, Option<u32>)>> = std::sync::OnceLock::new();
+        let Some((dir, after, only)) = OPTIONS.get_or_init(|| {
+            let v = std::env::var_os("BAREMETAL_TRACE_CONTENT")?.to_string_lossy().into_owned();
+            let mut parts = v.split(',');
+            let dir = std::path::PathBuf::from(parts.next().unwrap_or_default());
+            let after: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            Some((dir, after, parts.next().and_then(|s| s.parse().ok())))
+        }) else {
+            return;
+        };
+        let (after, only) = (*after, *only);
+        let start = START.get_or_init(std::time::Instant::now);
+        if start.elapsed().as_secs() < after {
+            return;
+        }
+        let target = targets.color.first().and_then(|c| {
+            self.resources.borrow().iter().find_map(|(k, r)| matches!(r, Res::Texture(t) if Rc::ptr_eq(t, c)).then_some(*k))
+        });
+        if let Some(f) = only
+            && target.and_then(texture_info_of).map(|i| i.format) != Some(f)
+        {
+            return;
+        }
+        // The boot passes (a 3840-wide texture sampled, nothing else) are skipped.
+        let boot = root.iter().any(|r| {
+            let Some(Root::Table(h, at)) = r else { return false };
+            let base = h.start + *at as u64 * Self::step(h.kind);
+            (0..8u64).any(|k| match crate::descriptor::view(base + k * Self::step(h.kind)) {
+                Some(crate::descriptor::View::Shader(r, _)) => texture_info_of(r).is_some_and(|i| i.width >= 3840),
+                _ => false,
+            })
+        });
+        // ... and the fullscreen triangle's (one 96-byte constant buffer and no texture).
+        let plain = !root.iter().any(|r| {
+            let Some(Root::Table(h, at)) = r else { return false };
+            let base = h.start + *at as u64 * Self::step(h.kind);
+            (0..8u64).any(|k| match crate::descriptor::view(base + k * Self::step(h.kind)) {
+                Some(crate::descriptor::View::Shader(..) | crate::descriptor::View::Placed(..)) => true,
+                Some(crate::descriptor::View::Constant(_, n)) => n != 96,
+                _ => false,
+            })
+        });
+        if only.is_none() && (boot || plain) {
+            return;
+        }
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n >= 600 {
+            return;
+        }
+        let ppm = |name: String, w: usize, h: usize, px: &[u8], bgra: bool| {
+            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+            out.extend(px.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
+            let _ = std::fs::write(std::path::Path::new(&dir).join(name), out);
+        };
+        let kinds: Vec<String> = root
+            .iter()
+            .map(|r| match r {
+                Some(Root::Constants(w)) => format!("constants{w:?}"),
+                Some(Root::View(a)) => format!("view{a:#x}"),
+                Some(Root::Table(_, at)) => format!("table@{at}"),
+                None => "unset".into(),
+            })
+            .collect();
+        let head = vertex.first().map(|&(_, a, _)| {
+            let mut b = [0u8; 32];
+            super::safe_read(a as *const u8, &mut b);
+            b
+        });
+        let target = target.map(|k| format!("{k:#x}"));
+        tracing::info!(draw = n, ?target, ?kinds, ?vertex, ?call, ?head, vs = ?binding.map(|b| (b.dwords, b.user_data.clone(), b.views.clone())), ps = ?binding.and_then(|b| b.ps.as_ref()).map(|p| (p.dwords, p.user_data.clone())), "content: draw");
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            let base = h.start + *at as u64 * Self::step(h.kind);
+            for k in 0..8u64 {
+                let handle = base + k * Self::step(h.kind);
+                let (key, info, what) = match crate::descriptor::view(handle) {
+                    Some(crate::descriptor::View::Constant(a, size)) => {
+                        let mut b = vec![0u8; (size as usize).min(1 << 16)];
+                        let ok = super::safe_read(a as *const u8, &mut b);
+                        let nz = b.iter().filter(|&&x| x != 0).count();
+                        let floats: Vec<f32> = b.as_chunks::<4>().0.iter().take(24).map(|w| f32::from_le_bytes(*w)).collect();
+                        tracing::info!(draw = n, slot, entry = k, addr = format!("{a:#x}"), size, readable = ok, nonzero = nz, ?floats, "content: constant buffer");
+                        continue;
+                    }
+                    Some(crate::descriptor::View::Shader(r, d)) => (r, texture_info_of(r), format!("srv {d:?}")),
+                    Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {
+                        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                        (super::textures::placed_key(address, &res), placed_info_of(address, &res), format!("placed {res:?}"))
+                    }
+                    _ => continue,
+                };
+                let Some(info) = info else {
+                    tracing::info!(draw = n, slot, entry = k, what, "content: view without a texture");
+                    continue;
+                };
+                let tiled = super::textures::read_memory(info.memory, info.size.min(1 << 26));
+                let nz = tiled.iter().filter(|&&b| b != 0).count();
+                tracing::info!(draw = n, slot, entry = k, key = format!("{key:#x}"), format = info.format, w = info.width, h = info.height, layers = info.depth_or_layers, flags = info.flags, at = format!("{:#x}", info.memory as usize), size = info.size, nonzero = nz, fraction = nz as f64 / tiled.len().max(1) as f64, what, "content: texture");
+                // A single-channel 8-bit texture (A8, R8) is written as grey: the title's memory once,
+                // the host texture at every draw (the last one standing).
+                if matches!(info.format, 65 | 61) {
+                    let (w, hh) = (info.width as usize, info.height as usize);
+                    let grey = |px: &[u8]| px.iter().flat_map(|&v| [v, v, v, 255]).collect::<Vec<u8>>();
+                    let mut px = vec![0u8; w * hh];
+                    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+                        SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+                        if let Some(desc) = info.desc()
+                            && let Ok(tmp) = self.backend.create_texture(&desc)
+                            && super::textures::upload(&self.backend, &tmp, &info, &tiled).is_ok()
+                        {
+                            self.backend.read_texture(&tmp, 0, 0, &mut px, w, w * hh);
+                            ppm(format!("{key:x}_title_{n}.ppm"), w, hh, &grey(&px), false);
+                        }
+                    }
+                    if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                        let (_, w, hh) = self.top_level(key, w, hh);
+                        let mut px = vec![0u8; w * hh];
+                        self.backend.read_texture(t, 0, 0, &mut px, w, w * hh);
+                        ppm(format!("{key:x}_host.ppm"), w, hh, &grey(&px), false);
+                    }
+                    continue;
+                }
+                if !matches!(info.format, 28 | 87 | 91 | 29) || SEEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+                    continue;
+                }
+                SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+                let (w, hh) = (info.width as usize, info.height as usize);
+                let bgra = matches!(info.format, 87 | 91);
+                let mut px = vec![0u8; w * hh * 4];
+                if let Some(desc) = info.desc()
+                    && let Ok(tmp) = self.backend.create_texture(&desc)
+                    && super::textures::upload(&self.backend, &tmp, &info, &tiled).is_ok()
+                {
+                    self.backend.read_texture(&tmp, 0, 0, &mut px, w * 4, w * hh * 4);
+                    ppm(format!("c{n}_{k}_title.ppm"), w, hh, &px, bgra);
+                }
+                if let Some(Res::Texture(t)) = self.resources.borrow().get(&key) {
+                    let (_, w, hh) = self.top_level(key, w, hh);
+                    let mut px = vec![0u8; w * hh * 4];
+                    self.backend.read_texture(t, 0, 0, &mut px, w * 4, w * hh * 4);
+                    ppm(format!("c{n}_{k}_host.ppm"), w, hh, &px, bgra);
+                }
+            }
+        }
+    }
+
+    /// Frame-line counts for #745 C1.2 (`rp_same_subresource`, `rp_repeat_targets`): render pass
+    /// boundaries between adjacent draws on the same texels through different view objects
+    /// (counted inside a merged pass too, so both arms of an A/B count the same boundaries), and
+    /// render passes on the previous render pass's targets with other passes between them.
+    #[cfg(target_os = "macos")]
+    fn count_target_repeats(
+        &self,
+        cmds: &[&Cmd<B>],
+        groups: &[Group],
+        cut: &[bool],
+        same_texels: impl Fn(&Targets<B>, &Targets<B>) -> bool,
+    ) {
+        fn targets<B: GraphicsBackend>(c: &Cmd<B>) -> Option<&Targets<B>> {
+            match c {
+                Cmd::Draw { targets, .. } => Some(targets),
+                _ => None,
+            }
+        }
+        let (mut same, mut repeat) = (0, 0);
+        // The last render pass's targets, and whether nothing came after it.
+        let mut last: Option<(&Targets<B>, bool)> = None;
+        for g in groups {
+            let Group::Render(a, b) = *g else {
+                if let Some((_, adjacent)) = &mut last {
+                    *adjacent = false;
+                }
+                continue;
+            };
+            let Some(first) = targets(cmds[a]) else { continue };
+            if let Some((before, adjacent)) = last
+                && !before.same(first)
+                && same_texels(before, first)
+            {
+                if adjacent && !cut[a] {
+                    same += 1;
+                } else {
+                    repeat += 1;
+                }
+            } else if let Some((before, false)) = last
+                && before.same(first)
+            {
+                repeat += 1;
+            }
+            // Boundaries a merged pass took in.
+            same += (a + 1..b)
+                .filter(|&k| targets(cmds[k]).zip(targets(cmds[k - 1])).is_some_and(|(x, y)| !x.same(y)))
+                .count() as u64;
+            last = targets(cmds[b - 1]).map(|t| (t, true));
+        }
+        frame_time::count(Metric::RpSameSubresource, same);
+        frame_time::count(Metric::RpRepeatTargets, repeat);
+    }
+
+    /// For each of `cmds`, the twin copies to run before it (the twin, and whether into the depth
+    /// texture), in order; a command that has any starts a pass (`cut`). A command uses the
+    /// depth side of a texture as its depth target, as a copy's source or destination, or
+    /// through a shader resource view in a table it binds; the twin side through an unordered
+    /// access view in one. The side the commands leave newer is kept for the next submission.
+    fn twin_copies_before(&self, cmds: &[&Cmd<B>], cut: &mut [bool]) -> Vec<Vec<(Rc<Twin<B>>, bool)>> {
+        #[cfg(target_os = "macos")]
+        let _twin = Timer::new(Metric::Twin);
+        let twins = self.twins.borrow();
+        if !twins.values().any(Option::is_some) {
+            return Vec::new();
+        }
+        let of_texture = |t: &Rc<B::Texture>| {
+            twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
+        };
+        let mut pre: Vec<Vec<(Rc<Twin<B>>, bool)>> = vec![Vec::new(); cmds.len()];
+        for (k, c) in cmds.iter().enumerate() {
+            let mut out = Vec::new();
+            let mut need = |t: &Rc<Twin<B>>, side: u8, writes: bool| {
+                if let Some(to_depth) = t.need(side) {
+                    out.push((t.clone(), to_depth));
+                }
+                if writes {
+                    t.newer.set(side);
+                }
+            };
+            let (root, binding, target) = match c {
+                Cmd::Dispatch { root, pso, .. } => (Some(root), pso.binding.as_ref(), None),
+                Cmd::Draw { root, binding, targets, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref()),
+                Cmd::Clear { color, depth, .. } => {
+                    // An unordered access clear of a depth texture clears a plane of its twin.
+                    if let Some((plane, _)) = color
+                        && let Some(t) = twins.values().flatten().find(|w| w.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane))).cloned()
+                    {
+                        need(&t, twin::TWIN, true);
+                    }
+                    (None, None, depth.as_ref().map(|d| &d.0))
+                }
+                Cmd::CopyTexture { src, dst, .. } => {
+                    if let Some(t) = of_texture(src) {
+                        need(&t, twin::DEPTH, false);
+                    }
+                    (None, None, Some(dst))
+                }
+                Cmd::CopyTextureToBuffer { src, .. } => {
+                    if let Some(t) = of_texture(src) {
+                        need(&t, twin::DEPTH, false);
+                    }
+                    (None, None, None)
+                }
+                Cmd::CopyBufferToTexture { dst, .. } => (None, None, Some(dst)),
+                #[cfg(target_os = "macos")]
+                Cmd::Ambient { .. } | Cmd::Upscale { .. } => (None, None, None),
+                Cmd::Copy { .. } | Cmd::Fill { .. } | Cmd::Barrier => (None, None, None),
+            };
+            // The depth target (or a copy's destination): the depth side, which the command may
+            // write (a draw's depth state is not looked at: at worst one copy more).
+            let target = target.and_then(of_texture);
+            if let Some(t) = &target {
+                need(t, twin::DEPTH, true);
+            }
+            for (slot, r) in root.into_iter().flatten().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                if h.kind != HeapKind::Resource {
+                    continue;
+                }
+                let end = (*at + table_check_count(slot, binding, Self::TABLE_CHECK)).min(h.count);
+                let of_key = |key: &usize| twins.get(key).and_then(Option::as_ref).filter(|t| !target.as_ref().is_some_and(|d| Rc::ptr_eq(d, t)));
+                h.depth_srvs.borrow().for_each_in(*at..end, |_, key| {
+                    if let Some(t) = of_key(key) {
+                        need(t, twin::DEPTH, false);
+                    }
+                });
+                h.twin_srvs.borrow().for_each_in(*at..end, |_, key| {
+                    if let Some(t) = of_key(key) {
+                        need(t, twin::TWIN, false);
+                    }
+                });
+                h.twin_uavs.borrow().for_each_in(*at..end, |_, key| {
+                    if let Some(t) = of_key(key) {
+                        need(t, twin::TWIN, true);
+                    }
+                });
+            }
+            if !out.is_empty() {
+                // `BAREMETAL_TRACE_TWIN=1`: each copy, and the kind of command it is for.
+                if env_set!("BAREMETAL_TRACE_TWIN") {
+                    let kind = match c {
+                        Cmd::Dispatch { .. } => "dispatch",
+                        Cmd::Draw { .. } => "draw",
+                        Cmd::Clear { .. } => "clear",
+                        _ => "copy",
+                    };
+                    for (t, to_depth) in &out {
+                        tracing::info!(submission = self.submissions.get(), command = k, kind, to_depth, size = ?t.size(), planes = t.planes.len(), "twin copy");
+                    }
+                }
+                self.twin_copies.set(self.twin_copies.get() + out.len() as u64);
+                cut[k] = true;
+                pre[k] = out;
+            }
+        }
+        pre
+    }
+
+    /// The preparations of records 1 to n - 1 of `cmd` ([`Cmd::Draw::records`]), from `p`, the
+    /// first's: each its own record, resolved as the first's, and count index.
+    fn more_records(&self, cmd: &Cmd<B>, p: &Prep<B>) -> Vec<Result<Prep<B>, String>> {
+        let (Cmd::Draw { indirect: Some(first), count, records: (stride, n), .. }
+        | Cmd::Dispatch { indirect: Some(first), count, records: (stride, n), .. }) = cmd
+        else {
+            return Vec::new();
+        };
+        (1..*n)
+            .map(|i| {
+                let mut q = p.clone();
+                q.indirect = Some(self.resolve_or_alias(first + u64::from(i) * u64::from(*stride), indirect_size(cmd))?);
+                if let (Some((b, at, _)), Some((_, index))) = (&p.count, count) {
+                    q.count = Some((b.clone(), *at, index + i));
+                }
+                Ok(q)
+            })
+            .collect()
+    }
+
+    fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, String> {
+        use super::recorded_root::Replay;
+        let range_start = ranges.len();
+        let mut p = Prep {
+            root: RootArgs::default(),
+            ps_root: None,
+            bufs: Vec::with_capacity(8),
+            vertex: vec![],
+            index: None,
+            blit: vec![],
+            indirect: None,
+            count: None,
+            heap: None,
+            heap_all_stages: 0,
+            heap_all_buffer_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (range_start, range_start),
+            heap_ranges_complete: true,
+        };
+        self.forget_released();
+        match cmd {
+            Cmd::Dispatch {
+                recorded,
+                root,
+                pso,
+                heaps,
+                groups,
+                threads,
+                indirect,
+                count,
+                ..
+            } => {
+                #[cfg(target_os = "macos")]
+                let r_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepResolve));
+                if let Some(a) = indirect {
+                    p.indirect = Some(self.resolve_or_alias(*a, 12)?);
+                }
+                if let Some((a, index)) = count {
+                    let (b, at) = self.resolve_or_alias(*a, 4)?;
+                    p.count = Some((b, at, *index));
+                }
+                #[cfg(target_os = "macos")]
+                drop(r_timer);
+                tracing::debug!(?groups, "dispatch");
+                if env_set!("BAREMETAL_TRACE_TARGETS") {
+                    static G: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if G.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                        tracing::info!(?groups, threads = ?pso.threads, "dispatch");
+                    }
+                }
+                self.trace_draw(root, pso.binding.as_ref(), true);
+                self.trace_root_span(root, pso.binding.as_ref(), groups);
+                #[cfg(target_os = "macos")]
+                let s_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepSyncTables));
+                check.sync_tables(self, root, pso.binding.as_ref());
+                self.check_views(root, pso.binding.as_ref());
+                #[cfg(target_os = "macos")]
+                drop(s_timer);
+                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
+                self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
+                match &pso.binding {
+                Some(b) => {
+                    self.translated_args(
+                        root,
+                        b,
+                        heaps.0.as_ref(),
+                        *threads,
+                        None,
+                        &mut p,
+                        Replay::for_stage(recorded.as_deref().and_then(|args| args.first.as_ref())),
+                    )?;
+                    #[cfg(target_os = "macos")]
+                    let p_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
+                    if b.memory {
+                        self.memory_args(heaps.0.as_ref(), &mut p)?;
+                    } else if let Some(h) = p.heap.clone() {
+                        self.write_pairs(&h)?;
+                    }
+                    if b.view_addresses {
+                        self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                    }
+                    if b.atomic_locks {
+                        self.lock_word_args(&mut p)?;
+                    }
+                    #[cfg(target_os = "macos")]
+                    drop(p_timer);
+                    #[cfg(target_os = "macos")]
+                    let hr_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepRanges));
+                    let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                    push_stage_heap_ranges(
+                        &b.heap_access,
+                        false,
+                        root,
+                        bh.as_ref(),
+                        &mut p,
+                        range_start,
+                        ranges,
+                    );
+                    p.heap_ranges = (range_start, ranges.len());
+                    #[cfg(target_os = "macos")]
+                    drop(hr_timer);
+                }
+                None => {
+                    self.root_args(root, &mut p)?;
+                    p.heap_all_stages = STAGE_FIRST;
+                    p.heap_all_buffer_stages = STAGE_FIRST;
+                    p.heap_all_writes = true;
+                }
+            }},
+            Cmd::Draw {
+                recorded,
+                root,
+                binding,
+                heaps,
+                vertex,
+                index,
+                call,
+                targets,
+                indirect,
+                count,
+                state,
+                ..
+            } => {
+                #[cfg(target_os = "macos")]
+                let r_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepResolve));
+                if let Some(a) = indirect {
+                    p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
+                }
+                if let Some((a, index)) = count {
+                    let (b, at) = self.resolve_or_alias(*a, 4)?;
+                    p.count = Some((b, at, *index));
+                }
+                #[cfg(target_os = "macos")]
+                drop(r_timer);
+                // TEMP BUG_A PROBE: deferred draws have no vertex buffer, so record
+                // d68f root tables here as well as in trace_draw.
+                if std::env::var_os("BAREMETAL_DUMP_BUFFERS").is_some()
+                    && binding.as_deref().is_some_and(|b| b.name.contains("d68f20375c91c971"))
+                {
+                    let mut last = last_d68f_tables_store().lock().unwrap_or_else(|e| e.into_inner());
+                    last.clear();
+                    for (i, r) in root.iter().enumerate() {
+                        match r {
+                            Some(Root::Table(h, at)) => last.push((i as u8, h.start, *at as u64)),
+                            Some(Root::View(a)) => last.push((i as u8, 0, *a)),
+                            _ => {}
+                        }
+                    }
+                }
+                if !vertex.is_empty() {
+                    self.trace_draw(root, binding.as_deref(), false);
+                }
+                #[cfg(target_os = "macos")]
+                let s_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepSyncTables));
+                check.sync_tables(self, root, binding.as_deref());
+                self.check_views(root, binding.as_deref());
+                #[cfg(target_os = "macos")]
+                drop(s_timer);
+                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
+                self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
+                self.trace_root_span(root, binding.as_deref(), &[0; 3]);
+                self.trace_content(root, vertex, call, binding.as_deref(), targets);
+                match binding {
+                    Some(b) => {
+                        self.translated_args(
+                            root,
+                            b,
+                            heaps.0.as_ref(),
+                            [u32::MAX; 3],
+                            None,
+                            &mut p,
+                            Replay::for_stage(recorded.as_deref().and_then(|args| args.first.as_ref())),
+                        )?;
+                        #[cfg(target_os = "macos")]
+                        let p_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
+                        if b.memory {
+                            self.memory_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                        if b.view_addresses {
+                            self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                        if b.atomic_locks {
+                            self.lock_word_args(&mut p)?;
+                        }
+                        #[cfg(target_os = "macos")]
+                        drop(p_timer);
+                        if let Some(ps) = &b.ps {
+                            let vs_args = std::mem::take(&mut p.root);
+                            self.translated_args(
+                                root,
+                                ps,
+                                heaps.0.as_ref(),
+                                [u32::MAX; 3],
+                                state.quad_sample_mask,
+                                &mut p,
+                                Replay::for_stage(recorded.as_deref().and_then(|args| args.fragment.as_ref())),
+                            )?;
+                            #[cfg(target_os = "macos")]
+                            let p2_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
+                            if ps.memory {
+                                self.memory_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            if ps.view_addresses {
+                                self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            if ps.atomic_locks {
+                                self.lock_word_args(&mut p)?;
+                            }
+                            #[cfg(target_os = "macos")]
+                            drop(p2_timer);
+                            p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
+                        }
+                        #[cfg(target_os = "macos")]
+                        let wp_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepPairs));
+                        if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
+                            && let Some(h) = p.heap.clone()
+                        {
+                            self.write_pairs(&h)?;
+                        }
+                        #[cfg(target_os = "macos")]
+                        drop(wp_timer);
+                    }
+                    None => self.root_args(root, &mut p)?,
+                }
+                if !matches!(call, DrawCall::Mesh { .. }) {
+                    #[cfg(target_os = "macos")]
+                    let v_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepResolve));
+                    for &(slot, address, size) in vertex {
+                        let (buffer, ptr) = self.resolve_span(address, u64::from(size))?;
+                        p.vertex.push((slot, buffer, ptr));
+                    }
+                    if matches!(call, DrawCall::Indexed { .. })
+                        && let Some((a, size, _)) = index
+                    {
+                        p.index = Some(self.resolve_span(*a, u64::from(*size))?);
+                    }
+                    #[cfg(target_os = "macos")]
+                    drop(v_timer);
+                }
+                match binding {
+                    Some(b) => {
+                        #[cfg(target_os = "macos")]
+                        let hr_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepRanges));
+                        let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                        push_stage_heap_ranges(
+                            &b.heap_access,
+                            false,
+                            root,
+                            bh.as_ref(),
+                            &mut p,
+                            range_start,
+                            ranges,
+                        );
+                        if let Some(ps_access) = b
+                            .ps_heap_access
+                            .as_ref()
+                            .or_else(|| b.ps.as_ref().map(|ps| &ps.heap_access))
+                        {
+                            push_stage_heap_ranges(
+                                ps_access,
+                                true,
+                                root,
+                                bh.as_ref(),
+                                &mut p,
+                                range_start,
+                                ranges,
+                            );
+                        }
+                        p.heap_ranges = (range_start, ranges.len());
+                        #[cfg(target_os = "macos")]
+                        drop(hr_timer);
+                    }
+                    None => {
+                        p.heap_all_stages = STAGE_FIRST | STAGE_FRAGMENT;
+                        p.heap_all_buffer_stages = STAGE_FIRST | STAGE_FRAGMENT;
+                        p.heap_all_writes = true;
+                    }
+                }
+            }
+            Cmd::Copy { dst, src, len } => {
+                p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
+                p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
+            }
+            Cmd::Fill { dst, len, .. } => {
+                let r = self.resolve_or_alias(*dst, *len as u64)?;
+                if self.backend.traces_fills() {
+                    self.backend.note_fill(r.1, self.describe_title(*dst, *len));
+                }
+                p.blit.push(r);
+            }
+            Cmd::CopyBufferToTexture { src, len, .. } => {
+                p.blit.push(self.resolve_or_alias(*src, *len as u64)?);
+            }
+            Cmd::CopyTextureToBuffer { dst, len, .. } => {
+                p.blit.push(self.resolve_or_alias(*dst, *len as u64)?);
+            }
+            #[cfg(target_os = "macos")]
+            Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
+            Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
+        }
+        Ok(p)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn drain_texture_gpu_writes(&self) {
+        self.texture_gpu_writes.borrow_mut().drain(|mark| self.backend.work_done(mark));
+    }
+
+    /// `ExecuteCommandLists` plus the queue's waits and signals: resolve every title address, group
+    /// the commands into compute, render and blit passes in order, and queue them. Never waits.
+    pub fn execute(
+        &self,
+        queue: &B::Queue,
+        lists: &[&NativeList<B>],
+        waits: &[(&Rc<B::Fence>, u64)],
+        signals: &[(&B::Fence, u64)],
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let _execute = Timer::counted(Metric::Execute, Metric::Executes);
+        let _counted = super::descriptor_trace::Submission;
+        self.submissions.set(self.submissions.get() + 1);
+        self.pay_held_fills();
+        self.refresh_spans();
+        self.flush_twin_remirror();
+        #[cfg(target_os = "macos")]
+        let released = Timer::new(Metric::Released);
+        // Pools released since the last look are held from here (`forget_released`).
+        self.forget_released();
+        self.refresh_pending_own();
+        #[cfg(target_os = "macos")]
+        drop(released);
+        // `BAREMETAL_SUBMIT_TIMING=1`: this submission's CPU time, entry to commit, split into
+        // prep (everything before encoding: page following and per-command preparation) and
+        // encode+commit (#461).
+        let timing = env_set!("BAREMETAL_SUBMIT_TIMING");
+        let t0 = timing.then(std::time::Instant::now);
+        #[cfg(target_os = "macos")]
+        let follow = Timer::new(Metric::Follow);
+        self.follow_title_pages();
+        #[cfg(target_os = "macos")]
+        drop(follow);
+        #[cfg(target_os = "macos")]
+        let released = Timer::new(Metric::Released);
+        self.let_go_of_pools();
+        #[cfg(target_os = "macos")]
+        drop(released);
+        let _tables = self.clean_tables.begin(self.table_clean, self.desc_sites.skip_scans());
+        // The `check` counts of the submission that just ended (#536).
+        desc_sites::report(self.submissions.get());
+        self.prep_scope.set(self.prep_scope.get() + 1);
+        self.publish_views();
+        // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
+        // refusing the whole piece for it also dropped the piece's value writes, and a queue that
+        // waits for one of those then holds everything behind it for good. (What the console
+        // gives a shader in a root slot the title set nothing in is not known. Slot 255 is not
+        // one: it is the translator's view-stride table, which `translated_args` binds.) Any
+        // other error drops its command alone too.
+        // A dropped command still ends the pass it would have ended: the commands either side of it
+        // that it kept apart stay in two passes (`cut`), so the backend still orders their
+        // accesses to pool buffers. `BAREMETAL_TRACE_TARGETS=1` warns at the first drop of each kind.
+        // `BAREMETAL_PASS_TIMING_BY_PROGRAM=1` (diagnostics, with `BAREMETAL_PASS_TIMING=1`): a
+        // compute pass ends where the program changes, so the timing ranks programs, not passes.
+        let by_program = env_set!("BAREMETAL_PASS_TIMING_BY_PROGRAM");
+        // `BAREMETAL_MERGE_SAME_TARGETS=1` (#745 C1.2): draws on the same texture levels through
+        // two view objects of the title's (two descriptors of one target) share a pass too.
+        let merge_views = baremetal_core::switch_on!(baremetal_core::switches::MERGE_SAME_TARGETS);
+        let same_texels = |x: &Targets<B>, y: &Targets<B>| {
+            x.same_by(y, |a, b| Rc::ptr_eq(a, b) || self.backend.same_attachment(a, b))
+        };
+        let same = |a: &Cmd<B>, b: &Cmd<B>| match (a, b) {
+            (Cmd::Dispatch { pso: x, .. }, Cmd::Dispatch { pso: y, .. }) => !by_program || Rc::ptr_eq(x, y),
+            (
+                Cmd::Copy { .. }
+                | Cmd::Fill { .. }
+                | Cmd::CopyTexture { .. }
+                | Cmd::CopyBufferToTexture { .. }
+                | Cmd::CopyTextureToBuffer { .. },
+                Cmd::Copy { .. }
+                | Cmd::Fill { .. }
+                | Cmd::CopyTexture { .. }
+                | Cmd::CopyBufferToTexture { .. }
+                | Cmd::CopyTextureToBuffer { .. },
+            ) => true,
+            (Cmd::Draw { targets: x, .. }, Cmd::Draw { targets: y, .. }) => x.same(y) || (merge_views && same_texels(x, y)),
+            _ => false,
+        };
+        let trace = env_set!("BAREMETAL_TRACE_TARGETS");
+        let mut cmds: Vec<&Cmd<B>> = Vec::new();
+        let mut preps = Vec::new();
+        let mut heap_ranges: Vec<HeapRange> = Vec::new();
+        // Whether a pass ends before the kept command of that index, and the commands dropped since
+        // the last kept one.
+        let mut cut: Vec<bool> = Vec::new();
+        let mut cmd_barriers = Vec::new();
+        let mut pending_barrier = BarrierBefore::None;
+        let mut dropped: Vec<&Cmd<B>> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let prep = Timer::new(Metric::Prep);
+        #[cfg(target_os = "macos")]
+        let batch_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepBatch));
+        let mut batch_check = self.batch_tables(lists);
+        #[cfg(target_os = "macos")]
+        drop(batch_timer);
+        // The pass trace (`glue::pass_note`): its lines in queue order. Only lists recorded while
+        // its window was open hold notes.
+        let noted = lists.iter().any(|l| !l.notes.is_empty());
+        let exec = if noted {
+            static EXEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            EXEC.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        };
+        if noted {
+            for (li, l) in lists.iter().enumerate() {
+                for (ci, note) in &l.notes {
+                    eprintln!("PASS exec={exec} q={queue:p} li={li} ci={ci} {note}");
+                }
+            }
+        }
+        for (li, l) in lists.iter().enumerate() {
+            static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
+                pending_barrier = BarrierBefore::Required;
+            }
+            // The pass trace's notes of this list by command, indexed once (#890): a submission
+            // does not scan the notes for every command.
+            #[cfg(target_os = "macos")]
+            let ran = noted.then(|| super::pass_trace::ran_notes(&l.notes));
+            for (ci, c) in l.cmds.iter().enumerate() {
+            if c.submit_barrier() {
+                pending_barrier = pending_barrier.max(BarrierBefore::Title);
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::Cmds, 1);
+            // A draw or clear left with no target (the title's targets have formats the host does
+            // not represent, so none was realized) cannot open a render pass: Metal gives no
+            // encoder for the pass its pipeline was made for, and that refused the whole piece.
+            // A draw of a pipeline the title made for no target is another matter: it writes
+            // through unordered access views (the lighting rasterizes its light volumes into the
+            // light masks so) and runs in a pass without attachments where the backend has them.
+            let no_target = match c {
+                Cmd::Draw { targets, pso, .. } => {
+                    targets.color.is_empty() && targets.depth.is_none() && !self.backend.render_pipeline_targetless(pso)
+                }
+                Cmd::Clear { color, depth, .. } => color.is_none() && depth.is_none(),
+                _ => false,
+            };
+            if no_target {
+                self.no_targets.set(self.no_targets.get() + 1);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                if trace {
+                    ONCE.call_once(|| {
+                        tracing::warn!("native host drops work: a draw or clear with no render target the host represents (first time)");
+                    });
+                }
+                dropped.push(c);
+                continue;
+            }
+            // Reported from this one preparation: preparing again for the trace would mirror tables
+            // and write view pairs twice.
+            #[cfg(target_os = "macos")]
+            let cmd_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepCmds));
+            let prepared = self.prep(c, &mut heap_ranges, &mut batch_check);
+            // Only work that ran is noted at submit: a dropped draw's note reads its tables to
+            // other limits.
+            #[cfg(target_os = "macos")]
+            drop(cmd_timer);
+            #[cfg(target_os = "macos")]
+            if let Some(ran) = ran.as_ref()
+                && let Some(note) = ran.get(&ci).copied()
+            {
+                self.pass_at_submit(exec, note, li, ci, c);
+            }
+            if noted && let Err(e) = &prepared {
+                eprintln!("PASSFAIL exec={exec} li={li} ci={ci} err={e}");
+            }
+            match prepared {
+                Ok(p) => {
+                    #[cfg(target_os = "macos")]
+                    let note_timer = self.trace_mirrors.then(|| Timer::new(Metric::PrepNote));
+                    // Only a dispatch that will run writes its views.
+                    if let Cmd::Dispatch { root, pso, .. } = c {
+                        self.note_written(root, pso.binding.as_ref());
+                    }
+                    cut.push(dropped.drain(..).any(|d| !same(d, c)));
+                    cmd_barriers.push(std::mem::take(&mut pending_barrier));
+                    // The other records of an `ExecuteIndirect`: the same preparation, each with
+                    // its own record (and count index), as if recorded one by one.
+                    let more = self.more_records(c, &p);
+                    #[cfg(target_os = "macos")]
+                    drop(note_timer);
+                    cmds.push(c);
+                    preps.push(p);
+                    for q in more {
+                        match q {
+                            Ok(q) => {
+                                cut.push(false);
+                                cmd_barriers.push(BarrierBefore::None);
+                                cmds.push(c);
+                                preps.push(q);
+                            }
+                            Err(e) => {
+                                self.unmapped.set(self.unmapped.get() + 1);
+                                tracing::debug!(error = %e, "native host drops a record at unmapped title memory");
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if e.ends_with(NEVER_SET)
+                        && matches!(c, Cmd::Draw { .. } | Cmd::Dispatch { .. }) =>
+                {
+                    self.unset_roots.set(self.unset_roots.get() + 1);
+                    // Logged without a switch (the first of each root parameter): such work was
+                    // dropped for a whole run unseen (every shader that reads root parameter 255,
+                    // the view-stride table, before the host had one).
+                    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen.len() < 16 && seen.insert(e.clone()) {
+                        tracing::warn!(error = %e, "native host drops work: a draw or dispatch that reads a root parameter the title never set (first time for this parameter; counted as dropped_unset_root in \"native draws so far\")");
+                    }
+                    drop(seen);
+                    dropped.push(c);
+                }
+                // The GPU cannot reach that memory, so the command is not encoded (no GPU fault),
+                // but the rest of the piece still runs: refusing it all dropped its valid
+                // dispatches, copies and value writes too, and the title read their buffers stale.
+                Err(e) if e.ends_with(NOT_MAPPED) => {
+                    self.unmapped.set(self.unmapped.get() + 1);
+                    // Logged without a switch, as the refused piece was: each one at debug level.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(error = %e, "native host drops work: a command names title memory outside every mapped pool (first time; each at debug level)");
+                    });
+                    tracing::debug!(error = %e, "native host drops a command at unmapped title memory");
+                    if trace {
+                        let kind = match c {
+                            Cmd::Dispatch { .. } => "dispatch",
+                            Cmd::Draw { .. } => "draw",
+                            Cmd::Copy { .. } => "copy",
+                            Cmd::Fill { .. } => "fill",
+                            Cmd::CopyTexture { .. } => "texture copy",
+                            Cmd::CopyBufferToTexture { .. } => "buffer to texture",
+                            Cmd::CopyTextureToBuffer { .. } => "texture to buffer",
+                            Cmd::Clear { .. } => "clear",
+                            #[cfg(target_os = "macos")]
+                            Cmd::Ambient { .. } => "ambient",
+                            #[cfg(target_os = "macos")]
+                            Cmd::Upscale { .. } => "upscale",
+                            Cmd::Barrier => "barrier",
+                        };
+                        let mut kinds = self.unmapped_kinds.borrow_mut();
+                        let key = format!("{kind}: {e}");
+                        if kinds.len() < 512 || kinds.contains_key(&key) {
+                            *kinds.entry(key).or_insert(0) += 1;
+                        } else {
+                            *kinds.entry("others".into()).or_insert(0) += 1;
+                        }
+                    }
+                    lost_fill(c, &e);
+                    dropped.push(c);
+                }
+                // Anything else the host cannot give one command (arguments that are not what the
+                // shader reads, a heap without room for the view pairs, a buffer not made) drops
+                // that command alone too: refusing the piece also dropped its value writes.
+                Err(e) => {
+                    self.failed.set(self.failed.get() + 1);
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(error = %e, "native host drops work: a command the host could not prepare (first time; each at debug level)");
+                    });
+                    tracing::debug!(error = %e, "native host drops a command it could not prepare");
+                    lost_fill(c, &e);
+                    dropped.push(c);
+                }
+            }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        drop(prep);
+        batch_check.report(self.submissions.get());
+
+        // Depth textures with a writable twin: before each command, the copies that bring the
+        // side it uses up to date (`super::twin`), in a pass of their own.
+        let pre = self.twin_copies_before(&cmds, &mut cut);
+
+        // From here to the backend: the kept commands grouped into passes (`build`).
+        #[cfg(target_os = "macos")]
+        let build = Timer::new(Metric::Build);
+        let mut groups = vec![];
+        let mut i = 0;
+        while i < cmds.len() {
+            let mut j = i + 1;
+            while j < cmds.len() && !cut[j] && same(cmds[i], cmds[j]) {
+                j += 1;
+            }
+            groups.push(match cmds[i] {
+                Cmd::Dispatch { .. } => Group::Compute(i, j),
+                Cmd::Copy { .. }
+                | Cmd::Fill { .. }
+                | Cmd::CopyTexture { .. }
+                | Cmd::CopyBufferToTexture { .. }
+                | Cmd::CopyTextureToBuffer { .. } => Group::Blit(i, j),
+                Cmd::Draw { .. } => Group::Render(i, j),
+                Cmd::Clear { .. } => {
+                    j = i + 1;
+                    Group::Clear(i)
+                }
+                #[cfg(target_os = "macos")]
+                Cmd::Ambient { .. } => Group::Ambient(i),
+                #[cfg(target_os = "macos")]
+                Cmd::Upscale { .. } => Group::Upscale(i),
+                Cmd::Barrier => unreachable!(),
+            });
+            i = j;
+        }
+        #[cfg(target_os = "macos")]
+        if frame_time::enabled() {
+            self.count_target_repeats(&cmds, &groups, &cut, same_texels);
+        }
+
+        // Fold any whole-target clear directly before a render pass on the same targets.
+        if fold_clears::on() {
+            let (folded, n) = fold_clears::fold(&cmds, &cut, groups);
+            groups = folded;
+            self.folded_clears.set(self.folded_clears.get() + n);
+        }
+
+        // Every pool buffer the work reaches is resident for the queue's work from now on (once).
+        let mut buffers: Vec<&B::Buffer> = Vec::new();
+        for p in &preps {
+            buffers.extend(p.bufs.iter().map(|b| &**b));
+            buffers.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
+            buffers.extend(p.index.iter().map(|b| &*b.0));
+            buffers.extend(p.blit.iter().map(|b| &*b.0));
+            buffers.extend(p.indirect.iter().map(|b| &*b.0));
+            buffers.extend(p.count.iter().map(|b| &*b.0));
+        }
+        #[cfg(target_os = "macos")]
+        let resident = Timer::new(Metric::Resident);
+        if let Err(e) = self.backend.make_resident(queue, &buffers) {
+            tracing::warn!(error = %e, "pool buffers were not made resident");
+        }
+        #[cfg(target_os = "macos")]
+        drop(resident);
+
+        let mut prep_roots: Vec<(RootArgs, Option<RootArgs>)> = preps
+            .iter_mut()
+            .map(|p| (std::mem::take(&mut p.root), p.ps_root.take()))
+            .collect();
+
+        #[cfg(target_os = "macos")]
+        let track_hazards = baremetal_metal::gfx::track_compute_hazards();
+        #[cfg(not(target_os = "macos"))]
+        let track_hazards = false;
+        let compute: Vec<Vec<Dispatch<'_, B>>> = groups
+            .iter()
+            .map(|g| match g {
+                Group::Compute(a, b) => (*a..*b)
+                    .map(|k| {
+                        let Cmd::Dispatch {
+                            pso,
+                            heaps: h,
+                            groups,
+                            ..
+                        } = cmds[k]
+                        else {
+                            unreachable!()
+                        };
+                        let root_title_buffers = pso.binding.as_ref().is_none_or(|b| {
+                            b.views.iter().any(|&(slot, _)| slot != baremetal_shader::emit::VIEW_STRIDES)
+                        });
+                        let root_heap_views = pso
+                            .binding
+                            .as_ref()
+                            .filter(|_| track_hazards)
+                            .and_then(|b| b.heap_access.bound_root_pairs(&prep_roots[k].0));
+                        Dispatch {
+                            pipeline: &pso.pso,
+                            root: std::mem::take(&mut prep_roots[k].0),
+                            resources: preps[k].bufs.iter().map(|b| &**b).collect(),
+                            heaps: match &preps[k].heap {
+                                Some(m) => Heaps {
+                                    resource: Some(&m.heap),
+                                    sampler: h.1.as_ref().map(|s| &s.heap),
+                                },
+                                None => heaps(h),
+                            },
+                            heap_access: HeapAccess {
+                                all_stages: preps[k].heap_all_stages,
+                                all_buffer_stages: preps[k].heap_all_buffer_stages,
+                                all_writes: preps[k].heap_all_writes,
+                                ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
+                                ranges_complete: preps[k].heap_ranges_complete,
+                                buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
+                                writes_textures: pso.binding.as_ref().is_none_or(|b| !b.buffer_only && !b.texture_write_free),
+                                reads_typed_buffers: pso.binding.as_ref().is_none_or(|b| !b.buffer_only && (!b.texture_write_free || b.typed_buffers)),
+                                root_title_buffers,
+                            },
+                            root_heap_views,
+                            groups: *groups,
+                            threads_per_group: pso.threads,
+                            indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
+                            count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
+                            barrier_before: cmd_barriers[k],
+                        }
+                    })
+                    .collect(),
+                _ => vec![],
+            })
+            .collect();
+
+        #[cfg(target_os = "macos")]
+        let ambient: Vec<_> = groups.iter().map(|group| {
+            let Group::Ambient(k) = group else { return None };
+            let Cmd::Ambient { request, root, sky } = cmds[*k] else { unreachable!() };
+            let image = match sky {
+                Some(sky) => sky.clone(),
+                None => {
+                    let Some(texture) = request.output.and_then(|at| self.ambient_image(root, at, true)) else {
+                        super::ambient::warn_missing(request.stage);
+                        return None;
+                    };
+                    texture
+                }
+            };
+            let depth = request.depth.and_then(|at| self.ambient_image(root, at, false));
+            Some(AmbientPass { stage: request.stage, image, depth, constants: request.constants, gather: true })
+        }).collect();
+        #[cfg(target_os = "macos")]
+        let upscale: Vec<_> = groups.iter().filter(|_| super::metalfx::on()).map(|group| {
+            let Group::Upscale(k) = group else { return None };
+            let Cmd::Upscale { constants, inputs, root } = cmds[*k] else { unreachable!() };
+            super::metalfx::pass(*constants, inputs, root, |root, at, write| self.ambient_image(root, at, write))
+        }).collect();
+        let mut passes: Vec<Pass<'_, B>> = vec![];
+        for (n, g) in groups.iter().enumerate() {
+            let first = match g {
+                #[cfg(target_os = "macos")]
+                Group::Ambient(a) | Group::Upscale(a) => *a,
+                Group::Compute(a, _)
+                | Group::Blit(a, _)
+                | Group::Render(a, _)
+                | Group::ClearedRender { a, .. }
+                | Group::Clear(a) => *a,
+            };
+            if let Some(copies) = pre.get(first).filter(|c| !c.is_empty()) {
+                passes.push(Pass::Blit(copies.iter().flat_map(|(t, to_depth)| t.copy(*to_depth)).collect()));
+            }
+            passes.push(match g {
+                #[cfg(target_os = "macos")]
+                Group::Ambient(_) => {
+                    let Some(pass) = ambient[n].as_ref() else { continue };
+                    Pass::Ambient(pass)
+                }
+                #[cfg(target_os = "macos")]
+                Group::Upscale(_) => {
+                    let Some(Some(pass)) = upscale.get(n) else { continue };
+                    Pass::Upscale(pass)
+                }
+                Group::Compute(..) => Pass::Compute(&compute[n]),
+                Group::Blit(a, b) => Pass::Blit(
+                    (*a..*b)
+                        .map(|k| match cmds[k] {
+                            Cmd::Copy { len, .. } => {
+                                let p = &preps[k].blit;
+                                BlitOp::Copy {
+                                    src: (&*p[0].0, p[0].1),
+                                    dst: (&*p[1].0, p[1].1),
+                                    len: *len,
+                                }
+                            }
+                            Cmd::Fill { len, value, .. } => {
+                                let p = &preps[k].blit[0];
+                                BlitOp::Fill {
+                                    dst: (&*p.0, p.1),
+                                    len: *len,
+                                    value: *value,
+                                }
+                            }
+                            Cmd::CopyTexture {
+                                src,
+                                src_mip,
+                                src_slice,
+                                src_origin,
+                                size,
+                                dst,
+                                dst_mip,
+                                dst_slice,
+                                dst_origin,
+                            } => BlitOp::CopyTexture {
+                                src: &**src,
+                                src_mip: *src_mip,
+                                src_slice: *src_slice,
+                                src_origin: *src_origin,
+                                size: *size,
+                                dst: &**dst,
+                                dst_mip: *dst_mip,
+                                dst_slice: *dst_slice,
+                                dst_origin: *dst_origin,
+                            },
+                            Cmd::CopyBufferToTexture {
+                                len,
+                                row_pitch,
+                                slice_pitch,
+                                size,
+                                dst,
+                                dst_mip,
+                                dst_slice,
+                                dst_origin,
+                                ..
+                            } => {
+                                let p = &preps[k].blit[0];
+                                BlitOp::CopyBufferToTexture {
+                                    src: (&*p.0, p.1),
+                                    len: *len,
+                                    row_pitch: *row_pitch,
+                                    slice_pitch: *slice_pitch,
+                                    size: *size,
+                                    dst: &**dst,
+                                    dst_mip: *dst_mip,
+                                    dst_slice: *dst_slice,
+                                    dst_origin: *dst_origin,
+                                }
+                            }
+                            Cmd::CopyTextureToBuffer {
+                                src,
+                                src_mip,
+                                src_slice,
+                                src_origin,
+                                size,
+                                len,
+                                row_pitch,
+                                slice_pitch,
+                                ..
+                            } => {
+                                let p = &preps[k].blit[0];
+                                BlitOp::CopyTextureToBuffer {
+                                    src: &**src,
+                                    src_mip: *src_mip,
+                                    src_slice: *src_slice,
+                                    src_origin: *src_origin,
+                                    size: *size,
+                                    dst: (&*p.0, p.1),
+                                    len: *len,
+                                    row_pitch: *row_pitch,
+                                    slice_pitch: *slice_pitch,
+                                }
+                            }
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                ),
+                Group::Clear(k) => match cmds[*k] {
+                    Cmd::Clear {
+                        color: Some((target, color)),
+                        rects: Some(rects),
+                        ..
+                    } => Pass::ClearColorRects {
+                        target,
+                        color: *color,
+                        rects,
+                    },
+                    Cmd::Clear { color, depth, .. } => Pass::Render(RenderPass {
+                        color: color
+                            .iter()
+                            .map(|(t, c)| ColorTarget {
+                                texture: &**t,
+                                clear: Some(*c),
+                            })
+                            .collect(),
+                        depth: depth.as_ref().map(|(t, d, s)| DepthTarget {
+                            texture: &**t,
+                            clear: *d,
+                            clear_stencil: *s,
+                        }),
+                        draws: vec![],
+                        barrier_before: cmd_barriers[*k].is_set(),
+                    }),
+                    _ => unreachable!(),
+                },
+                Group::Render(a, b) | Group::ClearedRender { a, b, .. } => {
+                    let Cmd::Draw {
+                        targets: Targets { color, depth },
+                        ..
+                    } = cmds[*a]
+                    else {
+                        unreachable!()
+                    };
+                    let mut pass = RenderPass {
+                        color: color
+                            .iter()
+                            .map(|t| ColorTarget {
+                                texture: &**t,
+                                clear: None,
+                            })
+                            .collect(),
+                        depth: depth.as_ref().map(|t| DepthTarget {
+                            texture: &**t,
+                            clear: None,
+                            clear_stencil: None,
+                        }),
+                        draws: (*a..*b)
+                            .map(|k| {
+                                let Cmd::Draw {
+                                    pso,
+                                    topology,
+                                    heaps: h,
+                                    state,
+                                    call,
+                                    ..
+                                } = cmds[k]
+                                else {
+                                    unreachable!()
+                                };
+                                Draw {
+                                    pipeline: &**pso,
+                                    topology: *topology,
+                                    state: *state,
+                                    root: std::mem::take(&mut prep_roots[k].0),
+                                    fragment_root: std::mem::take(&mut prep_roots[k].1),
+                                    object_root: None,
+                                    heaps: match &preps[k].heap {
+                                        Some(m) => Heaps {
+                                            resource: Some(&m.heap),
+                                            sampler: h.1.as_ref().map(|s| &s.heap),
+                                        },
+                                        None => heaps(h),
+                                    },
+                                    heap_access: HeapAccess {
+                                        all_stages: preps[k].heap_all_stages,
+                                        all_buffer_stages: preps[k].heap_all_buffer_stages,
+                                        all_writes: preps[k].heap_all_writes,
+                                        ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
+                                        ranges_complete: preps[k].heap_ranges_complete,
+                                        buffer_only: false,
+                                        writes_textures: true,
+                                        reads_typed_buffers: true,
+                                        root_title_buffers: true,
+                                    },
+                                    resources: preps[k].bufs.iter().map(|b| &**b).collect(),
+                                    vertex_buffers: preps[k]
+                                        .vertex
+                                        .iter()
+                                        .map(|(slot, b, p)| (*slot, &**b, *p))
+                                        .collect(),
+                                    index_buffer: preps[k].index.as_ref().map(|(b, p)| (&**b, *p)),
+                                    call: *call,
+                                    indirect: preps[k].indirect.as_ref().map(|(b, p)| (&**b, *p)),
+                                    count: preps[k].count.as_ref().map(|(b, p, i)| (&**b, *p, *i)),
+                                }
+                            })
+                            .collect(),
+                        barrier_before: cmd_barriers[*a].is_set(),
+                    };
+                    if let Group::ClearedRender { clears, .. } = g {
+                        fold_clears::patch(&mut pass, clears, &cmds, &cmd_barriers);
+                    }
+                    Pass::Render(pass)
+                }
+            });
+        }
+        self.passes.set(self.passes.get() + passes.len() as u64);
+        #[cfg(target_os = "macos")]
+        drop(build);
+        #[cfg(target_os = "macos")]
+        let _backend = Timer::new(Metric::Backend);
+        let t_encode = t0.map(|_| std::time::Instant::now());
+        let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
+        #[cfg(target_os = "macos")]
+        let texture_writes = if !super::textures::bake::record_sources()
+            || lists.iter().any(|list| list.writes_texture_memory)
+        {
+            super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds)
+        } else {
+            Vec::new()
+        };
+        let submitted = self.backend.submit_passes(
+            queue,
+            &PassSubmission {
+                waits: &gpu_waits,
+                passes: &passes,
+                signals,
+            },
+        );
+        #[cfg(target_os = "macos")]
+        if submitted.is_ok() && !texture_writes.is_empty() && let Some(mark) = self.backend.work_mark() {
+            self.texture_gpu_writes.borrow_mut().submitted(mark, texture_writes);
+        }
+        if let Some(t0) = t0 {
+            let total = t0.elapsed();
+            let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();
+            let prep = total.checked_sub(submit).unwrap_or_default();
+            tracing::info!("{}", submit_timing_line(lists.len(), cmds.len(), prep, submit));
+        }
+        // A refused submission must not lose its bottom-of-pipe value writes: another queue waits
+        // on one of them with no other way to go on, and a lost write is the title's
+        // `Unsignaled CrossQueueBarrier`, which kills it (#80).
+        //
+        // A command buffer that committed carries the refused passes' fills itself: the backend
+        // re-encodes them as a blit pass of the same command buffer, in the GPU's order (after
+        // the passes that ran, before the fence signals), so a queue the fence releases or a
+        // value wait the CPU polls sees the writes only once this submission's earlier GPU passes
+        // have run. Paying them here instead would let a waiting queue go on before those passes
+        // ran, and a GPU fill that did run would then overwrite a newer value the title wrote.
+        //
+        // A submission that never committed lost every pass, and no GPU work of its is in
+        // flight: its fills are paid on the CPU. They still come after the fence values the
+        // submission waited for (#484): while one is not reached, the fills are held and paid by
+        // [`Self::pay_held_fills`] once it is. A later lost submission behind held fills is held
+        // too, so the fills keep their order. Pass `n` is group `n` below.
+        if let Err(f) = &submitted
+            && !f.committed
+        {
+            let mut fills = Vec::new();
+            for group in &groups {
+                let Group::Blit(a, b) = group else { continue };
+                for cmd in &cmds[*a..*b] {
+                    if let Cmd::Fill { dst, len, value } = cmd {
+                        fills.push((*dst, *len, *value));
+                    }
+                }
+            }
+            if !fills.is_empty() {
+                let paid = fills.len();
+                self.held_fills.borrow_mut().push_back(HeldFills {
+                    waits: waits.iter().map(|(f, v)| (Rc::clone(f), *v)).collect(),
+                    fills,
+                });
+                let (_, left) = self.pay_held_fills();
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!("native host pays a lost submission's value writes on the CPU (first time; each after at debug level)");
+                });
+                if left == 0 {
+                    tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
+                } else {
+                    tracing::debug!(
+                        "native host holds {paid} value writes of a submission that never committed until its waits are reached ({left} submissions held): {f}"
+                    );
+                }
+            }
+        }
+        submitted.map_err(|e| e.to_string())
+    }
+
+    /// Pays the held fills of submissions that never committed ([`Self::execute`]) whose waits
+    /// are now reached, oldest first, and stops at the first whose waits are not. Returns how
+    /// many submissions' fills it paid and how many are still held.
+    pub fn pay_held_fills(&self) -> (usize, usize) {
+        let mut held = self.held_fills.borrow_mut();
+        let mut paid = 0;
+        while let Some(front) = held.front() {
+            if !front.waits.iter().all(|(f, v)| self.backend.completed(f) >= *v) {
+                break;
+            }
+            let front = held.pop_front().expect("front exists");
+            for &(dst, len, value) in &front.fills {
+                match self.resolve_or_alias(dst, len as u64) {
+                    Ok((_buffer, ptr)) => {
+                        // SAFETY: the range lies inside title memory mapped now: it resolved.
+                        unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) };
+                        #[cfg(target_os = "macos")]
+                        super::note_texture_write(dst as usize, len);
+                    }
+                    Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
+                }
+            }
+            paid += 1;
+        }
+        if paid > 0 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
+        (paid, held.len())
+    }
+
+    /// Whether fills of a submission that never committed wait for a fence value.
+    pub fn holds_fills(&self) -> bool {
+        !self.held_fills.borrow().is_empty()
+    }
+}
+
+/// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
+#[cfg(target_os = "macos")]
+pub(crate) enum ClearTarget<B: GraphicsBackend> {
+    /// The attachment and the host format a clear writes it in (`None`: not known, a texture
+    /// the title did not describe).
+    Texture(Rc<B::Texture>, Option<Format>),
+    /// Clear through a scratch attachment and blit into this texture.
+    StagedTexture(Rc<B::Texture>, Option<Format>),
+    /// Title address and length.
+    Buffer(u64, usize),
+}
+
+/// The host format of title texture `r`.
+fn info_format(r: usize) -> Option<Format> {
+    texture_info_of(r)?.desc().map(|d| d.format)
+}
+
+/// The title texture a view names (macOS only; the target trace's).
+#[cfg(target_os = "macos")]
+fn texture_info_of(r: usize) -> Option<super::textures::TextureInfo> {
+    // A key that is no live resource object (a placed texture's, a released one) is not read.
+    crate::resource::is_resource(r as crate::object::This).then(|| crate::resource::texture_info(r as crate::object::This)).flatten()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn texture_info_of(_: usize) -> Option<super::textures::TextureInfo> {
+    None
+}
+
+/// The `BAREMETAL_SUBMIT_TIMING=1` line for one `ExecuteCommandLists` (#461): the submission's
+/// CPU time from entry to commit, split into prep (page following and per-command preparation:
+/// translation, descriptor remirror, memory syncs) and encode+commit.
+fn submit_timing_line(
+    lists: usize,
+    cmds: usize,
+    prep: std::time::Duration,
+    submit: std::time::Duration,
+) -> String {
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    format!(
+        "submit timing: lists={lists} cmds={cmds} prep={:.1}ms encode_commit={:.1}ms total={:.1}ms",
+        ms(prep),
+        ms(submit),
+        ms(prep + submit)
+    )
+}
+
+#[test]
+fn submit_timing_line_splits_prep_from_encode_commit() {
+    use std::time::Duration;
+    assert_eq!(
+        submit_timing_line(2, 17, Duration::from_micros(1500), Duration::from_micros(300)),
+        "submit timing: lists=2 cmds=17 prep=1.5ms encode_commit=0.3ms total=1.8ms"
+    );
+    assert_eq!(
+        submit_timing_line(0, 0, Duration::ZERO, Duration::ZERO),
+        "submit timing: lists=0 cmds=0 prep=0.0ms encode_commit=0.0ms total=0.0ms"
+    );
+}
+
+/// The pass trace's note on a table entry's mirror: `:mir=none` when the host never mirrored it,
+/// `:mir=stale` when it mirrored another record than title memory holds now, nothing when they
+/// agree or title memory cannot be read.
+#[cfg(any(test, target_os = "macos"))]
+fn mirror_note(mirrored: Option<[u8; 12]>, now: Option<[u8; 12]>) -> Option<&'static str> {
+    match (mirrored, now?) {
+        (None, _) => Some(":mir=none"),
+        (Some(m), n) if m != n => Some(":mir=stale"),
+        _ => None,
+    }
+}
+
+
+/// Entries of a dispatch's tables the pass trace lists at most (`compute_pass_limits`).
+#[cfg(any(test, target_os = "macos"))]
+pub(super) const PASS_TABLE_CAP: usize = 4096;
+/// Entries of a dispatch's tables past which the pass trace lists only views the shader can write.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) const PASS_READS_LISTED: usize = 24;
+
+/// What the pass trace lists of a dispatch's tables: every entry its shader declares
+/// (`Binding::table_entries`), up to `PASS_TABLE_CAP` a table. Empty without a binding, which
+/// lists 24 of each table as before (`listed_entries`).
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn compute_pass_limits(binding: Option<&Binding>) -> Vec<(u8, usize)> {
+    binding.map(|b| b.table_entries.iter().map(|&(s, n)| (s, n.min(PASS_TABLE_CAP))).collect()).unwrap_or_default()
+}
+
+/// How many entries of the table at root `slot` the pass trace lists: the most `limits` gives that
+/// slot, none for a slot it does not name, 24 when it names none.
+#[cfg(any(test, target_os = "macos"))]
+fn listed_entries(limits: &[(u8, usize)], slot: usize) -> usize {
+    limits.iter().filter(|(s, _)| *s as usize == slot).map(|(_, n)| *n).max().unwrap_or(if limits.is_empty() { 24 } else { 0 })
+}
+
+/// Whether the pass trace lists entry `k` when the shader only reads it: below `reads_past`.
+#[cfg(any(test, target_os = "macos"))]
+fn listed_read(k: u64, reads_past: usize) -> bool {
+    k < reads_past as u64
+}
+
+#[cfg(test)]
+#[test]
+fn a_dispatch_lists_every_table_entry_its_shader_declares_and_only_writes_past_24() {
+    // Before, a dispatch listed 24 entries of each table: a view at entry 81 never showed.
+    let b = Binding { table_entries: vec![(0, 179), (1, 9), (2, 1 << 20)], ..Binding::default() };
+    let limits = compute_pass_limits(Some(&b));
+    assert_eq!(listed_entries(&limits, 0), 179);
+    assert_eq!(listed_entries(&limits, 1), 9);
+    assert_eq!(listed_entries(&limits, 2), PASS_TABLE_CAP, "an unbounded range is capped, so the window does not stall");
+    assert_eq!(listed_entries(&limits, 3), 0, "a table the shader declares nothing of");
+    assert_eq!(listed_entries(&compute_pass_limits(None), 0), 24);
+    assert!(listed_read(23, PASS_READS_LISTED));
+    assert!(!listed_read(24, PASS_READS_LISTED), "past 24 only views the shader can write");
+    assert!(listed_read(1 << 30, usize::MAX), "draws list reads as far as their limits go");
+}
+
+/// Whether the pass trace notes the mirror of entry `k` of the table at root `slot`: only entries
+/// a submission mirrors (`NativeHost::table_span`, at least `floor`) are.
+#[cfg(any(test, target_os = "macos"))]
+fn mirror_noted(k: u64, slot: usize, binding: Option<&Binding>, floor: usize) -> bool {
+    k < table_check_count(slot, binding, floor) as u64
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_note_covers_only_the_entries_a_submission_mirrors() {
+    assert!(mirror_noted(15, 0, None, 16));
+    assert!(!mirror_noted(16, 0, None, 16), "a dispatch's entries 16..23 are listed but never mirrored");
+    let b = Binding { table_entries: vec![(1, 20)], ..Binding::default() };
+    assert!(mirror_noted(19, 1, Some(&b), 16));
+    assert!(!mirror_noted(20, 1, Some(&b), 16));
+    assert!(!mirror_noted(16, 0, Some(&b), 16), "another slot's range does not widen this one");
+}
+
+#[cfg(test)]
+#[test]
+fn a_mirror_note_names_entries_never_mirrored_or_mirrored_from_another_record() {
+    let (a, b) = ([1u8; 12], [2u8; 12]);
+    assert_eq!(mirror_note(None, Some(a)), Some(":mir=none"));
+    assert_eq!(mirror_note(Some(a), Some(b)), Some(":mir=stale"));
+    assert_eq!(mirror_note(Some(a), Some(a)), None);
+    assert_eq!(mirror_note(Some(a), None), None);
+}
+
+/// The pass trace's name for a shader-resource view the host has no texture for: a buffer the host
+/// knows (`<key>:buf`), a null resource with its view description's format and dimension
+/// (`null:f<format>:dim<dimension>`, read as zeros), or anything else (`<key>:untracked`).
+#[cfg(any(test, target_os = "macos"))]
+fn untextured_srv(r: usize, buffer: bool, desc: Option<[u32; 10]>) -> String {
+    match (r, desc) {
+        (0, Some(d)) => format!("null:f{}:dim{}", d[0], d[1]),
+        (0, None) => "null".into(),
+        _ if buffer => format!("{r:#x}:buf"),
+        _ => format!("{r:#x}:untracked"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn compatible_placed_srv_survives_until_its_replacement_is_registered() {
+    let mut host = NativeHost::new(baremetal_metal::metal::Metal::new().unwrap());
+    host.keep_placed_srv = true;
+    let mut slot = [0u32; 8];
+    let at = slot.as_mut_ptr() as u64;
+    let heap = host.heap(HeapKind::Resource, at, 1).unwrap();
+    let mut words = [0u32; 14];
+    (words[0], words[8]) = (3, 28);
+    let view = |address: u64, unordered| {
+        let mut words = words;
+        words[1] = address as u32;
+        let mut d = [0u32; 16];
+        (d[0], d[1], d[5], d[10], d[11]) = (28, 4, 1, address as u32, (address >> 32) as u32);
+        if unordered {
+            crate::descriptor::create_placed_uav(std::ptr::null(), &words, &d, at);
+        } else {
+            crate::descriptor::create_placed_srv(std::ptr::null(), &words, &d, at);
+        }
+        super::textures::placed_key(address, &words)
+    };
+    let texture = Rc::new(host.backend.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap());
+    let old = view(0x40_0000, false);
+    host.register_texture(old, &texture);
+    assert!(host.mirror(at).unwrap());
+    let next = view(0x50_0000, false);
+    host.register_texture(next, &texture);
+    host.evict_texture(next);
+    assert!(!host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), Some(old));
+    assert_eq!(host.take_wanted(), [next]);
+
+    // An unordered view cannot keep a read-only view in the slot.
+    view(0x50_0000, true);
+    assert!(!host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), None);
+    view(0x50_0000, false);
+    host.register_texture(next, &texture);
+    assert!(host.mirror(at).unwrap());
+    assert_eq!(heap.shown(0), Some(next));
+}
+
+#[test]
+fn the_pass_trace_names_views_without_a_texture_by_kind() {
+    assert_eq!(untextured_srv(0, false, Some([34, 4, 0, 0, 0, 0, 0, 0, 0, 0])), "null:f34:dim4");
+    assert_eq!(untextured_srv(0, false, None), "null");
+    assert_eq!(untextured_srv(0x1000, true, None), "0x1000:buf");
+    assert_eq!(untextured_srv(0x1000, false, None), "0x1000:untracked");
+}
+
+#[cfg(target_os = "macos")]
+fn placed_info_of(address: u64, res: &[u32; 14]) -> Option<super::textures::TextureInfo> {
+    crate::resource::placed_info(address, res)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn placed_info_of(_: u64, _: &[u32; 14]) -> Option<super::textures::TextureInfo> {
+    None
+}
+
+/// Entries of a bound table at root `slot` to check for plain-store updates at submission:
+/// at least `floor`, extended to cover any higher table entry declared or read by the bound
+/// shader(s).
+/// `BAREMETAL_TRACE_HEAP_SET=<frames>`: report what the heaps keep resident that no bound table has
+/// named for that many frames (diagnostics; [`NativeHost::heap_set_report`]).
+pub(crate) fn heap_set_trace() -> Option<u32> {
+    static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("BAREMETAL_TRACE_HEAP_SET").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
+}
+
+/// The entries of the table at root `slot` the shader's metadata declares (its own or its pixel
+/// stage's, the larger), if it declares that table at all.
+fn table_declared_count(slot: usize, binding: Option<&Binding>) -> Option<usize> {
+    let slot = u8::try_from(slot).ok()?;
+    let b = binding?;
+    std::iter::once(b)
+        .chain(b.ps.as_deref())
+        .flat_map(|b| b.table_entries.iter())
+        .filter(|&&(s, _)| s == slot)
+        .map(|&(_, n)| n)
+        .max()
+}
+
+fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> usize {
+    let mut count = floor;
+    let Ok(slot) = u8::try_from(slot) else {
+        return count;
+    };
+    let mut scan = |b: &Binding| {
+        for &(s, n) in &b.table_entries {
+            if s == slot {
+                count = count.max(n);
+            }
+        }
+    };
+    if let Some(b) = binding {
+        scan(b);
+        if let Some(ps) = &b.ps {
+            scan(ps);
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_check_count_uses_shader_metadata_above_default() {
+        assert_eq!(table_check_count(0, None, 16), 16);
+        let vs = Binding {
+            table_entries: vec![(0, 4), (2, 24)],
+            ps: Some(std::sync::Arc::new(Binding {
+                table_entries: vec![(2, 30), (3, 19)],
+                ..Binding::default()
+            })),
+            ..Binding::default()
+        };
+        assert_eq!(table_check_count(0, Some(&vs), 16), 16);
+        assert_eq!(table_check_count(1, Some(&vs), 16), 16);
+        assert_eq!(table_check_count(2, Some(&vs), 16), 30);
+        assert_eq!(table_check_count(3, Some(&vs), 16), 19);
+    }
+
+    /// The mappings are read from the pool table once per generation, not at every root view.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_mapping_list_is_read_again_only_when_the_pool_table_changes() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0);
+        let (g, a) = h.mapping_list();
+        let (_, b) = h.mapping_list();
+        assert!(Rc::ptr_eq(&a, &b));
+        h.memory().mapped(0x7001_0000, 0x1_0000, &pool, 0x1_0000);
+        let (g2, c) = h.mapping_list();
+        assert!(g2 != g && c.len() == 2);
+    }
+
+    #[test]
+    fn root_view_looks_up_pool_table_without_rebuilding_mapping_list() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+
+        let (view, offset) = h.root_view(&heap, 0x7000_0180);
+        assert_eq!((view, offset), (addr::pair_index(8, 1), 0x2180));
+        assert!(h.maps.borrow().is_none(), "root_view should not snapshot all mappings");
+
+        // Streaming maps another tile and bumps generation; root_view still avoids mapping_list().
+        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x4000);
+        assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
+        assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
+        assert!(h.maps.borrow().is_none());
+    }
+
+    /// The user-data block is written in place, word for word what the scratch-vector form gave,
+    /// and a root view's SRV, UAV and offset dwords share one pair lookup.
+    #[test]
+    fn translated_args_write_user_data_in_place_with_one_lookup_per_root_view() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+        use baremetal_shader::RootType;
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+        let root = vec![Some(Root::View(0x7000_0180)), Some(Root::Constants(vec![7, 8]))];
+        let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
+        let b = Binding {
+            dwords: 9,
+            user_data: vec![
+                ud(0, 1, RootType::Constants, 1),
+                ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
+                ud(2, 0, RootType::Descriptor, ROOT_UAV_VIEW),
+                ud(3, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+                ud(4, QUAD_SAMPLE_MASK, RootType::Constants, 0),
+                ud(5, 0, RootType::Descriptor, 0),
+                ud(6, 0, RootType::Descriptor, 1),
+                ud(7, DISPATCH_THREADS, RootType::Constants, 1),
+                ud(8, baremetal_shader::emit::FRAME_SECONDS, RootType::Constants, 0),
+            ],
+            ..Binding::default()
+        };
+        let mut p = Prep {
+            root: RootArgs::default(),
+            ps_root: None,
+            bufs: vec![],
+            vertex: vec![],
+            index: None,
+            blit: vec![],
+            indirect: None,
+            count: None,
+            heap: None,
+            heap_all_stages: 0,
+            heap_all_buffer_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (0, 0),
+            heap_ranges_complete: true,
+        };
+        ROOT_VIEWS.with(|n| n.set(0));
+        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
+        assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
+        let view = addr::pair_index(8, 1);
+        let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5, super::super::exposure::step_bits()]);
+        assert_eq!(p.root.0, want.0);
+
+        use super::super::recorded_root::{Input, Replay, Stage};
+        let stage = Stage::capture(
+            b.dwords,
+            &b.user_data,
+            &|slot| root.get(usize::from(slot))?.as_ref().map(Input::from_root),
+            [4, 5, 6],
+            Some(0b1010),
+        )
+        .unwrap();
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x5000);
+        p.root = RootArgs::default();
+        ROOT_VIEWS.with(|n| n.set(0));
+        h.translated_args(
+            &root,
+            &b,
+            Some(&heap),
+            [4, 5, 6],
+            Some(0b1010),
+            &mut p,
+            Replay::Recorded(&stage),
+        )
+        .unwrap();
+        assert_eq!(ROOT_VIEWS.with(Cell::get), 1);
+        let mut want = want;
+        want.set_dword(0, 3, 0x5180);
+        assert_eq!(p.root.0, want.0);
+    }
+
+    /// `BAREMETAL_ARGS_MEMO`: a second command binding the same root view reuses what the first
+    /// resolved; another address, or a change of the pool table, resolves again.
+    #[test]
+    fn args_memo_reuses_a_root_view_until_its_inputs_change() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        use baremetal_shader::emit::{ROOT_SRV_VIEW, UserData};
+        use baremetal_shader::RootType;
+        let mut h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        h.args_memo_on = true;
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let pool = PoolInfo { id: 1, base: mem.as_ptr() as usize, len: mem.len(), memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+        let b = Binding {
+            dwords: 4,
+            user_data: vec![UserData { index: 0, slot: 0, root: RootType::Descriptor, dword: ROOT_SRV_VIEW }],
+            views: vec![(0, super::super::list::View::Cbv)],
+            ..Binding::default()
+        };
+        let run = |a: u64| {
+            let mut p = Prep {
+                root: RootArgs::default(),
+                ps_root: None,
+                bufs: vec![],
+                vertex: vec![],
+                index: None,
+                blit: vec![],
+                indirect: None,
+                count: None,
+                heap: None,
+                heap_all_stages: 0,
+                heap_all_buffer_stages: 0,
+                heap_all_writes: false,
+                heap_ranges: (0, 0),
+                heap_ranges_complete: true,
+            };
+            ROOT_VIEWS.with(|n| n.set(0));
+            h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], None, &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
+            (ROOT_VIEWS.with(Cell::get), p.root.0.clone())
+        };
+        let (first, args) = run(0x7000_0180);
+        assert_eq!(first, 1);
+        assert_eq!(run(0x7000_0180), (0, args.clone()), "the same root view is not looked up again");
+        assert_eq!(run(0x7000_0240).0, 1, "another address is");
+        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
+        assert_eq!(run(0x7000_0180), (1, args), "a change of the pool table is looked up again");
+    }
+
+    #[test]
+    fn a_pool_view_resolves_without_rebuilding_the_mapping_list() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let mem = vec![0u8; 0x2_0000].into_boxed_slice();
+        let base = mem.as_ptr() as usize;
+        let pool = PoolInfo { id: 1, base, len: mem.len(), memory_entry: None };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+
+        let (_, ptr, _) = h.resolve_pool_followed(0x7000_0180, 16).unwrap().expect("mapped");
+        assert_eq!(ptr as usize, base + 0x2180);
+        assert!(h.maps.borrow().is_none(), "a resolve should not snapshot all mappings");
+
+        // Streaming maps another range and changes the generation: the next resolve finds it,
+        // still without a snapshot, and an address in neither range resolves to nothing.
+        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
+        let (_, ptr, _) = h.resolve_pool_followed(0x7002_0040, 16).unwrap().expect("mapped");
+        assert_eq!(ptr as usize, base + 0x1_0040);
+        assert!(h.resolve_pool_followed(0x7001_5000, 16).unwrap().is_none());
+        // A view running past its mapping goes to the multi-mapping resolver.
+        assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
+        assert!(h.maps.borrow().is_none());
+    }
+
+    #[test]
+    fn resources_named_from_coalesces_overlapping_and_adjacent_tables() {
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let mut slots = [0u64; 8 * 4];
+        let base = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, base, 8).unwrap();
+        let mut keys = Vec::new();
+        for slot in [1usize, 3, 6] {
+            let addr = 0x7000_0000u64 + (slot as u64) * 0x1000;
+            let res = [2u32, 0, 0, 0, 32, 0, 32, 1, 0, 0, 0, 0, 28, 0];
+            let mut desc = [0u32; 16];
+            desc[0] = 28;
+            desc[1] = 4;
+            desc[10] = addr as u32;
+            desc[11] = (addr >> 32) as u32;
+            crate::descriptor::record(base + slot as u64 * 32, crate::descriptor::View::Placed(false, res, desc));
+            keys.push(super::super::textures::placed_key(addr, &res));
+        }
+        let heaps = [heap];
+        let merged = h.resources_named_from(
+            &heaps,
+            vec![(0, 2, 5), (0, 0, 3), (0, 6, 8), (0, 5, 6), (0, 1, 4)],
+        );
+        assert_eq!(merged.len(), keys.len());
+        for k in keys {
+            assert!(merged.contains(&k));
+        }
+    }
+
+    #[test]
+    fn refresh_spans_batches_and_skips_still_unmapped_entries() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        let h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        let mem = vec![0u8; 0x1_0000];
+        let other_mem = vec![0u8; 0x8000];
+        let pool_a = PoolInfo {
+            id: 94_001,
+            base: mem.as_ptr() as usize,
+            len: mem.len(),
+            memory_entry: None,
+        };
+        let pool_b = PoolInfo {
+            id: 94_002,
+            base: other_mem.as_ptr() as usize,
+            len: other_mem.len(),
+            memory_entry: None,
+        };
+        h.memory().pool_created(&pool_a);
+        h.memory().pool_created(&pool_b);
+
+        let mut raw_heap = vec![[0u32; 8]; 16];
+        let base = raw_heap.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, base, 16).unwrap();
+
+        let target_addr = 0x7100_0000u64;
+        for i in 0..8usize {
+            let va = target_addr + (i as u64) * 256;
+            crate::descriptor::record(
+                base + (i as u64) * 32,
+                crate::descriptor::View::Constant(va, 128),
+            );
+            assert!(h.mirror(base + (i as u64) * 32).is_err());
+        }
+        assert_eq!(heap.unmapped.borrow().len(), 8);
+        let writes_before = h.backend.writes.get();
+
+        // Map a different sub-range in the SAME 64 KiB page (`0x7100_8000..0x7101_0000`):
+        // `touched` triggers for the 64 KiB page, yet `0x7100_0000..` is still unmapped, so
+        // `refresh_spans` skips redundant null rewrites.
+        h.memory().mapped(0x7100_8000, other_mem.len(), &pool_b, 0);
+        h.refresh_spans();
+        assert_eq!(heap.unmapped.borrow().len(), 8);
+        assert_eq!(h.backend.writes.get(), writes_before);
+
+        // Now map `0x7100_0000`: all 8 entries resolve in one batched `VIEWS` + `PoolTable` pass.
+        h.memory().mapped(target_addr as usize, mem.len(), &pool_a, 0);
+        h.refresh_spans();
+        assert_eq!(heap.unmapped.borrow().len(), 0);
+        assert!(h.backend.writes.get() >= writes_before + 8);
+        drop(mem);
+        drop(other_mem);
+    }
+
+    #[test]
+    fn root_pair_pushes_single_slot_and_preserves_ro_ranges_with_texture_unbounded() {
+        let h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 16).unwrap();
+        let make_prep = |idx: u32| {
+            let mut root_bytes = vec![0u8; 8];
+            root_bytes[0..4].copy_from_slice(&idx.to_le_bytes());
+            Prep {
+                root: RootArgs(root_bytes),
+                ps_root: None,
+                bufs: vec![],
+                vertex: vec![],
+                index: None,
+                blit: vec![],
+                indirect: None,
+                count: None,
+                heap: Some(heap.clone()),
+                heap_all_stages: 0,
+                heap_all_buffer_stages: 0,
+                heap_all_writes: false,
+                heap_ranges: (0, 0),
+                heap_ranges_complete: true,
+            }
+        };
+        let stage = StageHeapAccess {
+            unbounded: true,
+            unbounded_buffers: false,
+            unbounded_writes: false,
+            bounded: vec![
+                StageHeapElem::RootPair { dword: 0, writes: true },
+                StageHeapElem::Fixed { index: 2, writes: false },
+            ],
+        };
+        let mut p = make_prep(7);
+        let mut ranges = Vec::new();
+        push_stage_heap_ranges(&stage, false, &[], Some(&heap), &mut p, 0, &mut ranges);
+        assert!(p.heap_ranges_complete);
+        assert_eq!(p.heap_all_stages, STAGE_FIRST);
+        assert_eq!(p.heap_all_buffer_stages, 0);
+        assert!(!p.heap_all_writes);
+        assert_eq!(
+            ranges,
+            vec![
+                HeapRange { start: 7, end: 8, writes: true, fragment: false, pool_pairs: false },
+                HeapRange { start: 2, end: 3, writes: false, fragment: false, pool_pairs: false },
+            ]
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "mirror_tests.rs"]
+pub(super) mod mirror_tests;

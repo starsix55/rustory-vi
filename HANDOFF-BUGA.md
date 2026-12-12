@@ -1533,6 +1533,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (hook only replaces MRT0 channels - extend hook to Color(1)),
   OR AIR audit of v91/v137 chains (@0cdc-0e78, @41f8).
 
+## Addendum 2026-12-11 (later 55): MRT1 peek extended but overwritten; rig coherence is the blocker
+
+- TEMP peek hook extended to MRT1 (slot0 -> Color(1) store, after
+  colour-debug match; first attempt inside match arm was overridden
+  by floats cache - build error E0499 fixed by computing peek
+  before elements() borrow). bufcap67 peek v122@5628: MRT1
+  (0x847cfa0000) dumps show NO peeked texels (midfrac ~0) - later
+  passes (1dc0/524e) overwrite MRT1 after 7bff63 in sampled frames,
+  same as MRT0 (id dump ev130: zero 7bff63-coloured MRT0 texels).
+  7bff63's detail must act via an interleaved consumer or its
+  writes land where/when later passes don't overwrite (per-tile).
+- Rig (bufcap65 feeds): params sane, exports zero, MRT1 const 1.
+  Feeds are mixed-frame (latest-per-slot across attempts/events);
+  coherent single-event feeds needed for a trustworthy diff.
+- Definitive remaining routes: (1) coherent rig replay (capture
+  ONE dump event with all feeds, rig reads that event only);
+  (2) AIR audit of v91/v137 chains (@0cdc-0e78, @41f8 spans);
+  (3) in-game peek via TRACE_FLOW_SNAP-style GPU copies (race-free
+  but stats-only today; extend to ppm dump).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
