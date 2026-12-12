@@ -2171,6 +2171,47 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   dims (scan_bytes candidate indices lack kind pairing),
   loop-body value audit continues, face verdict capture.
 
+## Addendum 2026-12-12 (85): multi-kind handles fixed; slot72 was never the loop texture
+
+- analyze_dxil (list.rs): HeapHandle.kind (u8, last-wins)
+  replaced by kinds (u16 bitmask, |= 1<<kind per annotate).
+  loaded_textures and texture_dims now emit every annotated
+  kind 1..=9. One descriptor can legitimately be read at
+  more than one dimension; old code silently dropped all
+  but the last kind. General correctness fix, in tree
+  uncommitted with the rest.
+- Effect on 7bff63: none observable. bug_a_dims_probe
+  re-run after trace cleanup: still 34 dims entries,
+  identical list (only kind4 entries are (0,139) and
+  (1,10)). Texture/dims consumers: 115 passed, 1 ignored.
+- Why no effect - SP3 reaching-descriptor audit: the whole
+  shader has exactly three dim3D ops. 1b10/1c50 (loads,
+  s[64:71]) are reached from 1ae4: s_load_dwordx8 s[64:71]
+  from the ROOT pair s[10:11]+0x140, with no s[64:71] write
+  in between - not a heap (s[8:9]) entry at all, so no
+  static handle exists for them to convert. 486c (sample,
+  s[72:79]) is reached from 47d0 heap+0x1160 = entry139 =
+  (0,139) fmt34, already Tex3d. Entry160 (13f0 heap+0x1400)
+  is used only at 1400 dim2D a16; its handle930 kinds=0x4
+  (kind2 only) is correct, not a lost kind4. No heap load
+  at byte 0x900 (entry72) exists anywhere in the SP3.
+  Register reuse (s[64:71] overwritten 9x) caused the
+  earlier confusion.
+- Correction: (1,10) is the fmt42 107x60x13 cluster texture,
+  already Tex3d (addendum 80). Slot72 (fmt10 Tex2dArray7)
+  is NOT read by 7bff63's loop loads - slot72-as-loop-
+  texture theory is dead for this shader. Dim conversion
+  (addenda 80/83) therefore cannot be the loop's fix via
+  static handles; the loop binds whatever descriptor the
+  title puts in the root slot at +0x140.
+- Next: capture the actual root descriptor at +0x140 in
+  game (what texture/format the loop 3D loads really read);
+  dynamic light-buffer handles (addenda 82/84); loop-body
+  value audit @1ce4+ continues. TEMP traces from this
+  segment (ANNOTATE4/KIND4RESOLVE/HANDLE160) removed,
+  BAREMETAL_DIM_DEBUG in list.rs = 0 hits. bug_a_probe.rs
+  DXIL-dump write remains (delete with rig cleanup).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
