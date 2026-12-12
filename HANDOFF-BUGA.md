@@ -2153,6 +2153,24 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
 - Still unlearned: resources only ever read dynamically
   (bake scan_bytes attribution) - next if rim persists.
 
+## Addendum 2026-12-12 (84): dynamic-descriptor loop synthetic passes
+
+- probe_dyn_descriptor_loop_on_metal_gpu (shader_tests,
+  kept): scalar loop loading descriptor index from a buffer
+  each iteration (s_buffer_load -> <<5 -> s_load_dwordx8 ->
+  image_load, x4 iters): all 32 lanes exact. Translator
+  dynamic-descriptor mechanism verified.
+- cube sampling already covered (shader_tests ~3820 cube
+  synthetic); fma_mix covered (semantics_tests + probes
+  D/G with SGPR operands like loop body).
+- shader_tests suite: 40 pass, 3 fail - all 3 are prior
+  uncommitted TEMP probes (probe_bug_ab_on_metal_gpu,
+  probe_rt_real_shaders, probe_suspect_instructions_on_
+  metal_gpu; absent at HEAD, pre-existing dirty-tree).
+- Next: bake runtime attribution for dynamic handles'
+  dims (scan_bytes candidate indices lack kind pairing),
+  loop-body value audit continues, face verdict capture.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
