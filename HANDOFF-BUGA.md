@@ -1616,6 +1616,30 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   DPP wave-reduction test (min/max across 32 lanes via quad
   perms + permlane + readlane) in wave32 PS/CS.
 
+## Addendum 2026-12-11 (later 59): CONFIRMED translator bug - SGPR-cond cndmask selects wrong side
+
+- New failing synthetic `wave32_cndmask_saved_exec_cond_on_metal_gpu`
+  (native32_tests.rs): cmp lane17 -> s_or_saveexec_b32 s12 -> 
+  v_cndmask_b32 v1, 222, v1, s12. Expected lane17=222 (saved exec
+  bit set... note s12=OLD exec=all lanes -> all 222 by hardware
+  semantics); got ALL 111. DXIL folds select to constant false
+  (AIR single store 111). Encoding verified identical form to
+  game code (0xd501xxxx VOP3, cond SGPR*4+2; real @1b60 0xd50100be).
+- Likely sites: structure.rs sop() saveexec dst registration
+  (2705-2715: dst=(d,saved=exec)), mask() lookup (2411+),
+  mask_or_other (872), lower.rs cndmask cond (13437-13453,
+  boolean()). Entry exec defaults TRUE (2402-2406) yet saved
+  mask resolves FALSE. Existing cndmask SGPR-cond tests
+  (lower.rs:23906ff) are refusal-only, never executed.
+- This idiom is in 7bff63 @1b60 (v190=cndmask(-1,v3,s25) after
+  or_saveexec @1b5c) and 1dc0/524e heads - prime Bug A suspect:
+  wrong select -> wrong tile-range/detail lanes -> rim.
+- Next: debug structure mask for saveexec dst (unit test on
+  structure() output for the synthetic program: expect
+  masks[s12def]==TRUE), fix registration, re-run synthetic
+  (must pass), then game screenshot verify (bufcap59 baseline
+  compare: phone/fence/women frames).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
