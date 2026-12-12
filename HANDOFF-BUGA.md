@@ -2650,6 +2650,52 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
 - Remaining optional proof only: same-scene sunset
   close-up for the rim (addendum 97 caveat).
 
+## Addendum 2026-12-12 (101): M0 audit + picture scorer + GDS test (#208) + profiles
+
+- Audit of ROADMAP M0 items against the tree:
+  DONE already: #21 (write_dump create_dir_all),
+  #540 (hdr_target_bpp/decode_hdr in target dump),
+  #524 (BAREMETAL_MSC_COMPAT + --mute audio switch;
+  compat feature itself committed in 5d4be488),
+  #539 (run-summary fatal-signal lines + self-test),
+  #513 (typed switch registry in baremetal-core),
+  #563 (CI jobs carry the three required names in
+  .github/workflows/ci-macos.yml; ruleset side is
+  GitHub settings, not repo-controllable),
+  #561 (only the 5 canonical skip_or_fail sites remain),
+  #411 (cargo test --workspace --locked --no-run exit 0
+  on this tree), nightly-gpu.sh exists + dry-runs clean
+  (3-green-nights exit criterion needs the team Mac cron).
+  OPEN: #148 (flaky local tests, undiagnosed), #492
+  (XMM0 clobber - no mentions in tree, untouched),
+  #297 (split-LDS differential fuzzer - handling exists
+  in lower, no fuzzer harness found), scripted camera
+  path beyond key presses (#282 partial via BAREMETAL_KEYS).
+- #208 DONE this session: ds_access_with_gds_bit_is_refused
+  in gfx_refusal_tests.rs (GDS-bit ds_read refused by
+  name; same read without bit translates). Note: a DEAD
+  gds read (result unused) is eliminated before lowering
+  and does not refuse - caught while writing the test.
+- Picture scorer: tools/macos/picture-score.py (SSIM
+  Wang 11x11 Gaussian + MAE, optional skin-mask mode).
+  Verified: self=1.000000/0.000, unrelated frame
+  SSIM 0.320/MAE 76.8, masked self=1.0.
+- Bench profiles created at ~/leonida-local/bench-
+  profiles/ (outside repo): house (current save copy +
+  35/100 Enter keys - the Nov baseline recipe) and
+  prologue (storage only, no saves - validated: boots
+  to title/loading art and presents, bufcap115).
+  Character close-up scene = house data with default
+  key spam; close-up lands ~134s in the attract
+  timeline (bufcap114 t72_134) - score with
+  picture-score.py --mask skin against a reference
+  frame kept outside the repo.
+- Baseline row from bench-local appended to
+  docs/status.md (committed d0aa9a54): 4.9 fps median,
+  world 213.5s, colder/slower than Dec-10 warm section.
+- Removed dead force_val helper in lower/paired.rs
+  (left over from the vforce removal).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

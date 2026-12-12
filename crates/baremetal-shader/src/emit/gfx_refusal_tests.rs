@@ -4168,6 +4168,25 @@ const NEIGHBOUR_LDS: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// #208: a DS access with the GDS bit set (global data share, not local data
+/// share) is refused by name (`lower`'s `Ds` handling returns `Err("GDS")`
+/// before any LDS lowering); the same read without the bit translates.
+/// Encodings assembled with `llvm-mc -mcpu=gfx1030`: `ds_read_b32 v1, v0 gds`
+/// is `D8DA0000 01000000` (bit 17 of the first word is `Fields::Ds.gds`).
+#[test]
+fn ds_access_with_gds_bit_is_refused() {
+    // ds_read_b32 v1, v0 gds; s_waitcnt; global_store_dword v0, v1 (live result).
+    let gds = &[0xD8DA_0000, 0x0100_0000, 0xBF8C_C07F, 0xDC70_8000, 0x0002_0100, 0xBF81_0000];
+    let err = emit_wave64_cs(gds, 32, true).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == "GDS"),
+        "{err:?}"
+    );
+    let mut plain = gds.to_vec();
+    plain[0] &= !(1 << 17);
+    emit_wave64_cs(&plain, 32, true).unwrap();
+}
+
 /// `BAREMETAL_SHADER_OPT` bit 8192 (#745, B3.3): for a wave64 group of one console wave with LDS
 /// and no atomic, the translation is lockstep's where that writes fewer group barriers, else the
 /// fast path's as before.

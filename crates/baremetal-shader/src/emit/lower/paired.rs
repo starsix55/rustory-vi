@@ -41,14 +41,6 @@ pub(super) struct Twin {
 }
 
 impl Lower<'_> {
-    /// TEMP Bug A probe: overwrite a value in both lanes' maps (paired mode).
-    pub(super) fn force_val(&mut self, wv: Value, cv: Val) {
-        self.vals.insert(wv, cv);
-        if let Some(t) = self.twin.as_deref_mut() {
-            t.vals.insert(wv, cv);
-        }
-    }
-
     /// Makes the other console lane of the thread the one being lowered.
     pub(super) fn swap_lanes(&mut self) {
         let Some(t) = self.twin.as_deref_mut() else {
