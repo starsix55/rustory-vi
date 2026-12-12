@@ -63,6 +63,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("crates/baremetal-metal/tests/fixtures/water_minmax_fill.dxil", "compiled from water_minmax_fill.hlsl"),
     // shortcut: one source file over the size limit, until it is split into modules.
     ("crates/baremetal-shader/src/emit/lower.rs", "hand-written translator source, over the size limit"),
+    ("tools/macos/picture-score.py", "bench picture scorer (SSIM/MAE over frame dumps); reads images, contains no game data"),
     ("tools/swizzle/gen_xor_tables.py", "script that generates the swizzle tables"),
     ("tools/swizzle/xor_reference.py", "reference model for the swizzle tests"),
 ];
@@ -161,10 +162,12 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
         tracked.dedup();
         return Ok(tracked);
     }
-    // Not a git repository: walk everything except build output.
+    // Not a git repository: walk everything except build output and the
+    // local run-log directory (`/runs/` in .gitignore; git-less fallbacks
+    // must not report run logs as committed assets).
     Ok(walkdir::WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| !matches!(e.file_name().to_str(), Some("target" | ".git")))
+        .filter_entry(|e| !matches!(e.file_name().to_str(), Some("target" | ".git" | "runs")))
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
