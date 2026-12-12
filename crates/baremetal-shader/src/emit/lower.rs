@@ -1067,7 +1067,6 @@ struct Lower<'a> {
     split_inputs: Map<(usize, u8), usize>,
     /// Debug (`BAREMETAL_DEBUG_VS_POS`): the last two-dword raw vertex fetch, as floats.
     debug_pos: Option<(V, V)>,
-    debug_peek: [Option<V>; 4],
     /// Rectangle list: which stored corner holds the right angle, `(block, at v0, at v2)`
     /// (neither: v1), picked from the first two-channel float fetch (the position).
     rect_corner: Option<(usize, V, V)>,
@@ -1209,14 +1208,6 @@ pub(crate) fn debug_id_colour(code: &[u8]) -> [u8; 3] {
     let h = code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
     let [r, g, b, _] = h.to_le_bytes();
     [r, g, b]
-}
-
-fn debug_ps_matches(code_len: usize, dbg: &str) -> bool {
-    let target = dbg
-        .split(';')
-        .find_map(|c| c.strip_prefix("len=").and_then(|s| s.parse::<usize>().ok()))
-        .unwrap_or(27456);
-    code_len == target
 }
 
 /// Whether a compute program reads other lanes or lane masks as numbers, so its lanes are the
@@ -2045,7 +2036,6 @@ impl<'a> Lower<'a> {
             mode16: Some(0),
             split_inputs: Map::default(),
             debug_pos: None,
-            debug_peek: [None; 4],
             rect_corner: None,
             loaded_inputs: Map::default(),
             rect_pass: None,
@@ -3269,62 +3259,6 @@ impl<'a> Lower<'a> {
                 self.reading_exec = None;
                 self.narrowed_exec = false;
                 lowered?;
-                if let Ok(dbg) = std::env::var("BAREMETAL_DEBUG_PS")
-                    && debug_ps_matches(self.x.native.code.len(), &dbg)
-                {
-                    let inst = &p.blocks[b].insts[i];
-                    for clause in dbg.split(';') {
-                        if let Some(spec) = clause.strip_prefix("vforce:") {
-                            // TEMP Bug A probe: vforce:<offhex>:v<reg>=<bitshex>
-                            if let Some((a, b)) = spec.split_once(':')
-                                && let Some((reg_s, val_s)) = b.split_once('=')
-                                && u32::from_str_radix(a, 16).ok().map(|x| x as usize) == Some(inst.machine.offset)
-                                && let Some(reg) = reg_s.strip_prefix('v').and_then(|n| n.parse::<u8>().ok()).map(Reg::V)
-                                    .or_else(|| reg_s.strip_prefix('s').and_then(|n| n.parse::<u8>().ok()).map(Reg::S))
-                                && let Ok(bits) = u32::from_str_radix(val_s, 16)
-                                && let Some(wv) = inst.write(reg)
-                            {
-                                eprintln!("D68F_VFORCE {a} {reg_s}={val_s}");
-                                let cv = Val::I32(self.s.m.i32(bits));
-                                self.force_val(wv, cv);
-                            }
-                        } else if let Some(spec) = clause.strip_prefix("peek:") {
-                            for item in spec.split(',') {
-                                let parts: Vec<&str> = item.split(':').collect();
-                                if parts.len() >= 3
-                                    && let Some((slots_s, rw)) = parts[0].split_once('@')
-                                    && let Ok(tgt_off) = u32::from_str_radix(parts[1], 16)
-                                    && tgt_off as usize == inst.machine.offset
-                                    && let Some(reg_s) = parts[2].strip_prefix('v')
-                                        .map(|n| n.parse::<u8>().ok().map(Reg::V))
-                                        .or_else(|| parts[2].strip_prefix('s').map(|n| n.parse::<u8>().ok().map(Reg::S)))
-                                        .flatten()
-                                {
-                                    let val_opt = if rw == "w" {
-                                        inst.write(reg_s)
-                                    } else {
-                                        inst.read(reg_s)
-                                    };
-                                    if let Some(val) = val_opt
-                                        && let Ok(iv) = self.i32_of(val)
-                                    {
-                                        let fv = if parts.get(3) == Some(&"u") {
-                                            self.s.m.cast(self.cur, Cast::UiToFp, iv, self.s.t.f32)
-                                        } else {
-                                            self.as_float(iv)
-                                        };
-                                        eprintln!("D68F_PEEK {tgt_off:#06x} {rw} {}", parts[2]);
-                                        for ch in slots_s.bytes() {
-                                            if (b'0'..=b'3').contains(&ch) {
-                                                self.debug_peek[usize::from(ch - b'0')] = Some(fv);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -19382,30 +19316,12 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            // TEMP Bug A probe: peek slot 0 into MRT1 (detail diffs) as float bits.
-            let mrt1_peek = if e.target == Target::Color(1)
-                && std::env::var("BAREMETAL_DEBUG_PS")
-                    .ok()
-                    .is_some_and(|dbg| debug_ps_matches(self.x.native.code.len(), &dbg))
-            {
-                self.debug_peek[0].map(|fv| self.as_int(fv))
-            } else {
-                None
-            };
             let el = &mut elements(self, primitive)[id];
             let el_kind = el.kind;
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
-                    let f = if e.target == Target::Color(0)
-                        && std::env::var("BAREMETAL_DEBUG_PS")
-                            .ok()
-                            .is_some_and(|dbg| debug_ps_matches(self.x.native.code.len(), &dbg))
-                    {
-                        self.debug_peek.get(usize::from(col)).and_then(|v| *v).unwrap_or_else(|| self.as_float(x))
-                    } else {
-                        self.as_float(x)
-                    };
+                    let f = self.as_float(x);
                     (".f32", f)
                 }
                 9 => {
@@ -19485,11 +19401,6 @@ impl<'a> Lower<'a> {
                     self.s.m.f32(if col == 0 || col == 3 { 1.0f32.to_bits() } else { 0 })
                 }
                 _ => x,
-            };
-            // TEMP Bug A probe: MRT1 peek override (after colour-debug match).
-            let (suffix, x) = match (e.target, mrt1_peek) {
-                (Target::Color(1), Some(p)) => (".i32", p),
-                _ => (suffix, x),
             };
             // Debugging (`BAREMETAL_EXPORT_INTERLEAVED=1`, with a cache folder of its own): the old
             // order, each store right after its value, to compare pictures against.
@@ -19743,28 +19654,6 @@ impl<'a> Lower<'a> {
                             via
                         };
                         self.enter_loop(b, to, from);
-                    }
-                }
-                let mut cond = cond;
-                if let Ok(dbg) = std::env::var("BAREMETAL_DEBUG_PS")
-                    && debug_ps_matches(self.x.native.code.len(), &dbg)
-                {
-                    for clause in dbg.split(';') {
-                        if clause == "list" {
-                            let flipped = matches!(self.x.st.bools.node(when), Some((_, Bool::TRUE, Bool::FALSE)));
-                            let t_off = self.x.p.blocks[taken].offset;
-                            let f_off = self.x.p.blocks[not_taken].offset;
-                            eprintln!("D68F_BR off={offset:#06x} flipped={flipped} taken={t_off:#06x} not_taken={f_off:#06x}");
-                        } else if let Some(spec) = clause.strip_prefix("force:") {
-                            for item in spec.split(',') {
-                                if let Some((hx, val)) = item.split_once('=')
-                                    && u32::from_str_radix(hx, 16).ok().map(|x| x as usize) == Some(offset)
-                                {
-                                    eprintln!("D68F_FORCE {offset:#06x}={val}");
-                                    cond = self.s.m.bool(val == "1");
-                                }
-                            }
-                        }
                     }
                 }
                 Term::CondBr(cond, t, f)
