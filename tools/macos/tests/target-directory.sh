@@ -551,7 +551,7 @@ test_max_fps_and_mute_flags() {
   fixture "$default"
   cat > "$default/x86_64-apple-darwin/release/baremetal" <<'FIXTURE'
 #!/bin/bash
-printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s' \
   "${BAREMETAL_UPSCALER-unset}" \
   "${BAREMETAL_PROBE_ONCE_A_FRAME-unset}" \
   "${BAREMETAL_PLAIN_READS-unset}" \
@@ -560,6 +560,7 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
   "${BAREMETAL_TEXTURE_KEEP_PLACED_SRV-unset}" \
   "${BAREMETAL_TEXTURE_ALIAS_OWNER_INDEX-unset}" \
   "${BAREMETAL_TEXTURE_CENSUS_CACHE-unset}" \
+  "${BAREMETAL_NAMES_ONCE_A_FRAME-unset}" \
   "${BAREMETAL_TEXTURE_OVER_MEMORY-unset}" \
   "${BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS-unset}" \
   "${BAREMETAL_SPAN_PRUNE-unset}" \
@@ -574,7 +575,10 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
   "${BAREMETAL_TEXBUF_WINDOW-unset}" \
   "${BAREMETAL_F16_DENORMAL_ADD-unset}" \
   "${BAREMETAL_SHADER_OPT-unset}" \
+  "${BAREMETAL_WAVE32_SAFE-unset}" \
+  "${BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE-unset}" \
   "${BAREMETAL_GRAPHICS_BUDGET_MS-unset}" \
+  "${BAREMETAL_COMPUTE_BUDGET_MS-unset}" \
   "${BAREMETAL_BARRIER_LEGACY_READ_ONLY-unset}" \
   "${BAREMETAL_TIMER_COMPLETION_WAKE-unset}" \
   "${BAREMETAL_SUBMIT_THREAD-unset}" \
@@ -597,6 +601,7 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
   "${BAREMETAL_COMPUTE_NARROW_BARRIERS-unset}" \
   "${BAREMETAL_COMPUTE_DEP_BARRIERS-unset}" \
   "${BAREMETAL_COMPUTE_EXACT_HAZARDS-unset}" \
+  "${BAREMETAL_COMPUTE_HAZARD_WAW_FREE-unset}" \
   "${BAREMETAL_ROOT_REPLAY_CACHE-unset}" \
   "${BAREMETAL_COMPUTE_GATE_OUTPUT_BARRIER-unset}" \
   "${BAREMETAL_TEXTURE_UPLOAD_RING-unset}" \
@@ -607,11 +612,11 @@ printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
   "${BAREMETAL_MUTE-unset}" > "$RECORD"
 FIXTURE
   run_script run-native.sh --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,unset,1,1,1,1,1,1,1,1,1,1,704,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,unset,1" ]] || fail "--max-fps --mute switches mismatch: $(cat "$RECORD")"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,1,unset,1,1,1,1,1,1,1,1,1,1,487360,proved,1,25,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1" ]] || fail "--max-fps --mute switches mismatch: $(cat "$RECORD")"
   run_script run-native.sh --low-memory --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,unset,1,1,1,1,1,1,1,1,1,1,704,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,unset,1" ]] || fail "--low-memory --max-fps should keep BAREMETAL_SPAN_PRUNE unset: $(cat "$RECORD")"
-  BAREMETAL_UPSCALER=6 BAREMETAL_MUTE=0 BAREMETAL_SHADER_OPT=64 BAREMETAL_SPAN_PRUNE=1 BAREMETAL_METAL_ENCODE_WORKER=1 run_script run-native.sh --max-fps --mute "$input"
-  [[ "$rc" == 0 && $(cat "$RECORD") == "6,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,64,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0" ]] || fail "explicit env overrides with --max-fps --mute failed"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "8,1,1,1,1,1,1,1,1,1,1,unset,1,1,1,1,1,1,1,1,1,1,487360,proved,1,25,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1" ]] || fail "--low-memory --max-fps should keep BAREMETAL_SPAN_PRUNE unset: $(cat "$RECORD")"
+  BAREMETAL_UPSCALER=6 BAREMETAL_MUTE=0 BAREMETAL_SHADER_OPT=64 BAREMETAL_WAVE32_SAFE=off BAREMETAL_DEPTH_CLEAR_SKIP_UNUSED_PLANE=0 BAREMETAL_SPAN_PRUNE=1 BAREMETAL_METAL_ENCODE_WORKER=0 run_script run-native.sh --max-fps --mute "$input"
+  [[ "$rc" == 0 && $(cat "$RECORD") == "6,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,64,off,0,25,25,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0" ]] || fail "explicit env overrides with --max-fps --mute failed"
 }
 
 # Optional names allow the central regression to be checked against old scripts.
