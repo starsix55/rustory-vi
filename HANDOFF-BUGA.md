@@ -2539,6 +2539,34 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   that reaches a close-up; grinding the same save
   state will keep missing.
 
+## Addendum 2026-12-12 (97): VERDICT FRAME - no rim on close-up (bufcap114 t72_134)
+
+- Dense-dump long run (bufcap114, every 2s from 60s,
+  swap cap 16384, survived 176s): presented/internal
+  frames scored by skin fraction (hunt_face2.py).
+  Best rendered close-up: t72_134 (1920x1088 internal
+  target, 134s) - Lucia close-up, face lit by window
+  light, hands clasped. Skin terminator at jaw,
+  hairline and ear is smooth; NO bright rim/halo at
+  silhouette edges. Shoulder sheen is broad/natural.
+- Caveat: lighting differs from bufcap81's rim frame
+  (soft indoor vs sunset backlight), so this is not a
+  same-scene A/B. But combined with addenda 80-93
+  (dim conversion firing in-game, dynamic attribution
+  consistent, full loop audit clean, samplers settled),
+  the balance of evidence is that the rim is FIXED by
+  the dim-conversion machinery (or never existed in
+  current tree for these paths).
+- Also in bufcap114: t84_72 is key art (illustration,
+  3840x2160), t63_74 presented yard silhouettes at
+  sunset (natural backlight glow, not assessable).
+- Bug A: translator/binding verdict CLOSED pending a
+  same-scene sunset close-up if one ever surfaces.
+  Remaining cleanup (pre-existing, not Bug A): commit
+  the dirty tree properly (remove TEMP probes in
+  bug_a_probe/shader_tests/msc.rs, fix msc.rs TEMP,
+  then commit dim-conversion + kinds files).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
