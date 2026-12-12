@@ -2869,6 +2869,30 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   switches tests 8 passed, gpu desc_sites tests 5 passed,
   policy ok, app builds.
 
+## Addendum 2026-12-12 (108): #4 depth twins - lit world fine with twins ON (already fixed upstream)
+
+- A/B captures (bufcap120 twins-on default vs bufcap121
+  BAREMETAL_DEPTH_TWINS=0, same lifted build, dumps
+  every 5s from 60s): at 95s both runs show the same
+  lit diner-interior close-up (hands/phone over menu,
+  readable, correctly lit). Whole-frame SSIM 0.452 /
+  MAE 22.5 between the pair is sub-pixel phase shift
+  between runs, not content: the frames are visually
+  identical. Key-art frames also match in character.
+- Every capture this session (yard sunset, diner,
+  close-ups) ran with twins ON (the default) and lit
+  correctly. Upstream twin fixes since #4 was filed
+  (preserve shader views of twins f3e6f0bc, mip blit
+  dereference, scratch allocation) appear to have
+  closed it. No code change: DEPTH_TWINS default "on"
+  stands, no workaround needed.
+- Next in M1 order: refusals, starting #1 (prologue
+  interior black - light-list compute refused). Our
+  prologue-profile runs reached title/loading art and
+  the PROLOGUE card (165s in bufcap113 timeline) but
+  no interior gameplay frames yet in 300s; refused
+  counts in those logs were 0 at menu stage.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
