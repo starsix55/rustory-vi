@@ -26922,6 +26922,76 @@ mod tests {
         }).unwrap();
     }
 
+    /// #297: seeded random LDS/barrier programs lower and execute identically
+    /// under the console schedule and the split-LDS retry schedule (the retry
+    /// may fence less, but title barriers, outputs and memory must agree;
+    /// both flows refuse together where they refuse at all).
+    #[test]
+    fn split_lds_retry_matches_console_on_random_lds_programs() {
+        let mut state = 0x9E37_79B9_7F4A_C15u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seed in 0..256u64 {
+            let mut body = vec![V_LSHLREV_V1_2_V0];
+            // Initialise every slot the random phase may read (the executor
+            // panics on uninitialised LDS slots), then barrier.
+            for off in [0u32, 4, 8, 12] {
+                let mut w = DS_WRITE_V1_V0;
+                w[0] |= off;
+                body.extend(w);
+            }
+            body.push(0xBF8A_0000); // s_barrier
+            for _ in 0..(4 + (rnd() % 9)) {
+                match rnd() % 5 {
+                    0 => body.extend(DS_WRITE_V1_V0),
+                    1 => body.extend(DS_READ_V2_V1_4),
+                    2 => body.push(0xBF8A_0000), // s_barrier
+                    3 => {
+                        let mut w = DS_WRITE_V1_V0;
+                        w[0] |= ((rnd() % 4) as u32) * 4;
+                        body.extend(w);
+                    }
+                    _ => {
+                        let mut w = DS_READ_V2_V1_4;
+                        w[0] |= ((rnd() % 4) as u32) * 4;
+                        body.extend(w);
+                    }
+                }
+            }
+            body.extend(DS_READ_V2_V1_4);
+            let (ordinary, retry) = super::super::console_tests::with_body_parts(&body, 128, 512, |parts| {
+                let st = structure::structure_console(parts.p).unwrap();
+                let mut converted = parts.clone();
+                converted.st = &st;
+                (
+                    super::lower_program_with(&converted, false, super::Flow::Console, None, crate::emit::Options::default()),
+                    super::lower_program_with(&converted, false, super::Flow::SplitLdsRetry, None, crate::emit::Options::default()),
+                )
+            })
+            .unwrap();
+            match (ordinary, retry) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.barriers, b.barriers, "seed {seed}");
+                    assert!(b.uav_fences <= a.uav_fences, "seed {seed}");
+                    for reverse in [false, true] {
+                        let ea = a.values.as_ref().unwrap().run(128, &[], reverse);
+                        let eb = b.values.as_ref().unwrap().run(128, &[], reverse);
+                        assert_eq!(ea.output, eb.output, "seed {seed} reverse={reverse}");
+                        assert_eq!(ea.memory, eb.memory, "seed {seed} reverse={reverse}");
+                    }
+                }
+                (Err(ea), Err(eb)) => {
+                    assert_eq!(ea.to_string(), eb.to_string(), "seed {seed}: refusal reasons differ");
+                }
+                (Ok(_), Err(_)) | (Err(_), Ok(_)) => panic!("seed {seed}: flows disagree on refusal"),
+            }
+        }
+    }
+
     #[test]
     fn adjacent_lds_reads_remove_only_their_middle_barrier() {
         let mut body = vec![V_LSHLREV_V1_2_V0];

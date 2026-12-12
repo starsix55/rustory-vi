@@ -2765,6 +2765,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   fuzzer and #282 camera scripting remain open,
   #148 root-caused+fixed (addendum 102), #492 done.
 
+## Addendum 2026-12-12 (104): split-LDS differential fuzzer (#297) landed
+
+- `split_lds_retry_matches_console_on_random_lds_programs`
+  (lower.rs tests): 256 seeded random LDS programs
+  (write-then-barrier init phase, then random
+  ds_write/ds_read/s_barrier sequences), each lowered
+  under Flow::Console and Flow::SplitLdsRetry and
+  executed on the CPU TestProgram in both barrier
+  arrival orders. Asserts: both flows agree (both lower
+  or both refuse with the same reason), title barrier
+  counts equal, retry uav_fences <= ordinary, and
+  executed output + memory bit-identical.
+- Generator constraint learned: the executor panics on
+  uninitialised LDS slots, hence the init phase; a
+  first version without it failed in the executor, not
+  in lowering. Dead DS reads are eliminated before
+  lowering (cf. addendum 101 GDS note).
+- Suite: fuzzer + the two pre-existing split-LDS tests
+  pass (4.2s); policy still 781 files ok.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
