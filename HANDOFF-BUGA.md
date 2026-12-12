@@ -1656,6 +1656,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   with carried accumulator + divergent hit-exit, verify per-lane
   results. Also v91/v137 upstream chains (plain ALU, low suspect).
 
+## Addendum 2026-12-11 (later 61): loop synthetic passes; remaining suspects narrowed to data path
+
+- wave32_divergent_loop_carried_values_on_metal_gpu PASSES
+  (acc/counter exact per lane through divergent hit-exit).
+  DPP wave-reduction synthetic also passes. Structurizer loop
+  handling verified for these shapes.
+- All translator idiom families in 7bff63 now synthetically
+  verified: exec gates (cmp/cmpx forms), NSA coords, DPP
+  reduction, readlane, cndmask SGPR-cond, divergent loop phis,
+  flat interp, med3/cmp_class/sin (reading). In-game force
+  evidence still implicates 7bff63+50ff (rim gone when zeroed).
+- Remaining: (a) three-way loop-exit phi join (%10176 preds
+  %3309/%3385/%10101) with 60+ carried values - synthetic with
+  multi-exit + many carried values; (b) v91/v137 upstream value
+  chains (plain ALU, AIR audit @0cdc-0e78/@41f8 spans);
+  (c) host binding of entry145/72 (views verified identical
+  across siblings in bufcap47 - low suspect); (d) rig replay
+  with coherent feeds + correct 145-as-3D/72-as-3D textures.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
