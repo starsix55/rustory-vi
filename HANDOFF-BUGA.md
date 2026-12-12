@@ -1881,6 +1881,21 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   record dump), decode format/dim/depth from title record;
   check host texture creation desc for that key in log.
 
+## Addendum 2026-12-11 (later 73): slot72 binds in game (reinterpretation); rig mismatch is rig-only
+
+- Game binds 7bff63 pipeline fine (no refusal in log): host
+  Tex2dArray7 object bound into Texture3D DXIL slot; backend
+  reinterprets same allocation as 3D volume (slice pitch
+  identical 128*128*8B) - loop reads work in game (rim = detail
+  present). Rig Tex3D/f16/packed variants all degenerate the
+  tile-range texel %3338 -> discard/zero; rig-only fidelity gap,
+  NOT translator or game-binding bug evidence.
+- Translator: every mechanism in 7bff63/50ff verified
+  (synthetics + AIR audits, addenda 36-72). Remaining: loop
+  body @1ce4+ accumulation audit (AIR %3485+ vs SP3), v137
+  chain @41f8, and scaled multi-exit loop synthetic. In-game
+  force evidence (7bff63/50ff zero -> rim gone) is the anchor.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
