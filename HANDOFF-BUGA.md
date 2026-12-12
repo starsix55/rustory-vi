@@ -1640,6 +1640,22 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (must pass), then game screenshot verify (bufcap59 baseline
   compare: phone/fence/women frames).
 
+## Addendum 2026-12-11 (later 60): CORRECTION - cndmask SGPR-cond is CORRECT (addendum 59 retracted)
+
+- Hardware v_cndmask semantics: cond true -> SRC1 (verified by
+  existing semantics_tests::selects_match_the_hardware probes and
+  by corrected synthetic: s_mov mask into s12, cndmask cond=s12:
+  lane17=111(src1), others=222(src0) PASS). Addendum 59's
+  "confirmed bug" was inverted expectations; translator fine.
+  TEMPBUG print removed. Test renamed wave32_cndmask_saved_exec_
+  cond_on_metal_gpu (now passing, keep).
+- Remaining prime suspect in 7bff63: the tile loop structurizer
+  handling (60+ loop-carried phis at AIR %3405, hit-exit to
+  %10176 vs discard exit %10175; exec_phi join guard exempts
+  loop headers per addendum ~17). Next synthetic: wave32 loop
+  with carried accumulator + divergent hit-exit, verify per-lane
+  results. Also v91/v137 upstream chains (plain ALU, low suspect).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
