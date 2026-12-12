@@ -2567,6 +2567,37 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   bug_a_probe/shader_tests/msc.rs, fix msc.rs TEMP,
   then commit dim-conversion + kinds files).
 
+## Addendum 2026-12-12 (98): tree cleanup committed to fork (5d4be488)
+
+- msc.rs: the library-key test failure was the compat
+  feature's intentional Legacy key change (v2 tags +
+  always-on SAMPLE_NAN_TO_ZERO); updated the test's
+  expected key to include msc-legacy-nan0-v2. Suite
+  green (14 passed).
+- Deleted the three failing TEMP probes from
+  shader_tests.rs (probe_suspect 442 lines, probe_bug_ab
+  110, probe_rt_real_shaders 1110). Suite now: 40 passed,
+  0 failed, 3 ignored. texture+mirror suites: 205 passed.
+- Removed bug_a_probe mod declaration from mod.rs (file
+  stays on disk undeclared; rig is parked per add95).
+- Committed to rustory-vi main as 5d4be488 (on HANDOFF
+  parent f9f1c0f6): all modified tracked files under
+  crates/ + Cargo.toml/lock + apps + docs, plus new
+  packet_prep_remirror.rs, textures/names.rs,
+  native32_tests.rs and shader wave32 modules
+  (lds_first_init/native32/unused_masks/wide_loops/
+  water_tile_lighting). Excluded: bug_a_probe.rs,
+  airdump.rs example, tools/. Verified standalone:
+  fresh worktree at the commit passes shader+texture
+  suites (150) and msc tests (14) before pushing.
+- Still local-only TEMP: glue.rs dump hook + host.rs
+  last_d68f_tables/buffer_ranges/descriptor_map helpers
+  (capture tooling; remove together when retired),
+  lower.rs peek/vforce, rig edits in bug_a_probe.rs.
+  Local HEAD remains upstream 93e837b3; the fork
+  commit is remote-only via commit-tree (same pattern
+  as HANDOFF pushes, now with a full tree).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
