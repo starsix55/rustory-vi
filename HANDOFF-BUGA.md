@@ -2785,6 +2785,43 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
 - Suite: fuzzer + the two pre-existing split-LDS tests
   pass (4.2s); policy still 781 files ok.
 
+## Addendum 2026-12-12 (105): M0 close-out - nightly validated green, #282 sustained holds
+
+- Nightly script validated end-to-end on this Mac
+  (upstream origin/main 7ba21984): first run without
+  BAREMETAL_MSC_DYLIB failed 449 GPU tests (converter
+  not at default /usr/local/lib path here; REQUIRE_GPU
+  turns skips into failures). Re-run with
+  BAREMETAL_MSC_DYLIB pointing at the leonida-local
+  runtime converter: baremetal-gpu 1200 passed /
+  0 failed / 1 skipped, baremetal-metal 354 passed /
+  0 failed. Header of nightly-gpu.sh now documents the
+  env requirement. The 3-green-nights criterion still
+  needs the cron installed on a team Mac.
+- #282: BAREMETAL_KEYS sustained holds landed
+  (`<at>+<dur>:<key>`, pure parser + held-window
+  helpers in gameinput.rs, unit test; IJKL drive the
+  right stick via the fallback pad map, so e.g.
+  `40+3:L,43+2:I` is a scripted camera turn). Switch
+  registry purpose shortened to the 120-char limit;
+  docs/switches.md regenerated (also picks up other
+  switches' drift: 402 -> 411 entries).
+- Close-up picture scoring: scorer verified, but the
+  bufcap117 timeline (dump overhead every 2s from
+  120s) reached only title cards by 183s; its best
+  skin frame is the "EL DESTINO EXTIENDE" title card
+  (false positive), and the 134s frames are grey fades.
+  Aligned-frame scoring still needs a capture whose
+  timeline lands the close-up in a dumped frame
+  (bufcap114 t72_134 remains the reference; light-touch
+  dumps from ~110s worked there).
+- M0 exit-criteria status: bench rows exist (house
+  cold+warm, prologue boot row - status.md), CI
+  compile-all green, policy green, nightly green x1
+  night locally. Open: 3-night streak (cron), close-up
+  picture score (frame alignment), low-swap warm
+  house re-run for a cleaner baseline number.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

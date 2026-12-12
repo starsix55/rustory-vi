@@ -16,6 +16,10 @@
 #
 # Example crontab line (installing it is the machine owner's choice; cron's own PATH has no rustup or gh):
 #   30 2 * * * PATH=$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin /path/to/tools/macos/nightly-gpu.sh >>$HOME/.cache/baremetal-nightly.log 2>&1
+# BAREMETAL_MSC_DYLIB must reach the suites (or the converter must be
+# installed at its default path): with BAREMETAL_REQUIRE_GPU=1 a missing
+# converter fails every GPU test instead of skipping it (validated
+# 2026-12-12: unset -> 449 failures, set -> 1554 passed, 0 failed).
 set -u
 [ $# -le 1 ] && { [ $# -eq 0 ] || [ "$1" = "--dry-run" ]; } || { echo "usage: $0 [--dry-run]" >&2; exit 2; }
 DRY="${1:-}"
