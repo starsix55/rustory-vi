@@ -1957,6 +1957,21 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   7bff63/50ff zero -> rim gone; 2ee4/1dc0/524e/d68f/ea02/
   1642/dcd2/35d7 zero -> rim persists.
 
+## Addendum 2026-12-11 (later 78): scaled loop synthetic passes (12 carried values)
+
+- wave32_loop12_carried_exhaust_on_metal_gpu PASSES (acc0/5/11 +
+  tag exact for all 32 lanes through structured loop with
+  exhaust cap). Structurizer phi handling verified at scale.
+- Translator now cleared on: exec gates, cndmask SGPR-cond,
+  DPP reductions, NSA coords, flat interp, divergent loops
+  (small + scaled), med3, cmp_class, sin turns, ubyte3 (game
+  encoding), SDWA packing, PS position packing, normal decode,
+  loop body spot-checks. In-game forces remain the only
+  evidence implicating 7bff63/50ff data paths.
+- Remaining: v137 chain @41f8 audit, host placed-view copies
+  for slot72/entry145 in game (alias_copy_list), rig replay
+  with aliasing views. See addenda 70-77 for exact targets.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
