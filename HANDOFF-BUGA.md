@@ -1553,6 +1553,27 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (3) in-game peek via TRACE_FLOW_SNAP-style GPU copies (race-free
   but stats-only today; extend to ppm dump).
 
+## Addendum 2026-12-11 (later 56): rig loop identified; slot72 format mismatch blocks replay
+
+- 7bff63 AIR loop (AIR %3309-10176): tile-range accumulation loop
+  over a 3D texture (res_heap.52 = slot72), range from texel
+  (%110,%211 scaled 0.125) R-channel bits (%3338 lo=min hi=max,
+  simd_min/max across lanes @3389/3393); loop exit -> discard
+  block 10175 after 16384 iters, accumulate exit -> 10176 phis.
+  In rig: slot72 tex_gi_arr is D2Array Rgba16Float (created for
+  d68f GI) but 7bff63 reads it as Texture3D (title dim 3D,
+  128x128x128, packed Rgb9e5-style data in dump bytes) -> range
+  texel garbage/zero -> loop skipped -> all-zero MRT0/MRT1=1.
+- Rig fix needed: tex_gi_arr as Tex3D Rgb9e5Float 128^3 (or
+  R32Uint-packed storage), upload bufcap65 slot72 dump (capture
+  with DUMP_S0_SLOTS including 72; hook now dumps Tex3d slice0
+  only for dxgi83 - slot72 is fmt10-family per flow views, dump
+  all slices by removing the slice cap for it), upload slices
+  by z. THEN diff rig MRT0 vs game.
+- Param peeks in rig (v102/v91/v80) sane; tap peeks crash MSC
+  (TEMP hook generates bad DXIL for sample-write peeks - avoid
+  @4ca0/@4cac/@4cec/@4d00/@4d08/@4d10 offsets).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
