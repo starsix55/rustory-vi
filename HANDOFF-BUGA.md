@@ -2242,6 +2242,48 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   body values @1ce4+, downstream of the loop. No root-
   descriptor capture needed: (1,10)'s resource is known.
 
+## Addendum 2026-12-12 (87): loop descriptors classified; cube-over-2D reads zero; cube taps use dynamic loads
+
+- bufcap97 capture (existing s0 dump hook, slots
+  100/139/145/121/72): entry100 host texture is fmt35
+  127x128 layers=1 Tex2d, stable across all 8 dumps.
+  Cross-checks: 139=fmt34 64x64 Tex3d depth32, 145=fmt62
+  1024x1624, 121=fmt42 5088x60, 72=fmt10 128x128x7 - all
+  match prior identifications, so the slot numbering is
+  the same one Binding::of uses.
+- Scripted SP3 audit (script in session): every loop
+  image op's descriptor provenance. Static entry100
+  (heap+0xc80 @23a4/@2994/@2e1c) feeds the 2D taps.
+  CORRECTION to the linear scan: cube taps do NOT use
+  it. @2c08 loads the cube descriptor dynamically:
+  s_load_dwordx8 s[100:107], s[60:61], s95 with
+  s60=s14/s61=0 (@2bf8) and s95 = light-record index
+  (buffer load @2318 +0x30, masked 0xffffff @238c,
+  <<5 @2c04). Same pattern @27ec/@28a0 for other taps.
+  Direction for cube taps is a real reflection vector
+  (cubema/sc/tc/id @2c10-2c28 from v126/-v148/v154) -
+  all faces occur.
+- Synthetic probe_cube_sample_over_2d_host (kept,
+  #[ignore]): crater cube words over a true cube read
+  per-face correctly (R=30,65,...,205); rebind the same
+  slot to a single-layer 2D texture and EVERY face
+  reads 0.0, face 0 included. So if a dynamic cube
+  descriptor ever points at a single-layer 2D texture,
+  the tap contributes zero in our build (console
+  face0/OOB semantics unproven - GFX10 descriptor has
+  no array-size the way D3D does).
+- Open: what the dynamic index at runtime actually
+  names (per-light cube texture in another heap entry,
+  bound correctly by mirror, or a 2D single-layer).
+  Next: bake runtime attribution for 7bff63's dynamic
+  handles (resolve s95-style indices from the light
+  buffer at draw time; add84's scan_bytes candidates
+  lack kind pairing), then decide if kind5 dim
+  learning (dim_learn excludes kind 5 today) is needed.
+- Loop audit @20cc-2320 (entry121/145 loads, packed
+  nibble unpack, div/mod idioms, cmp_class): standard
+  shapes, already covered idioms, nothing suspicious.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
