@@ -2380,6 +2380,33 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   then face verdict capture. Prime suspect narrowing
   continues to loop-carried values / downstream.
 
+## Addendum 2026-12-12 (91): verdict captures miss x4; rig feeds regenerated, c173 feed still missing
+
+- Verdict hunts bufcap105/106/107 (+108 frames): no clean
+  face close-up. Best frame bufcap105 t83_90: character
+  behind fence in transition phase, face black. Others
+  near-black mid-crash dumps (runs die ~155s). Trajectory
+  luck ~50% per prior notes; 4 misses this session.
+- Rig regeneration: bufcap108 capture with rig slots
+  (124,62,145,72,54,73,94,125,158) + full buffer dumps.
+  Rig bc path repointed bufcap68 -> bufcap108 (TEMP).
+  Feeds land (tex_s0_* + buf_* + view_s0_* + maps).
+  Added entry27 feed (pool 0x0) and a buf fallback for
+  CBV feeds whose view_s dump is absent.
+- Rig same_fed_all still outputs all-zero: cbv c173
+  (the 32304B light/cluster CBV) has a TABLE-kind record
+  (i=5605) with map key=0, so no view_s file and the buf
+  fallback (key!=0) skips it; its pool block stays zero.
+  The 32304B buf file exists in the dump but is not
+  linked to entry 328253 by any dumped map. Next rig
+  step if resumed: feed c173 by size/address from the
+  same run's trace cbvs, or dump view records for
+  table-kind CBVs. Prior session rig work (addenda
+  36-74) already exonerated the translator via rig;
+  this regeneration currently stalls on feed plumbing,
+  not on shader behaviour.
+- Loop audit continues @3d00+ (see next addendum).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
