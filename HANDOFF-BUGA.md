@@ -1801,6 +1801,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   52/56/57/61-67. TEMP synthetics kept in tree (shader_tests.rs,
   native32_tests.rs - both untracked/dirty, commit on cleanup).
 
+## Addendum 2026-12-11 (later 69): loop-exit + body AIR consistent; host view-aliasing is remaining suspect
+
+- SP3 loop @1c48: counter s24 (tile index), entry145 load per
+  iteration (z=s20++), OR-reduce mask, ff1 lowest set bit,
+  process light, clear bit, repeat; exits: mask==0 -> 4BB0,
+  counter reaches max -> 4BD8 zeroing fallthrough. AIR %3405
+  phis + %10171 ult exit + %10175 discard match this shape.
+- AIR body segment %2982-3062 (saturate/fma chains) consistent
+  with SP3 @1d20-1d74 patterns spot-checked.
+- Remaining prime suspect is HOST-side: slot72/entry145 texture
+  view aliasing in game binding (same title memory bound as
+  2DArray7 for d68f and Texture3D for 7bff63; registry info
+  layers=7 vs shader 3D z-range from packed texels). Translator
+  verified correct on every checked path (synthetics + AIR
+  audits). Next: check host binding code for 3D-vs-array views
+  of placed textures (title.rs texture resolution), or rig
+  with aliasing views. Force evidence (7bff63/50ff zero -> rim
+  gone) unchanged.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
