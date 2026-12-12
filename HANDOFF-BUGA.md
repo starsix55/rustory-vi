@@ -1574,6 +1574,25 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (TEMP hook generates bad DXIL for sample-write peeks - avoid
   @4ca0/@4cac/@4cec/@4d00/@4d08/@4d10 offsets).
 
+## Addendum 2026-12-11 (later 57): rig slot72-as-3D fed, still zero; loop range from entry145 loads
+
+- Rig now binds slot72 as Tex3D Rgba16Float 128^3 for 7bff63
+  (hash-gated), feeds bufcap68 tex_s0_72 (7 slices f16). Output
+  STILL all-zero MRT0 (MRT1=1). Loop in 7bff63 (AIR %3309-10176):
+  tile-range from texel(x,y,0) bits %3338 (lo16=min,hi16=max,
+  simd_min/max) -> loop z=min..max reading res_heap.52 3D +
+  entry145 loads @1b10/@1c50 (image_load 3D unorm s[64:71]=entry145
+  coords v[115:117]). Rig range texel or entry145 reads still
+  degenerate (coherence/format of entry145 R8Uint 1024x1624 vs
+  DXIL 3D declaration unverified).
+- Tap peeks (@4ca0/@4cac/@4cec and downstream ALU) crash MSC
+  XPC (TEMP hook DXIL rejected) - avoid those offsets entirely.
+- Param peeks (v102/v91/v80/v1/v0) compile and are sane in rig.
+- Next: (1) peek entry145 load result @1b10 v117 in rig (ALU-adjacent
+  peeks compile; sample-write peeks crash - @1b10 is image_load
+  write: try @w:1b10:v117 cautiously); (2) coherent single-frame
+  capture for feeds; (3) AIR audit of loop body @1b10-1c50 vs SP3.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

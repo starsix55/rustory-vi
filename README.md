@@ -1,0 +1,160 @@
+<h1 align="center">Rustory VI</h1>
+
+<p align="center">
+Our local Apple Silicon build synced with <a href="https://github.com/BareMetalVI/BareMetalVI">BareMetalVI</a> — running the title <b>natively</b> on Metal.<br>
+No Wine, no CrossOver, no Game Porting Toolkit. The title's own code runs in our process (Rosetta or native arm64 recompile), and its graphics go straight to Metal.
+</p>
+
+<p align="center">
+<img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
+<img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
+<img alt="Overall progress about 70 percent" src="https://img.shields.io/badge/progress-~70%25-orange">
+<a href="https://discord.gg/GfhqdQ37Gu"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
+</p>
+
+> [!IMPORTANT]
+> No files from the title are stored here, ever. Everyone runs against their own legally obtained copy.
+
+## Where we are
+
+The title boots, plays its opening movie, shows its start screen and every setup screen with sound and controller input, loads the story and reaches the open world: you can walk and drive, and long runs in the world work on Macs with plenty of memory. Outdoors looks close to right; indoors is still dark. It is not playable yet: the world still has picture faults, some crashes, no mouse, 16 GB Macs run out of memory without caps, and our newest frame-rate optimizations are awaiting a fresh live measurement.
+
+Measured numbers (frame rate, crash rate, refused shaders, load time) are in [docs/status.md](docs/status.md), written by `tools/macos/bench.sh`. The progress table below is our own estimate, not a measurement. Work is planned by milestone in [docs/ROADMAP.md](docs/ROADMAP.md) (and tracked in plain English in [docs/release-checklist.md](docs/release-checklist.md)).
+
+Credit: the lead for the probe tracer and the structure builder came from bulbulogludemir's [VIctory-Metal](https://github.com/bulbulogludemir/VIctory-Metal) fork, with his permission: many thanks to him.
+
+### Progress
+
+The percentages are our own estimates, not measurements. We update them when something lands. Last update: 2 December 2026.
+
+| Area | Progress | | What is left |
+| --- | --- | --- | --- |
+| Boot, movies, menus, setup screens | `██████████` | 100% | Nothing known |
+| System calls (Windows and console APIs) | `█████████░` | 90% | A few gaps: handle duplication, thread exit, module paths |
+| Input (keyboard and controllers) | `████████░░` | 85% | No mouse yet (#611); taps get lost at very low frame rates |
+| Audio | `████████░░` | 80% | Reverb and convolution effects are silent (#26) |
+| Shader translation | `██████████` | 99% | A few hundred shaders still refused, most of them "a descriptor read only as data" (#11). Translating does not prove a shader is correct |
+| Loading into the world | `███████░░░` | 75% | Minutes to the first world frame on completely unseen shaders (#19; build-hash & warm-cache reuse + #605 priority compile queue landed; semantic DXIL translator changes still re-translate cleanly) |
+| Picture correctness in the world | `██████░░░░` | 65% | Exploded geometry (#533), objects black in some runs (#230), missing bodies and hair (#308), some draws dropped (#13) |
+| Lighting | `██████░░░░` | 60% | Indoors is dark: direct light is partly dropped by refused shaders (#11), and bounced light needs the structure builder, which crashes during loading (#54, #227; `bvh_metal.rs` `#878` opt-in Metal AS rebuild landed) |
+| Stability in the world | `██████░░░░` | 60% | Long runs in the world work on larger Macs, but crashes remain (#366, #227, #9) and 16 GB Macs run out of GPU memory (#8) |
+| Frame rate in the world | `███████░░░` | 65% | 36 verified host/Metal switches now baked on by default (with `=0`/`=off` kill switches), plus `A4.1`/`A5.1` (`PACKET_PREP`, `FRAME_GENERATION_OVERLAP`), `C1.2`/`C3.1`/`C4.1`/`C5.1` (`MERGE_SAME_TARGETS`, `WAVE32_SAFE`, `PRIVATE_TARGETS`, `SIDE_QUEUE`), `#896` depth clear skip, `#830` present pacing, `#877` MetalFX frame interpolation scaffold, compute barrier `root_title_buffers`/`root_heap_views` fixes, and `#500` collapsed single-remaining-mip linear zero-copy; `UPSCALER`, `SHADER_OPT`, `GRAPHICS_BUDGET_MS`, `DESC_SITES`, `PLAIN_READS`, `TEXTURE_OVER_MEMORY`, `QUICK_RUN`, `RENDER_FOLD_CLEARS`, `SPAN_PRUNE`, and `METAL_ENCODE_WORKER` stay opt-in (`#280` 24-byte `IRDescriptorTableEntry` MSC ABI & Metal's `_mtlValidateStrideTextureParameters` multi-mip/tiled limit remain hardware/MSC constraints) |
+| Running without Rosetta (arm64 recompile) | `████████░░` | 75% | Runs the world natively; L1 + per-site indirect inline cache (`RT_IC`), extended stack-frame TSO cuts (`lea/add/sub rbp`, intra-call `stack_regs`), `L2` (`LIFT_HOST_LIB`), `L3` (`LIFT_ABI_SPILL`), `L5` (`LIFT_FPCR_AH`), `L7` (`LIFT_FIXED_BASE`/`PGO`/`ORDER_FILE`), `#894` (`LIFT_NEON_HELPERS`), `LIFT_HOST_CPU`, `D1.1` (`LIFT_TSO`), and lift-store caching (`#832`, `#895`) landed (`lift-all.sh` rebuild needed for existing lifts); mutable shared `ldapr`/`stlr` stays ordered under `RT_TSO` (#196) |
+| **Overall, toward a playable first hour** | `███████░░░` | **~70%** | |
+
+### What works
+
+- The title's x86-64 code runs in our own process under Rosetta. There is no Windows layer underneath.
+- About 1,000 Windows and console system calls are reimplemented in Rust for macOS.
+- The console's Direct3D 12 command stream is executed on Metal by our own GPU host.
+- The console's shaders are translated to DXIL and then to Metal by Apple's Metal Shader Converter.
+- Keyboard, Xbox, DualShock 4 and DualSense controllers. Sound through Core Audio.
+- The open world outdoors: roads, buildings, foliage, shadows, vehicles, the HUD and the minimap.
+- An arm64 build that runs the title's code without Rosetta (recompiled ahead of time with L1 indirect-jump caching, chained `.pdata` merge, 8/16-bit & pre-shifted switch-table recovery, and plain `rsp`/frame-pointer `rbp`/immutable data reads under `RT_TSO`); making it the default is tracked in #196.
+
+### What is broken
+
+The full list is the [issue tracker](../../issues), ranked P0 to P2 and planned in [docs/ROADMAP.md](docs/ROADMAP.md). The top of it:
+
+1. **Picture faults:** exploded geometry, huge flat polygons and stray triangles (#533, #534, #535); character hair and missing bodies (#308); objects textured in one run and black in the next (#230).
+2. **Frame rate** in the world (#23).
+3. **Indoor light:** direct light is partly dropped because its shaders are still refused (#11); bounced light needs the ray-tracing structure builder, which crashes during loading when on (#54, #227).
+4. **Crashes, freezes and GPU time-outs** in the world (#366, #227, #9, #529, #530).
+5. **Dropped work:** some world draws have no pipeline (#13).
+6. **Slow loading:** minutes to the first world frame (#19).
+7. **16 GB Macs** run out of GPU memory in the world (#8).
+8. **No mouse:** keyboard and controllers only (#611).
+
+## How it is built
+
+| Layer | What we do | Code |
+| --- | --- | --- |
+| Title code (x86-64) | Loaded and run in our own process under Rosetta | `crates/baremetal-loader` |
+| Static arm64 recompiler | Ahead-of-time x86-64 -> C/arm64 lifter and runtime (`--lifted`) | `crates/baremetal-recomp`, `crates/baremetal-rt` |
+| System calls | Reimplemented in Rust for macOS | `crates/baremetal-hle` |
+| Graphics commands (D3D12-style) | Decoded and executed natively on Metal | `crates/baremetal-gpu`, `crates/baremetal-metal` |
+| Shaders (GFX10 machine code) | Translated to DXIL, then converted to Metal | `crates/baremetal-shader` |
+| App, window, input | The `baremetal` binary | `apps/baremetal` |
+
+The project builds on BareMetalVI; in the code, the crates and binary remain `baremetal*` and switches accept both `BAREMETAL_*` and legacy `VICTORY_*` names. Use `--low-memory` with `tools/macos/run-native.sh` on 16–24 GB Macs to cap texture upload memory and keep the swap/working-set guards active, `--max-fps` to enable verified frame-rate optimizations (with optional `BAREMETAL_UPSCALER=9` for Temporal MetalFX alongside default `8` Spatial), or `--lifted DIR` to run without Rosetta.
+
+The [native host index](docs/native-host.md) links to the frozen notes by topic. Every switch is listed in [`docs/switches.md`](docs/switches.md). The design of the pieces is in [`docs/architecture.md`](docs/architecture.md) and [`docs/metal-backend.md`](docs/metal-backend.md).
+
+## Get it running
+
+You need:
+
+- an Apple Silicon Mac (M1 or newer) with macOS 15 or newer and about 20 GB free;
+- [rustup](https://rustup.rs) (not Homebrew's `rust` package);
+- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) 3.0 or newer;
+- your own copy of the title's console files.
+
+**1. Build.**
+
+```bash
+tools/macos/native-setup.sh
+```
+
+The script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, tells you what is missing, then builds the `baremetal` binary.
+
+**2. Run.** Point it at the folder that holds the title's main executable.
+
+```bash
+tools/macos/run-native.sh /path/to/your/title/folder
+```
+
+A window opens. The script presses Enter for you to get past the start screen. The log is saved under `runs/`.
+
+**3. Run into the lit world.** Today's best picture needs these switches. The default command should be the best picture, so removing each one is milestone M1 work (see [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/release-checklist.md](docs/release-checklist.md)):
+
+```bash
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+```
+
+To enable the verified frame-rate optimizations and memory caps (`--max-fps` / `--low-memory`), or try Temporal MetalFX (`BAREMETAL_UPSCALER=9` instead of default Spatial `8`):
+
+```bash
+BAREMETAL_UPSCALER=9 tools/macos/run-native.sh --max-fps --low-memory /path/to/your/title/folder
+```
+
+To run natively on Apple Silicon without Rosetta (see [docs/recompiler.md](docs/recompiler.md)):
+
+```bash
+tools/macos/lift-all.sh /path/to/your/title/folder /path/to/lift-dir
+tools/macos/run-native.sh --lifted /path/to/lift-dir --max-fps --low-memory /path/to/your/title/folder
+```
+
+Expect a black or slow window for the first minutes while shaders compile.
+
+**4. Read the run.**
+
+```bash
+tools/macos/run-summary.sh
+```
+
+It summarises the newest log: frame rate over time, refused shaders, dropped work, GPU errors and how the run ended. `run-summary.sh --compare before.log after.log` prints a before and after table for a pull request.
+
+### Controls
+
+| Keys | Pad |
+| --- | --- |
+| Enter, Space | A |
+| Escape, Backspace | B |
+| X, Y | X, Y |
+| Arrow keys | D-pad |
+| W A S D | Left stick |
+| Tab | Menu |
+| Q, E | Shoulders |
+| Z, C | Triggers |
+
+A connected Xbox, DualShock 4 or DualSense controller works while the window is in front.
+
+## How we work
+
+Tasks are issues; branch from `main` and open a pull request against `main`. The rules for merging, evidence, switches, docs and agents, and the commands to run before a pull request, are in [CONTRIBUTING.md](CONTRIBUTING.md). Agents read [AGENTS.md](AGENTS.md) first. Nothing from the title goes in this repository or to any outside service; `cargo xtask policy` enforces the file rules.
+
+## Licence and credits
+
+Licensed under the [GPL-3.0](LICENSE). If you give anyone a build, you must give them the source too.
+
+This project builds on [BareMetalVI](https://github.com/BareMetalVI/BareMetalVI) (founded out of Native VIctory for macOS), [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and contributors; their history is kept in this repository, as the licence requires. The native macOS host, the GPU host, the Metal backend, the static arm64 recompiler, and the shader translator's split-wave work were built by BareMetalVI's maintainer and contributors, plus everyone who sent pull requests, sweeps, traces and test runs while the project was public.
