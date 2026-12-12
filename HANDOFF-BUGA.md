@@ -1675,6 +1675,23 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   across siblings in bufcap47 - low suspect); (d) rig replay
   with coherent feeds + correct 145-as-3D/72-as-3D textures.
 
+## Addendum 2026-12-11 (later 62): second normalize AIR-consistent; synthetics all pass
+
+- AIR %986-1034 vs SP3 @0d04-0db8: negated-fma signs, dual
+  rsqrt normalizes, accumulator order all consistent.
+- Synthetic suite now passing (shader_tests.rs/native32_tests.rs):
+  flat_interp_mov, wave32 exec complement (cmp + cmpx forms),
+  NSA bracket coords, DPP min reduction + readlane, cndmask
+  SGPR-cond (corrected expectations: true->src1), divergent
+  loop carried values. All translator idiom families in 7bff63
+  verified correct in isolation.
+- Still implicated by in-game force: 7bff638d + 50ff2b1f (rim
+  gone when zeroed). Remaining routes: (1) coherent rig replay
+  (single-event feeds + entry145 as Texture3D + slot72 3D
+  packed format fidelity), diff vs game MRT0; (2) three-way
+  loop-exit phi synthetic (60+ carried values); (3) v91/v137
+  upstream AIR audit (@0cdc-0e78 spanned, @41f8).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
