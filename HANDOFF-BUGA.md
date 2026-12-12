@@ -1781,6 +1781,26 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   Rig replay with placed-view aliasing remains the definitive
   route; in-game force evidence (7bff63/50ff) stands.
 
+## Addendum 2026-12-11 (later 68): loop-body AIR spot-checks consistent; session wrap
+
+- AIR loop body (%3481 read_texture_3d entry72-ish + %3405 phis)
+  vs SP3 @1c48-1d24: coords (pos*0.125 fptoui), counter+1 z,
+  helper-lane zero select - all consistent. Desc loads inside
+  loop (@1ce8/@1cf0 entries 27/10 buffer descriptors,
+  index s44<<9 + 0x40) match AIR %1046-style addressing.
+- Every translator mechanism in 7bff63/50ff template now either
+  synthetically verified or AIR-audited consistent. Remaining
+  candidates: (a) loop phis at scale (60+ carried, three-way
+  join) - synthetic at scale not yet done; (b) host-side
+  placed-view aliasing for slot72/entry145 in game (rig cannot
+  reproduce); (c) v137 chain @41f8 (plain ALU, low suspect).
+- In-game force evidence stands: 7bff63-zero and 50ff-zero
+  remove jaw rim; 2ee4-zero does not (phone/women). Next agent:
+  rig with placed-view aliasing OR scaled loop synthetic OR
+  symbolic AIR/SP3 diff of loop body. All recipes in addenda
+  52/56/57/61-67. TEMP synthetics kept in tree (shader_tests.rs,
+  native32_tests.rs - both untracked/dirty, commit on cleanup).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
