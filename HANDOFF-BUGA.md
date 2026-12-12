@@ -1857,6 +1857,30 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   check gfx.rs arg-buffer texture set for dim conversion;
   textures.rs placed_view/alias_copy_list for 3D-over-array.
 
+## Addendum 2026-12-11 (later 72): slot72 host object is Tex2dArray7 fmt10; shader declares 3D
+
+- Hook registry info for slot72 key: format=10 w=128 h=128
+  layers=7 dim=Tex2d size=917504 (bufcap68 log). Title resource
+  is a 2DArray7 Rgba16Float OR host mis-decodes its desc dim.
+  7bff63 DXIL declares Texture3D for the slot. Backend view
+  creation (gfx.rs ~2400) errors on D3 view over 2DArray -
+  binding path for guessed pipelines must be converting or
+  passing through (game runs, so some path binds it).
+- Dump texel(0,0) bytes d45acd5d: as f16x4 = [165,205,372,NaN]
+  (HDR GI-ish, alpha NaN unused plausible); as packed u32
+  Rgb9e5 = ~0.026 radiance (also plausible). Ambiguous without
+  the title descriptor's true format (record12 stamps only
+  first 12 bytes; full 32B descriptor needed - extend hook to
+  dump full records, or read via descriptor_map record field
+  from a capture with full records).
+- Loop range %3338 = bitcast of texel R float: needs lo<=hi
+  after wave simd_min/max; game runs loop (rim = detail), so
+  game binding yields sane ranges. Rig binds Tex3D f16/packed
+  variants all gave degenerate ranges -> discard/zero.
+- Next: capture full 32B descriptor for slot72 entry (hook
+  record dump), decode format/dim/depth from title record;
+  check host texture creation desc for that key in log.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
