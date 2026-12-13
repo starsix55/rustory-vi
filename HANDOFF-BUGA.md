@@ -2953,6 +2953,36 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   join-semantics work in mask_number/mask_join_number
   territory - scoped, not rushed.
 
+## Addendum 2026-12-13 (111): host-lanes mask joins at uniform joins (wave32 + equal pairs)
+
+- In the boolean mask-join fill (lower.rs), a data edge
+  now takes the lane's bit of the data word on the host's
+  lanes in two narrow cases, both only at a uniform join
+  (the wave takes one edge) and never on an edge whose
+  scalar writes may not issue (`edge_writes_may_not_issue`:
+  EXEC empty at the predecessor's tail, an `s_cbranch_execz`
+  taken edge, or a block reached only via empty-EXEC edges):
+  (a) wave32 programs, where host lane = console lane;
+  (b) wave64 constant pairs whose dwords agree
+  (`pair_same_const`, generalising `all_or_none`).
+  Divergent joins stay refused: a scalar write in an arm
+  holds wave-wide on the console, so a skipping lane's bit
+  is not its own edge's data (the saved-EXEC tests).
+- Full re-sweep vs addendum 110's sweep (21,582):
+  refusals 1,338 -> 1,206, ok +138, 0 regressions,
+  0 changed outputs (compare.sh). Of the 138, 17 are
+  this change's host-lanes family (415 -> 398 refused);
+  the rest are addendum 110's program-input/VECTOR
+  ballots and the 6 load timeouts clearing. Shader
+  suite green (688, +1 new uniform-join test); clippy
+  clean on the new code; policy ok (781 files).
+- Next: the remaining 398 host-lanes joins are divergent
+  or wave64 data pairs - they need per-edge proofs
+  (unneeded/no-mask-lane family) or a console-lane index
+  a pixel thread does not have. Program-input masks
+  (150) and VECTOR leftovers (114) in sweep3 are the
+  other open families.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

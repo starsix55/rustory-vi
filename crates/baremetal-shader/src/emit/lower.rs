@@ -6684,6 +6684,63 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether constant mask data `lo` and the value `hi` of its high dword
+    /// are the same constant (a pair written by one `s_mov_b64 s, K`).
+    fn pair_same_const(&self, lo: V, hi: Option<Value>) -> bool {
+        let k = |v: V| self.s.m.int_value(v).map(|x| x as u32);
+        match (k(lo), hi.and_then(|h| self.vals.get(&h))) {
+            (Some(lo), Some(&Val::I32(h))) => k(h) == Some(lo),
+            _ => false,
+        }
+    }
+
+    /// Whether the value edge `q` -> `b` brings may come from scalar writes
+    /// no lane issued: EXEC is empty at `q`'s tail, or the edge is the one an
+    /// `s_cbranch_execz` (or an `s_cmp_eq exec, 0; s_cbranch_scc1` test)
+    /// takes. On the console such writes never issue, so the DXIL value at
+    /// `q`'s tail is not the register's content there.
+    fn edge_writes_may_not_issue(&self, q: usize, b: usize) -> bool {
+        if self.x.st.execs[q].last().copied().flatten() == Some(Bool::FALSE) {
+            return true;
+        }
+        // The edge itself is taken only with an empty EXEC, or `q` is reached
+        // only along such edges (an empty-EXEC relay chain).
+        self.execz_taken_edge(q, b) || self.block_only_empty_exec(q, 8)
+    }
+
+    /// Whether edge `q` -> `b` is the one an `s_cbranch_execz` test takes.
+    fn execz_taken_edge(&self, q: usize, b: usize) -> bool {
+        let p = self.x.p;
+        if let Exit::Branch { taken, .. } = p.blocks[q].exit
+            && taken == b
+            && let [.., cmp, branch] = &p.blocks[q].insts[..]
+        {
+            if branch.name() == "s_cbranch_execz" {
+                return true;
+            }
+            if branch.name() == "s_cbranch_scc1"
+                && matches!(cmp.name(), "s_cmp_eq_u64" | "s_cmp_eq_u32")
+                && cmp.read(Reg::S(EXEC)).is_some()
+                && cmp.write(Reg::Scc) == branch.read(Reg::Scc)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether every way into `q` is an empty-EXEC edge (within `depth` hops).
+    fn block_only_empty_exec(&self, q: usize, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let preds = &self.x.p.blocks[q].preds;
+        !preds.is_empty()
+            && preds
+                .iter()
+                .all(|&r| self.execz_taken_edge(r, q) || self.block_only_empty_exec(r, depth - 1))
+    }
+
     /// This lane's bit of the mask `lo`, `hi` (wave64).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
         if self.s.mesh.is_none() {
@@ -22886,6 +22943,31 @@ impl<'a> Lower<'a> {
                     {
                         self.s.m.bool(all)
                     }
+                    // A wave32 program's host lane is its console lane, so the
+                    // lane's bit of the data word is exact on the host's lanes
+                    // where the wave takes one edge (the HOST_LANES refusal
+                    // below is for wave64 pairs). At a join of several edges a
+                    // scalar write in one arm holds for the whole wave, so a
+                    // skipping lane's bit is not its own edge's data.
+                    (None, Some(&Val::I32(word)))
+                        if !self.console_lanes
+                            && !self.x.native.wave64
+                            && uniform
+                            && !self.edge_writes_may_not_issue(q, b) =>
+                    {
+                        self.lane_bit(qb, word, None)
+                    }
+                    // A constant pair whose dwords agree (`s_mov_b64 s, K`):
+                    // bit `i` of either dword is the bit a lane in either
+                    // host half reads, as in `all_or_none` but for any `K`.
+                    (None, Some(&Val::I32(word)))
+                        if !self.console_lanes
+                            && uniform
+                            && !self.edge_writes_may_not_issue(q, b)
+                            && self.pair_same_const(word, high.map(|h| h.args[n])) =>
+                    {
+                        self.lane_bit(qb, word, None)
+                    }
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
                         return Err(unsupported(offset, HOST_LANES));
                     }
@@ -25828,6 +25910,31 @@ mod tests {
         words[6] = 0xBF80_0000; // s_nop 0
         words[7] = 0xBF85_FFFB; // s_cbranch_scc1 header
         lowers(&words, 1 << 7).expect("a uniform loop's mask join");
+    }
+
+    /// A wave32 program's mask joined with data at a uniform join: the wave
+    /// takes one edge, and a host lane is a console lane, so each lane's bit
+    /// of the data that edge brings is exact on the host's lanes. At a join
+    /// of several edges this stays refused (see
+    /// `a_skip_edge_constant_is_not_the_bit_where_the_arm_keeps_the_skipping_lanes`).
+    #[test]
+    fn a_wave32_mask_joined_with_data_at_a_uniform_join_takes_each_lanes_bit() {
+        let words = [
+            0x7E10_0280, // v_mov_b32 v8, 0
+            0x7E12_0280, // v_mov_b32 v9, 0
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xBE86_0385, // s_mov_b32 s6, 5
+            0xBE88_0389, // s_mov_b32 s8, 9
+            0xBF07_8006, // s_cmp_lg_u32 s6, 0
+            0xBF85_0001, // s_cbranch_scc1 +1 (uniform: skip the arm)
+            0xBE86_0308, // s_mov_b32 s6, s8
+            0xD501_0003,
+            0x0019_0280, // v_cndmask_b32 v3, 0, 1, s6
+            0xDC70_8000,
+            0x007D_0308, // global_store_dword v[8:9], v3
+            S_ENDPGM,
+        ];
+        lowers(&words, 1 << 7).expect("a wave32 uniform join of data");
     }
 
     /// s6 holds a constant where lanes 16 and up skip the arm, which is `arm`; in a uniform
