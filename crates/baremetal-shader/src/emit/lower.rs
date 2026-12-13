@@ -38,6 +38,7 @@ mod lds_bounds;
 mod lds_first_init;
 mod wide_loops;
 mod sample_mask;
+mod mask_skip;
 mod console;
 mod predicate;
 pub(crate) use predicate::{atomic, communicates};
@@ -22897,6 +22898,12 @@ impl<'a> Lower<'a> {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
                     }
                     (None, _) if !uniform && self.no_mask_lane_on_edge(b, &phi.args, n) => {
+                        self.s.m.bool(false)
+                    }
+                    // Data joined with masks where lanes take different edges,
+                    // every mask edge leaving out the lanes that skipped the
+                    // code writing it: their bit is 0 (`mask_skip`).
+                    (None, _) if !uniform && self.no_mask_lane_skipped(b, &phi.args, n) => {
                         self.s.m.bool(false)
                     }
                     (None, Some(&Val::I32(word))) if number => {

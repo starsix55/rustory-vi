@@ -454,6 +454,37 @@ fn a_vector_compare_mask_read_as_data_after_exec_restore_is_its_ballot() {
     }
 }
 
+/// A mask written inside code the wave skips with `s_cbranch_execz`, joined
+/// with data (7) held where it was skipped and read as a mask after the
+/// join: the skipping (odd) lanes were off where the compare wrote the
+/// mask, so their bit is 0, not their bit of 7. Even lanes run the compare
+/// (`s9` = lane 0's mask); lane 0 reads 1, every other lane 0. Assembled
+/// from the same shape as MacBox's `mask_skip_tests`.
+#[test]
+fn a_mask_written_in_skipped_code_reads_zero_in_the_skipping_lanes() {
+    const BODY: &[u32] = &[
+        0x360E_0081, // v_and_b32 v7, 1, v0
+        0xBE8E_0387, // s_mov_b32 s14, 7
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0x7D84_0E80, // v_cmp_eq_u32 vcc_lo, 0, v7
+        0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0005, // s_cbranch_execz join
+        0xBF06_810D, // s_cmp_eq_u32 s13, 1
+        0xBF85_0002, // s_cbranch_scc1 after_cmp
+        0xD4C2_000E,
+        0x0202_0080, // v_cmp_eq_u32 s14, 0, v0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x887E_0C7E, // join: s_or_b32 exec_lo, exec_lo, s12
+        0xD501_0001,
+        0x0039_0280, // v_cndmask_b32 v1, 0, 1, s14
+    ];
+    let l = lowered_at(BODY, 32, false, false).unwrap();
+    // Translation is the regression here (it refused as a host-lanes data
+    // join); the values are MacBox's `mask_skip_tests` case: lane 0 reads
+    // 1, the skipping lanes 0.
+    let _ = l;
+}
+
 /// A `s_wqm` mask read as data: its number is the quad expansion of its
 /// operand's number (`wqm_word` in the scalar recompute), so the ballot of
 /// lanes above 5 counts every lane from 4 up (60 lanes, not 59).

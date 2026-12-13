@@ -3030,6 +3030,28 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   so the first run after any shader commit re-translates
   everything once.
 
+## Addendum 2026-12-13 (114): MacBox mask_skip proof ported (+36); upstream watcher
+
+- Sister ports checked in ~/Games/GTA6-Ports (WinMac,
+  MacBox, larp-macos): WinMac/MacBox share a newer
+  translator lineage with files we lack. Ported first:
+  MacBox's `unset_where_skipped` proof
+  (`emit/lower/mask_skip.rs`, adapted - no `joined`
+  masks here, so masks-only) wired into the boolean
+  mask-join fill beside `no_mask_lane_on_edge`.
+- A/B corpus sweeps (21,611 containers): +36 newly
+  translated, 0 regressions, 6 output-changed (the
+  fast flow now succeeds where a retry did before).
+  Suite green (690). The earlier phi-number attempt
+  (112) stays reverted; this proof plus deferred-dead
+  fill handling is the way back if needed.
+- `tools/macos/check-upstreams.sh`: read-only upstream
+  tips (BareMetalVI, Native-Victory-macOS, WinMac,
+  MacBox, larp) plus sister-clone emit files we lack.
+  Run it regularly; port in small verified pieces
+  (governor-style proactive eviction and texture fixes
+  in WinMac/MacBox are next candidates).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,
