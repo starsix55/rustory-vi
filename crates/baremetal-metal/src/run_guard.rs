@@ -92,9 +92,30 @@ pub(crate) fn trip(reason: std::fmt::Arguments<'_>) {
     GUARD.trip(reason);
 }
 
-/// Keep one quarter of Metal's recommended working set available to the desktop and the driver.
+/// Keep one quarter of Metal's recommended working set available to the desktop and the driver,
+/// unless `BAREMETAL_GPU_MEMORY_LIMIT_MB` names the cap in MiB (never above the recommended
+/// working set): the title's world load can need more than the default share on this device.
 fn memory_limit(recommended: u64) -> u64 {
-    recommended - recommended / 4
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    let cap = CAP.get_or_init(|| {
+        let cap = std::env::var("BAREMETAL_GPU_MEMORY_LIMIT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb << 20);
+        if cap.is_some() {
+            eprintln!("GPU guard: Metal allocation limit overridden by BAREMETAL_GPU_MEMORY_LIMIT_MB");
+        }
+        cap
+    });
+    limit_with(recommended, *cap)
+}
+
+fn limit_with(recommended: u64, cap: Option<u64>) -> u64 {
+    match cap {
+        Some(cap) => cap.min(recommended),
+        None => recommended - recommended / 4,
+    }
 }
 
 pub(crate) fn check(dev: &ProtocolObject<dyn MTLDevice>, incoming: u64) -> Result<(), String> {
@@ -121,6 +142,14 @@ mod tests {
         assert_eq!(memory_limit(0), 0);
         assert!(memory_limit(18186 << 20) < 14000 << 20);
         assert_eq!(memory_limit(16 << 30), 12 << 30);
+    }
+
+    #[test]
+    fn allocation_limit_override_is_capped_at_the_working_set() {
+        assert_eq!(limit_with(16 << 30, Some(14 << 30)), 14 << 30);
+        assert_eq!(limit_with(16 << 30, Some(32 << 30)), 16 << 30);
+        assert_eq!(limit_with(0, Some(14 << 30)), 0);
+        assert_eq!(limit_with(16 << 30, None), 12 << 30);
     }
 
     #[test]

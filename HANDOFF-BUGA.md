@@ -3013,6 +3013,23 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   non-equal), sampler dwords (12), interpolation (8).
   Net corpus unchanged (ok 20,376 / refused 1,206).
 
+## Addendum 2026-12-13 (113): world entry blocked by GPU run guard; env override
+
+- Windowed runs never reached the world: at the world
+  load burst the Metal run guard tripped ("Metal
+  allocation would reach 13639 MiB (limit 13639 MiB)",
+  75% of recommendedMaxWorkingSetSize on this machine)
+  and stopped the run. Cache hits never log (only
+  >=20 ms translations do), which masked this.
+- `BAREMETAL_GPU_MEMORY_LIMIT_MB` now overrides the
+  guard's allocation cap in MiB, still bounded by the
+  recommended working set (`run_guard::limit_with`,
+  baremetal-metal; switches.md row added). Default
+  behaviour unchanged. Note a translator source change
+  also re-keys the whole shader cache (SOURCE_HASH),
+  so the first run after any shader commit re-translates
+  everything once.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

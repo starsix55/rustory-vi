@@ -213,6 +213,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_MESH_OVER_LIMIT` | bool | off | only 1 | diagnostic | 1 bypasses the guard that refuses mesh outputs above 32,768 bytes before conversion |
 | [`BAREMETAL_MEMWATCH`](#baremetal_memwatch) | int | unset | value | diagnostic | Seconds between lock-free memory samples (footprint, Metal, wired, pools, held); 0 or non-number means 10 (#196) |
 | `BAREMETAL_METAL_TEXTURE_BUDGET_MB` | string | auto | value | stable | MiB of cached Metal textures; 0 disables the limit, auto or an invalid value uses physical RAM (#745) |
+| `BAREMETAL_GPU_MEMORY_LIMIT_MB` | int | unset | value | stable | MiB cap on Metal allocations before the run guard stops the run; default 75% of `recommendedMaxWorkingSetSize`, never above it |
 | `BAREMETAL_MIRROR_BATCH` | bool | on | unless 0 | kill switch | 0 mirrors each descriptor of a range one at a time instead of as a batch |
 | `BAREMETAL_MIRROR_CACHE` | bool | on | unless 0 | kill switch | 0 disables the bounded descriptor-content cache, so each changed slot is decoded again |
 | `BAREMETAL_MIRROR_CACHE_KEEP` | bool | on | number | kill switch | Pool-table change keeps untouched cached descriptor snapshots (0 turns off; #537) |
