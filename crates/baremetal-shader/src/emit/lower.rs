@@ -4834,6 +4834,35 @@ impl<'a> Lower<'a> {
         {
             return Err("a register joining a lane mask and data, read as data");
         }
+        // A program-input mask (EXEC on entry, an input SGPR pair): its number
+        // is the ballot at the entry block, as `mask_dword` ballots it there.
+        // Loop-head phis are not inputs and keep the INPUT refusal below.
+        if self.def_block.get(&lo).is_none()
+            && p.inputs.iter().any(|&(_, v)| v == lo)
+            && let Some(&m) = self.x.st.masks.get(&lo)
+            && !self.x.st.bools.support(m).iter().any(|a| matches!(a, Atom::Quad(_)))
+        {
+            let at = self.s.entry;
+            if !self.balloting.insert(lo) {
+                return Err("a lane mask whose lanes depend on its own value");
+            }
+            let result = if self.paired {
+                self.paired_ballot(at, |l| l.boolean(m, at))
+            } else {
+                match self.boolean(m, at) {
+                    Ok(bit) => {
+                        if self.communicating {
+                            self.wide_mask(m, at, 0)
+                        } else {
+                            self.wide_ballot(at, 0, bit)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            self.balloting.remove(&lo);
+            return result;
+        }
         let &b = self.def_block.get(&lo).ok_or(INPUT)?;
         let inst = p.blocks[b]
             .insts

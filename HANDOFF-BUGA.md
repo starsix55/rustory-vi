@@ -2925,6 +2925,34 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   with the refusal census, not a separate lighting bug
   candidate at this stage.
 
+## Addendum 2026-12-12 (110): mask_number VECTOR/saveexec ballot paths; re-sweep shows chains
+
+- `mask_number` (lower.rs) now ballots masks whose
+  defining instruction is a vector compare writing
+  VCC/EXEC (`v_cmp_*`/`v_cmpx_*`), a VGPR mov-copy of a
+  scalar mask, or a saveexec/wrexec SOP - all via the
+  same ballot-at-defining-block machinery `mask_dword`
+  uses for active masks (paired/wide ballots, balloting
+  cycle guard). The SAVED early-refusal now only fires
+  for non-saveexec EXEC-writers; saveexec masks go
+  through the existing scalar recompute on Host lanes.
+  Program-input masks (def_block-less + in `p.inputs`)
+  ballot at entry; loop-head phis deliberately do not
+  (their ballot-at-entry would be wrong).
+- Re-sweep (21,582 containers): VECTOR first-refusals
+  535 -> 152, saveexec family gone from the top list,
+  but total refusals unchanged (1,338): rescued shaders
+  hit the next refusal deeper (untracked-mask joins
+  415, program-input 223, shifted masks 50). 6 timeouts
+  under concurrent machine load (another port build
+  was running; load avg ~90). Net translation count
+  flat - these are refusal chains, each family now
+  exposed in turn. Full shader suite green (687).
+- Next clusters by size: untracked-mask joins (415)
+  and program-input/phi masks (223). Both are
+  join-semantics work in mask_number/mask_join_number
+  territory - scoped, not rushed.
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

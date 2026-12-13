@@ -425,6 +425,35 @@ fn masks_holding_lanes_elsewhere_say_where_they_come_from() {
     );
 }
 
+/// A mask written by a vector compare, read as data after EXEC is restored
+/// to all lanes (so the mask is no longer the active one): its number is
+/// the ballot of the compare at its defining block (lanes with 3 < lane).
+#[test]
+fn a_vector_compare_mask_read_as_data_after_exec_restore_is_its_ballot() {
+    const BODY: &[u32] = &[
+        0x7D82_0083, // v_cmp_lt_u32_e32 vcc, 3, v0
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xBE82_106A, // s_bcnt1_i32_b64 s2, vcc
+        0x7E04_0202, // v_mov_b32_e32 v2, s2
+    ];
+    for wave32_host in [false, true] {
+        let l = super::console_tests::lower_body_options(
+            BODY,
+            64,
+            512,
+            super::Options { wave32_host, ..Default::default() },
+        )
+        .unwrap();
+        let got = l.values.as_ref().unwrap().run(64, &[], false);
+        assert_eq!(got.output.len(), 64, "wave32_host={wave32_host}");
+        assert!(
+            got.output.iter().all(|&v| v == 60),
+            "wave32_host={wave32_host}: bcnt(vcc) must be 60, got {:?}",
+            &got.output[..12]
+        );
+    }
+}
+
 /// What is not translated stays refused, saying what.
 #[test]
 fn what_has_no_form_is_refused_clearly() {
@@ -698,19 +727,6 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             "shifted on the host's lanes",
         ),
         (
-            "pixel s_andn2_wrexec_b64 in mask_number",
-            &[
-                0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2 (lanes 0..4)
-                0xBE8A_047E, // s_mov_b64 s[10:11], exec
-                0x7DA8_0482, // v_cmpx_gt_u32_e32 2, v2 (old_exec = lanes 0..1)
-                0xBE84_3A6A, // s_andn2_wrexec_b64 s[4:5], vcc (s[4:5] = lanes 2..4, outside old_exec)
-                0xBE86_1004, // s_bcnt1_i32_b64 s6, s[4:5]
-                0xBEFE_040A, // s_mov_b64 exec, s[10:11]
-                0x7E02_0206, // v_mov_b32_e32 v1, s6
-            ][..],
-            "saveexec",
-        ),
-        (
             "pixel Atom::Opaque outer s_and_b64 wrapping inner s_brev_b64",
             &[
                 0xBE82_047E, // s_mov_b64 s[2:3], exec
@@ -741,6 +757,21 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             "{label}: expected `{expected}`, got {err:?}"
         );
     }
+
+    // A wrexec mask read as data on host lanes now lowers: its number is
+    // the ballot of its atom at the defining block (the new EXEC there).
+    assert!(
+        pixel(&[
+            0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2 (lanes 0..4)
+            0xBE8A_047E, // s_mov_b64 s[10:11], exec
+            0x7DA8_0482, // v_cmpx_gt_u32_e32 2, v2 (old_exec = lanes 0..1)
+            0xBE84_3A6A, // s_andn2_wrexec_b64 s[4:5], vcc (s[4:5] = lanes 2..4, outside old_exec)
+            0xBE86_1004, // s_bcnt1_i32_b64 s6, s[4:5]
+            0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+            0x7E02_0206, // v_mov_b32_e32 v1, s6
+        ])
+        .is_ok()
+    );
 
     // `saveexec` of the other width (`s_orn1_saveexec_b32` in wave64, and `s_orn1_saveexec_b64`
     // in wave32) stays refused in both `MaskData::Host` and `MaskData::Console`.
