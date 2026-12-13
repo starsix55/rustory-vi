@@ -4875,13 +4875,14 @@ impl<'a> Lower<'a> {
             ..
         } = &inst.fields
         else {
-            // A vector compare writing VCC/EXEC (`v_cmp_*`/`v_cmpx_*`): the
+            // A vector compare writing a scalar mask (`v_cmp_*`/`v_cmpx_*` to
+            // VCC/EXEC or a general SGPR pair): the
             // mask's number is the ballot of its predicate at the defining
             // block, as `mask_dword` ballots an active mask there. Without
             // this, every such mask read as data (exports' compr, branches
             // after an EXEC restore) refused as VECTOR - the largest refusal
             // cluster in the corpus sweep (#1).
-            let is_cmp = matches!(&inst.fields, Fields::Valu(v) if matches!(v.dst, Some(Operand::Scalar { code, .. }) if code == EXEC || code == crate::ir::VCC))
+            let is_cmp = matches!(&inst.fields, Fields::Valu(v) if matches!(v.dst, Some(Operand::Scalar { .. })))
                 && inst.name().starts_with("v_cmp");
             if is_cmp
                 && let Some(&m) = self.x.st.masks.get(&lo)
@@ -5001,7 +5002,7 @@ impl<'a> Lower<'a> {
             && self.mask_data != MaskData::Console
             && matches!(
                 op,
-                "lshl" | "lshr" | "bitset0" | "bitset1" | "bfm" | "brev" | "quadmask" | "wqm"
+                "lshl" | "lshr" | "bitset0" | "bitset1" | "bfm" | "brev" | "quadmask"
             )
         {
             return Err(SHIFT);
@@ -6574,6 +6575,24 @@ impl<'a> Lower<'a> {
             // `0x5555_5555_5555_5555`) mean the same on any host wave size.
             Atom::Constant(k)
                 if self.mask_data == MaskData::Host && self.is_quad_periodic(k) =>
+            {
+                let lo = self.s.m.i32(k as u32);
+                Ok(self.lane_bit(at, lo, None))
+            }
+            // A wave32 program's host lane is its console lane, so any
+            // constant's bit is exact on the host's lanes.
+            Atom::Constant(k)
+                if self.mask_data == MaskData::Host && !self.x.native.wave64 =>
+            {
+                let lo = self.s.m.i32(k as u32);
+                Ok(self.lane_bit(at, lo, None))
+            }
+            // A wave64 pixel constant whose dwords agree: bit `i` of either
+            // dword is the bit a lane in either host half reads.
+            Atom::Constant(k)
+                if self.mask_data == MaskData::Host
+                    && self.x.native.stage == HwStage::Ps
+                    && (k as u32) == (k >> 32) as u32 =>
             {
                 let lo = self.s.m.i32(k as u32);
                 Ok(self.lane_bit(at, lo, None))
@@ -13570,6 +13589,10 @@ impl<'a> Lower<'a> {
                             let lo = self.s.m.i32(x);
                             let hi = self.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 });
                             self.lane_bit(c, lo, Some(hi))
+                        } else if self.mask_data == MaskData::Host && !self.x.native.wave64 {
+                            // A wave32 program's host lane is its console lane.
+                            let lo = self.s.m.i32(x);
+                            self.lane_bit(c, lo, None)
                         } else {
                             return Err("a constant lane mask");
                         }

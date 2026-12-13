@@ -2983,6 +2983,36 @@ conclusions. Supersedes the "Exact next steps" list above where they conflict.
   (150) and VECTOR leftovers (114) in sweep3 are the
   other open families.
 
+## Addendum 2026-12-13 (112): program-input family probed; wqm/compare/constant groundwork, phi-join reverted
+
+- The 150 "a program input" refusals are EXEC phis (all
+  args tracked masks, Quad in support; sampled 16/16):
+  `mask_number` found no defining instruction. A phi-of-
+  numbers path (`mask_phi_number`/`fill_mask_number`)
+  was built and reverted: full sweep showed 0 newly
+  translated, 2 regressions and 5 changed outputs -
+  the fill-phase recursion hard-fails where the old
+  INPUT error was tolerated by callers (dead edges),
+  pre-empting successful retries. Revisit only with
+  deferred-dead handling (`deferred_dead_spills` style)
+  in the fill.
+- Kept, verified groundwork (0 regressions, 0 changed
+  outputs, 0 newly translated corpus-wide; refusal
+  reasons move deeper for 163):
+  - vector compares to any scalar SGPR pair (not only
+    VCC/EXEC) ballot in `mask_number`;
+  - `s_wqm` leaves the SHIFT refusal list on host lanes:
+    its number is `wqm_word` (quad expansion) of the
+    operand number - executor-verified (bcnt 60 not 59);
+  - constant lane masks take the lane bit on host lanes
+    for wave32 programs (and wave64 pixel constants
+    whose dwords agree), in `boolean` and at the
+    select-operand site.
+- Shader suite green (689). The 150 now refuse deeper:
+  host-lanes joins (100), constant masks (30, wave64
+  non-equal), sampler dwords (12), interpolation (8).
+  Net corpus unchanged (ok 20,376 / refused 1,206).
+
 ## Addendum 2026-12-10 (later 17): wave32 blur synthetic parked; re-audit downstream in wave32
 
 - probe_blur32_chain_on_metal_gpu added (verbatim chain, wave64=false,

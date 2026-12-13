@@ -454,6 +454,33 @@ fn a_vector_compare_mask_read_as_data_after_exec_restore_is_its_ballot() {
     }
 }
 
+/// A `s_wqm` mask read as data: its number is the quad expansion of its
+/// operand's number (`wqm_word` in the scalar recompute), so the ballot of
+/// lanes above 5 counts every lane from 4 up (60 lanes, not 59).
+#[test]
+fn a_wqm_mask_read_as_data_is_the_quad_expansion_of_its_operand() {
+    const BODY: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBEFE_0A6A, // s_wqm_b64 exec, vcc
+        0xBE82_107E, // s_bcnt1_i32_b64 s2, exec
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7E04_0202, // v_mov_b32_e32 v2, s2
+    ];
+    for wave32_host in [false, true] {
+        let l = super::console_tests::lower_body_options(
+            BODY,
+            64,
+            512,
+            super::Options { wave32_host, ..Default::default() },
+        )
+        .unwrap();
+        let got = l.values.as_ref().unwrap().run(64, &[], false);
+        assert_eq!(got.output.len(), 64, "wave32_host={wave32_host}");
+        let want = vec![60u32; 64];
+        assert_eq!(got.output, want, "wave32_host={wave32_host}");
+    }
+}
+
 /// What is not translated stays refused, saying what.
 #[test]
 fn what_has_no_form_is_refused_clearly() {
@@ -702,16 +729,6 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             "shifted on the host's lanes",
         ),
         (
-            "pixel s_wqm_b64 read as data in mask_dword",
-            &[
-                0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
-                0xBEFE_0A6A, // s_wqm_b64 exec, vcc (Atom::Quad, in st.active)
-                0xBE86_107E, // s_bcnt1_i32_b64 s6, exec (routed to mask_number, not all-1s)
-                0x7E02_0206, // v_mov_b32_e32 v1, s6
-            ][..],
-            "shifted on the host's lanes",
-        ),
-        (
             "pixel s_bitset0_b64 by non-host-lane constant",
             &[
                 0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
@@ -757,6 +774,18 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             "{label}: expected `{expected}`, got {err:?}"
         );
     }
+
+    // A `s_wqm` mask read as data on host lanes now lowers: its number is
+    // the quad expansion of its operand's number (`wqm_word`).
+    assert!(
+        pixel(&[
+            0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
+            0xBEFE_0A6A, // s_wqm_b64 exec, vcc (Atom::Quad, in st.active)
+            0xBE86_107E, // s_bcnt1_i32_b64 s6, exec (routed to mask_number, not all-1s)
+            0x7E02_0206, // v_mov_b32_e32 v1, s6
+        ])
+        .is_ok()
+    );
 
     // A wrexec mask read as data on host lanes now lowers: its number is
     // the ballot of its atom at the defining block (the new EXEC there).

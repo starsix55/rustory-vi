@@ -891,7 +891,6 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
         ("shifted_ballot", &shifted_ballot[..], true, "opaque lane mask"),
         ("const_bit", &const_bit[..], true, "opaque lane mask"),
         ("non_quad_w64", &non_quad_w64[..], true, "lane mask"),
-        ("non_quad_w32", &non_quad_w32[..], false, "constant lane mask"),
         ("mul_mask", &mul_mask[..], false, "opaque lane mask"),
     ] {
         let err = lower_ps(
@@ -911,6 +910,10 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
             "{label}: expected `{expect}`, got `{err}`"
         );
     }
+    // 5. The wave32 constant now lowers: a host lane is a console lane, so
+    //    each lane's bit of the constant is exact on the host's lanes.
+    lower_ps(&non_quad_w32, false, vec![root_const(0, 2)], vec![], 0, 0, vec![], true)
+        .unwrap_or_else(|e| panic!("non_quad_w32: {e}"));
 }
 
 // =========================================================================
