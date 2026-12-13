@@ -4846,6 +4846,57 @@ impl<'a> Lower<'a> {
             ..
         } = &inst.fields
         else {
+            // A vector compare writing VCC/EXEC (`v_cmp_*`/`v_cmpx_*`): the
+            // mask's number is the ballot of its predicate at the defining
+            // block, as `mask_dword` ballots an active mask there. Without
+            // this, every such mask read as data (exports' compr, branches
+            // after an EXEC restore) refused as VECTOR - the largest refusal
+            // cluster in the corpus sweep (#1).
+            let is_cmp = matches!(&inst.fields, Fields::Valu(v) if matches!(v.dst, Some(Operand::Scalar { code, .. }) if code == EXEC || code == crate::ir::VCC))
+                && inst.name().starts_with("v_cmp");
+            if is_cmp
+                && let Some(&m) = self.x.st.masks.get(&lo)
+            {
+                let at = if b == self.cur_ir {
+                    self.cur
+                } else {
+                    self.tail[b].ok_or("a lane mask written after its use")?
+                };
+                if !self.balloting.insert(lo) {
+                    return Err("a lane mask whose lanes depend on its own value");
+                }
+                let result = if self.paired {
+                    self.paired_ballot(at, |l| l.boolean(m, at))
+                } else {
+                    match self.boolean(m, at) {
+                        Ok(bit) => {
+                            if self.communicating {
+                                self.wide_mask(m, at, b)
+                            } else {
+                                self.wide_ballot(at, b, bit)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                self.balloting.remove(&lo);
+                return result;
+            }
+            // A VGPR copy of a scalar mask (`v_mov_b32 v1, s2`): the number is
+            // the source scalar mask's number.
+            if let Fields::Valu(v) = &inst.fields
+                && inst.name().starts_with("v_mov_b32")
+                && let Some(Operand::Scalar { code, .. }) = v.src.first()
+                && let Some(src_val) = inst.read(Reg::S(*code))
+                && src_val != lo
+            {
+                if !self.balloting.insert(lo) {
+                    return Err("a lane mask whose lanes depend on its own value");
+                }
+                let result = self.mask_number(src_val);
+                self.balloting.remove(&lo);
+                return result;
+            }
             return Err(VECTOR);
         };
         let wave64 = self.x.native.wave64;
@@ -4873,12 +4924,48 @@ impl<'a> Lower<'a> {
         };
         let writes_dst = inst.write(Reg::S(*code + half)) == Some(lo);
         let writes_exec = inst.write(Reg::S(EXEC)) == Some(lo);
+        // A saveexec/wrexec mask read as data on host lanes: its number is
+        // the ballot of its atom at the defining block (the saved EXEC, or
+        // the new EXEC), as `mask_dword` ballots an active mask there. The
+        // scalar recompute below cannot model EXEC on host lanes (SAVED).
+        if save.is_some()
+            && let Some(&m) = self.x.st.masks.get(&lo)
+            && !self.x.st.bools.support(m).iter().any(|a| matches!(a, Atom::Quad(_)))
+        {
+            let at = if b == self.cur_ir {
+                self.cur
+            } else {
+                self.tail[b].ok_or("a lane mask written after its use")?
+            };
+            if !self.balloting.insert(lo) {
+                return Err("a lane mask whose lanes depend on its own value");
+            }
+            let result = if self.paired {
+                self.paired_ballot(at, |l| l.boolean(m, at))
+            } else {
+                match self.boolean(m, at) {
+                    Ok(bit) => {
+                        if self.communicating {
+                            self.wide_mask(m, at, b)
+                        } else {
+                            self.wide_ballot(at, b, bit)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            self.balloting.remove(&lo);
+            return result;
+        }
         // (EXEC written besides the destination: a saveexec's new mask, modelled on console lanes.)
         if !writes_dst && !writes_exec
-            || (save.is_none() || self.mask_data != MaskData::Console)
+            || save.is_none()
                 && *code != EXEC
                 && inst.write(Reg::S(EXEC)).is_some()
         {
+            // A saveexec/wrexec mask's number is its operands' number under
+            // the same op (computed below, operands read via `mask_dword`);
+            // other EXEC-writing scalar ops stay refused on host lanes.
             return Err(SAVED);
         }
         if save.is_none()

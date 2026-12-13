@@ -73,3 +73,13 @@ House: `bench-local.sh --force --seconds 280` attempt 2 (attempt 1 died on the l
 Prologue: fresh-save profile (`~/leonida-local/bench-profiles/prologue`, storage only + empty saves), lifted capture 300 s. Caveat: the 30.0 fps median is the menu/title 30 fps cap, not world fps - the draw-count "world" threshold crossed at 212.6 s during the title/loading sequence, so this row measures boot-to-title throughput (0 refused, peak 7478 MB), not world performance. A prologue *interior* world row needs a longer timeline or a later save checkpoint.
 
 Character close-up picture score: no comparable frame in the 2026-12-12 evening capture (bufcap117 timeline reached only title cards by 183 s under dump overhead; best skin-score frames are title art). Reference frame stays at `bench-profiles/closeup/reference.ppm` (bufcap114 t72_134); score future close-up frames with `picture-score.py --mask skin` when the timeline lands one.
+
+## Warm house re-run (2026-12-13, retry of the cold row above)
+
+Same `bench-local.sh --force --seconds 280` (attempt 2; attempt 1 died on the lifted ASLR attach flake, 0 frames - wrap bench-local in retries on this machine). Archives warm this time: world threshold at 97.5 s (vs 213.5 s cold above).
+
+| commit | scene | mode | median fps | p10 fps | seconds to world | refused programs | draws without a pipeline | GPU errors | ended | peak memory |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 3fd3d4b5 | house | headless | 4.5 | 4.0 | 97.5 | 87 | 24320 (2.1%) | 0 | watchdog/kill line | 15652 MB |
+
+Traced medians (last 300 frames): `wall=164.00 ms`, `cpu_union=141.10 ms`, `gpu_union=46.50 ms`, `lock_held=141.00 ms`, `execute=88.45 ms`, `prep_sync_tables=33.85 ms`, `remirror=33.55 ms`. Still below the 2026-12-10 warm section (wall 93.7 ms): that run had clean post-reboot memory; this session ran days of shader rebuilds and captures, swap was ~7 GiB at start (forced). Treat the pair (213.5 s cold / 97.5 s warm world-entry) as the archive-warmth spread on this machine, not a code delta.
